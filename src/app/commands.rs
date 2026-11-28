@@ -48,6 +48,9 @@ actions!(
         ToggleSplashScreen,
         CloseWindow,
         QuitApp,
+        HideApp,
+        HideOtherApps,
+        ShowAllApps,
     ]
 );
 

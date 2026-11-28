@@ -20,6 +20,11 @@ pub fn install(cx: &mut App) {
         command_binding("cmd-q", commands::QuitApp, Some("Workspace"), cx),
         command_binding("cmd-w", commands::CloseWindow, Some("SettingsWindow"), cx),
         command_binding("cmd-q", commands::QuitApp, Some("SettingsWindow"), cx),
+        // macOS only: elsewhere `cmd-` becomes `ctrl-`, and ctrl-h is backspace.
+        #[cfg(target_os = "macos")]
+        command_binding("cmd-h", commands::HideApp, None, cx),
+        #[cfg(target_os = "macos")]
+        command_binding("alt-cmd-h", commands::HideOtherApps, None, cx),
         command_binding("cmd-w", commands::CloseWindow, Some("Workspace"), cx),
         command_binding("cmd-[", commands::NavigateBack, Some("Workspace"), cx),
         command_binding("cmd-]", commands::NavigateForward, Some("Workspace"), cx),
