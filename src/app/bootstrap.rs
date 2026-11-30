@@ -29,6 +29,10 @@ pub fn run() {
         }
 
         super::key_bindings::install(cx);
+        // App-wide, so they work from any window, including the menu bar panel.
+        cx.on_action(|_: &commands::HideApp, cx| cx.hide());
+        cx.on_action(|_: &commands::HideOtherApps, cx| cx.hide_other_apps());
+        cx.on_action(|_: &commands::ShowAllApps, cx| cx.unhide_other_apps());
         cx.set_menus(app_menus());
         // Before the main window, so its first unread count reaches the icon.
         if let Some(mut events) = crate::services::status_item::start() {
@@ -58,8 +62,8 @@ pub fn run() {
     });
 }
 
-/// The macOS menu bar: the app menu carries Settings… (⌘,) and Quit, so both are
-/// discoverable outside the keyboard. Shortcuts shown come from the key bindings.
+/// The macOS menu bar: the app menu carries Settings… (⌘,), the standard Hide
+/// items (⌘H, ⌥⌘H) and Quit, so they are discoverable outside the keyboard. Shortcuts shown come from the key bindings.
 fn app_menus() -> Vec<Menu> {
     vec![
         Menu {
@@ -70,6 +74,10 @@ fn app_menus() -> Vec<Menu> {
                 MenuItem::action("Settings…", commands::OpenPreferences),
                 MenuItem::separator(),
                 MenuItem::os_submenu("Services", SystemMenuType::Services),
+                MenuItem::separator(),
+                MenuItem::action("Hide zBase", commands::HideApp),
+                MenuItem::action("Hide Others", commands::HideOtherApps),
+                MenuItem::action("Show All", commands::ShowAllApps),
                 MenuItem::separator(),
                 MenuItem::action("Quit zBase", commands::QuitApp),
             ],
