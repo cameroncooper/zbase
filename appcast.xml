@@ -5,6 +5,15 @@
     <link>https://github.com/cameroncooper/zbase/releases</link>
     <description>Verified stable macOS updates</description>
     <item>
+      <title>zBase 1.0.28</title>
+      <sparkle:version>1.0.28</sparkle:version>
+      <sparkle:shortVersionString>1.0.28</sparkle:shortVersionString>
+      <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
+      <link>https://github.com/cameroncooper/zbase/releases/tag/v1.0.28</link>
+      <sparkle:releaseNotesLink>https://raw.githubusercontent.com/cameroncooper/zbase/updates/notes/v1.0.28.txt</sparkle:releaseNotesLink>
+      <enclosure url="https://github.com/cameroncooper/zbase/releases/download/v1.0.28/zBase-1.0.28-macos-arm64.dmg" length="38209270" type="application/octet-stream" sparkle:edSignature="XmNFjyhcl0CvQ37ZjS3cOqBwta/4YeeqoWQ12TOgB+ESoafub5ScPvPg5+EjAl31qEalYt7obBAGl1dTMnX0Aw==" />
+    </item>
+    <item>
       <title>zBase 1.0.27</title>
       <sparkle:version>1.0.27</sparkle:version>
       <sparkle:shortVersionString>1.0.27</sparkle:shortVersionString>
