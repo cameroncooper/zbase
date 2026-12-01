@@ -19,7 +19,12 @@ use gpui_kit::{
     Pixels, Point, Resource, StrikethroughStyle, Style, Subscription, TextRun, UnderlineStyle,
     Window, WrappedLine, div, fill, point, prelude::*, px, relative, rgb, rgba, size,
 };
-use std::{collections::HashMap, ops::Range};
+use std::{
+    collections::HashMap,
+    ops::Range,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 use unicode_segmentation::UnicodeSegmentation;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1011,12 +1016,23 @@ impl Element for SelectableTextElement {
             mixed.paint(bounds.origin, false, window, cx);
         }
 
+        let animate = !cx.reduce_motion();
+        let mut animating = false;
         for attachment in &prepaint.attachments {
             let resource = resource_from_attachment_source(&attachment.source);
             let Some(Ok(render_image)) =
                 window.use_asset::<gpui_kit::ImgResourceLoader>(&resource, cx)
             else {
                 continue;
+            };
+            let frame_index = if animate && render_image.frame_count() > 1 {
+                animating = true;
+                let delays = (0..render_image.frame_count())
+                    .map(|index| Duration::from(render_image.delay(index)))
+                    .collect::<Vec<_>>();
+                animation_frame_index(&delays, animation_epoch().elapsed())
+            } else {
+                0
             };
             let mut draw_width = attachment.bounds.size.width.max(px(1.));
             let mut draw_height = attachment.bounds.size.height.max(px(1.));
@@ -1034,9 +1050,13 @@ impl Element for SelectableTextElement {
                 Bounds::new(origin, size(draw_width, draw_height)),
                 gpui_kit::Corners::default(),
                 render_image,
-                0,
+                frame_index,
                 false,
             );
+        }
+        // An inactive window holds its frames; activation repaints it.
+        if animating && window.is_window_active() {
+            window.request_animation_frame();
         }
 
         let layout = std::mem::take(&mut prepaint.layout);
@@ -1561,6 +1581,41 @@ fn resource_from_attachment_source(source: &str) -> Resource {
     Resource::Embedded(trimmed.to_string().into())
 }
 
+/// Inline images animate on one shared clock, so the same emoji in different
+/// messages plays in step.
+fn animation_epoch() -> Instant {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+/// Browsers play GIF frames that claim 10ms or less at 100ms; so do we.
+const MIN_FRAME_DELAY: Duration = Duration::from_millis(20);
+const DEFAULT_FRAME_DELAY: Duration = Duration::from_millis(100);
+
+/// The frame a looping animation with these per-frame `delays` shows `elapsed`
+/// after it started.
+fn animation_frame_index(delays: &[Duration], elapsed: Duration) -> usize {
+    let delays = delays.iter().map(|&delay| {
+        if delay < MIN_FRAME_DELAY {
+            DEFAULT_FRAME_DELAY
+        } else {
+            delay
+        }
+    });
+    let cycle = delays.clone().sum::<Duration>();
+    if cycle.is_zero() {
+        return 0;
+    }
+    let mut remaining = Duration::from_nanos((elapsed.as_nanos() % cycle.as_nanos()) as u64);
+    for (index, delay) in delays.enumerate() {
+        if remaining < delay {
+            return index;
+        }
+        remaining -= delay;
+    }
+    0
+}
+
 /// Inline images copy as their fallback text; annotations such as "(edited)" are
 /// not part of the message and copy as nothing.
 fn text_for_copy(
@@ -1614,6 +1669,28 @@ fn text_for_copy(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn animation_frame_follows_frame_delays_and_loops() {
+        let ms = Duration::from_millis;
+        let delays = [ms(50), ms(100), ms(50)];
+        assert_eq!(animation_frame_index(&delays, ms(0)), 0);
+        assert_eq!(animation_frame_index(&delays, ms(49)), 0);
+        assert_eq!(animation_frame_index(&delays, ms(50)), 1);
+        assert_eq!(animation_frame_index(&delays, ms(149)), 1);
+        assert_eq!(animation_frame_index(&delays, ms(150)), 2);
+        assert_eq!(animation_frame_index(&delays, ms(200)), 0);
+        assert_eq!(animation_frame_index(&delays, ms(2_050)), 1);
+    }
+
+    #[test]
+    fn near_zero_frame_delays_play_at_the_browser_default() {
+        let ms = Duration::from_millis;
+        let delays = [ms(0), ms(10)];
+        assert_eq!(animation_frame_index(&delays, ms(99)), 0);
+        assert_eq!(animation_frame_index(&delays, ms(100)), 1);
+        assert_eq!(animation_frame_index(&delays, ms(200)), 0);
+    }
 
     #[test]
     fn copied_text_drops_annotations_and_expands_inline_images() {
