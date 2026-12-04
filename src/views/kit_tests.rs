@@ -1,10 +1,11 @@
 //! Exercise the migrated platform, Kit Root, wheel dispatch and our custom input
 //! against both selectable GPUI engines. No backend service or user data is used.
 use super::input::TextField;
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{TestSupportExt, TestWindowExt};
 use gpui_kit::{
-    AppContext, Context, Entity, Focusable, InputEvent, IntoElement, ListAlignment, ListState,
-    ParentElement, Render, ScrollDelta, Styled, TestAppContext, div, list, point, px,
+    AppContext, Context, Entity, Focusable, InputEvent, InteractiveElement, IntoElement,
+    ListAlignment, ListState, ParentElement, Render, ScrollDelta, Styled, TestAppContext, div,
+    list, point, px,
 };
 
 struct Transcript {
@@ -67,7 +68,10 @@ fn kit_root_applies_each_wheel_delta_once(cx: &mut TestAppContext) {
 struct InputFixture(Entity<TextField>);
 impl Render for InputFixture {
     fn render(&mut self, _: &mut gpui_kit::Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().p_4().w(px(320.)).child(self.0.clone())
+        div()
+            .p_4()
+            .w(px(320.))
+            .child(div().id("text-field").test_support().child(self.0.clone()))
     }
 }
 
@@ -875,6 +879,228 @@ fn a_tall_image_stays_inside_its_media_frame(cx: &mut TestAppContext) {
         assert_eq!(
             (bounds.size.width, bounds.size.height),
             (px(120.), px(240.))
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn text_context_menu_preserves_selection_and_reuses_clipboard_edits(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::app::key_bindings::install(cx);
+    });
+    let (window, view) = cx.update(|cx| {
+        gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            let input = cx.new(|cx| TextField::new(cx.focus_handle(), "Message", "hello 🦀界"));
+            window.focus(&input.focus_handle(cx), cx);
+            cx.new(|_| InputFixture(input))
+        })
+        .unwrap()
+    });
+    cx.update_window(window, |_, window, cx| {
+        use gpui_kit::test::ClickOptions;
+        window.render_frame(cx);
+        window.press("cmd-a", cx);
+        let input = view.read(cx).0.clone();
+        let selected = input.read(cx).selected_range();
+        let press = ClickOptions::new()
+            .with_button(gpui_kit::MouseButton::Right)
+            .with_offset(point(px(4.), px(4.)));
+        window.click_with_options("text-field", press, cx);
+        assert!(
+            !input.focus_handle(cx).is_focused(window),
+            "menu must take keyboard focus"
+        );
+        assert_eq!(input.read(cx).selected_range(), selected);
+        window.press("down", cx); // Cut
+        window.press("down", cx); // Copy
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        use gpui_kit::test::ClickOptions;
+        let input = view.read(cx).0.clone();
+        let press = ClickOptions::new()
+            .with_button(gpui_kit::MouseButton::Right)
+            .with_offset(point(px(4.), px(4.)));
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "hello 🦀界"
+        );
+        assert_eq!(input.read(cx).text(), "hello 🦀界");
+        assert!(input.focus_handle(cx).is_focused(window));
+        window.click_with_options("text-field", press, cx);
+        window.press("down", cx); // Cut
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        use gpui_kit::test::ClickOptions;
+        let input = view.read(cx).0.clone();
+        let press = ClickOptions::new()
+            .with_button(gpui_kit::MouseButton::Right)
+            .with_offset(point(px(4.), px(4.)));
+        assert_eq!(input.read(cx).text(), "");
+        window.click_with_options("text-field", press, cx);
+        window.press("down", cx); // Paste: disabled Cut and Copy are skipped.
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        let input = view.read(cx).0.clone();
+        assert_eq!(input.read(cx).text(), "hello 🦀界");
+        window.press("cmd-z", cx);
+        assert_eq!(input.read(cx).text(), "");
+    })
+    .unwrap();
+}
+
+struct SelectableTextFixture(
+    Entity<super::selectable_text::SelectableText>,
+    gpui_kit::FocusHandle,
+);
+impl Render for SelectableTextFixture {
+    fn render(&mut self, _: &mut gpui_kit::Window, _: &mut Context<Self>) -> impl IntoElement {
+        let other_focus = self.1.clone();
+        div()
+            .p_4()
+            .w(px(320.))
+            .child(
+                div()
+                    .id("selectable-text")
+                    .test_support()
+                    .child(self.0.clone()),
+            )
+            .child(
+                div()
+                    .id("focus-target")
+                    .test_support()
+                    .mt(px(220.))
+                    .h(px(24.))
+                    .track_focus(&self.1)
+                    .on_mouse_down(gpui_kit::MouseButton::Left, move |_, window, cx| {
+                        window.focus(&other_focus, cx)
+                    }),
+            )
+    }
+}
+
+#[gpui_kit::test]
+fn message_context_menu_keeps_selection_through_focus_and_copies_links(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::app::key_bindings::install(cx);
+    });
+    let (window, view) = cx.update(|cx| {
+        gpui_kit::open_window(Default::default(), cx, |window, cx| {
+            let text = cx.new(|cx| {
+                let mut text =
+                    super::selectable_text::SelectableText::new(cx.focus_handle(), "hello 🦀界");
+                text.set_content(
+                    "hello 🦀界",
+                    vec![super::selectable_text::LinkRange {
+                        byte_range: 0..5,
+                        url: "https://example.com/".into(),
+                    }],
+                    Vec::new(),
+                    cx,
+                );
+                text
+            });
+            window.focus(&text.focus_handle(cx), cx);
+            cx.new(|cx| SelectableTextFixture(text, cx.focus_handle()))
+        })
+        .unwrap()
+    });
+    cx.update_window(window, |_, window, cx| {
+        use gpui_kit::test::ClickOptions;
+        let press = ClickOptions::new()
+            .with_button(gpui_kit::MouseButton::Right)
+            .with_offset(point(px(4.), px(4.)));
+        window.render_frame(cx);
+        window.press("cmd-a", cx);
+        window.click_with_options("selectable-text", press, cx);
+        assert!(
+            !view.read(cx).0.focus_handle(cx).is_focused(window),
+            "menu must take keyboard focus"
+        );
+        assert!(view.read(cx).0.read(cx).has_selection());
+        window.press("down", cx); // Copy selection
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        use gpui_kit::test::ClickOptions;
+        let press = ClickOptions::new()
+            .with_button(gpui_kit::MouseButton::Right)
+            .with_offset(point(px(4.), px(4.)));
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "hello 🦀界"
+        );
+        window.click_with_options("selectable-text", press, cx);
+        window.press("down", cx); // Copy
+        window.press("down", cx); // Copy All Text
+        window.press("down", cx); // Copy Link
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        assert_eq!(
+            cx.read_from_clipboard().unwrap().text().unwrap(),
+            "https://example.com/"
+        );
+        assert!(view.read(cx).0.focus_handle(cx).is_focused(window));
+        if cfg!(target_os = "macos") {
+            window.press("right", cx); // Collapse the old selection.
+            window.click_with_options(
+                "selectable-text",
+                gpui_kit::test::ClickOptions::new()
+                    .with_offset(point(px(4.), px(4.)))
+                    .with_modifiers(gpui_kit::Modifiers {
+                        control: true,
+                        ..Default::default()
+                    }),
+                cx,
+            );
+            assert!(!view.read(cx).0.focus_handle(cx).is_focused(window));
+            window.press("down", cx); // Copy the word under Control-click.
+            window.press("enter", cx);
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        if cfg!(target_os = "macos") {
+            assert_eq!(cx.read_from_clipboard().unwrap().text().unwrap(), "hello");
+        }
+        window.click_with_options(
+            "selectable-text",
+            gpui_kit::test::ClickOptions::new()
+                .with_button(gpui_kit::MouseButton::Right)
+                .with_offset(point(px(4.), px(4.))),
+            cx,
+        );
+        window.click("focus-target", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, window, cx| {
+        // Like a native menu, the first outside click only dismisses it.
+        window.click("focus-target", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window, |_, _, cx| {
+        assert!(
+            !view.read(cx).0.read(cx).has_selection(),
+            "dismissal into another control must not leave a hidden selection"
         );
     })
     .unwrap();
