@@ -30,7 +30,10 @@ pub(super) fn render<H: SidebarHost>(
     cx: &mut Context<H>,
 ) -> AnyElement {
     let filter = sidebar.filter.trim().to_lowercase();
-    let rows = sidebar.visible_recent_rows().cloned().collect::<Vec<_>>();
+    let rows = sidebar
+        .visible_recent_rows(current)
+        .cloned()
+        .collect::<Vec<_>>();
     let ambiguous = ambiguous_channel_labels(&rows);
     let theme = crate::views::current_theme();
     let text_size = typography::sidebar_text_size();

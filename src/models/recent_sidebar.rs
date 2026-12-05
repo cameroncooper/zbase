@@ -1,10 +1,11 @@
 //! Recent is a projection of inbox metadata, with no message-history or media reads.
 use super::{
     quick_switcher_route_for_summary,
-    sidebar_model::{SidebarRow, SidebarSection},
+    sidebar_model::{SidebarRow, SidebarSection, row_notifications},
     sidebar_preview::SidebarPreview,
 };
 use crate::domain::{
+    channel_details::ConversationNotificationSettings,
     conversation::{ConversationKind, ConversationSummary},
     ids::WorkspaceId,
 };
@@ -73,12 +74,15 @@ pub fn ambiguous_channel_labels<'a>(
     ambiguous
 }
 
+/// `notifications` holds conversations' own notification settings, by
+/// conversation id; rows apply them as Grouped mode's do.
 pub fn build_recent_rows(
     channels: &[ConversationSummary],
     direct_messages: &[ConversationSummary],
     sections: &[SidebarSection],
     workspace_id: &WorkspaceId,
     previews: &HashMap<String, SidebarPreview>,
+    notifications: &HashMap<String, ConversationNotificationSettings>,
 ) -> Vec<RecentSidebarRow> {
     let labels = sections
         .iter()
@@ -122,15 +126,20 @@ pub fn build_recent_rows(
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let (muted, mention_count) = row_notifications(
+                notifications.get(&summary.id.0),
+                summary.muted,
+                summary.mention_count,
+            );
             RecentSidebarRow {
                 row: SidebarRow {
                     label,
                     team: is_channel.then(|| summary.group.clone()).flatten(),
                     unread_count: summary.unread_count,
-                    mention_count: summary.mention_count,
+                    mention_count,
                     route,
                     preview: previews.get(&summary.id.0).cloned(),
-                    muted: summary.muted,
+                    muted,
                 },
                 secondary,
                 is_channel,
@@ -232,6 +241,7 @@ mod tests {
             &[],
             &workspace,
             &HashMap::new(),
+            &HashMap::new(),
         );
         assert_eq!(rows.len(), 2);
         assert_eq!(
@@ -242,14 +252,29 @@ mod tests {
         assert_eq!(rows[1].secondary, "ent_wallet");
         channels[1].unread_count = 0;
         assert_eq!(
-            build_recent_rows(&channels, &[], &[], &workspace, &HashMap::new()).len(),
+            build_recent_rows(
+                &channels,
+                &[],
+                &[],
+                &workspace,
+                &HashMap::new(),
+                &HashMap::new()
+            )
+            .len(),
             2
         );
         channels[0].last_activity_ms = 30;
         assert_eq!(
-            build_recent_rows(&channels, &[], &[], &workspace, &HashMap::new())[0]
-                .row
-                .route,
+            build_recent_rows(
+                &channels,
+                &[],
+                &[],
+                &workspace,
+                &HashMap::new(),
+                &HashMap::new()
+            )[0]
+            .row
+            .route,
             rows[1].row.route
         );
     }
@@ -271,6 +296,7 @@ mod tests {
             &[dm],
             &[],
             &WorkspaceId::new("ws"),
+            &HashMap::new(),
             &HashMap::new(),
         );
         let ambiguous = ambiguous_channel_labels(&rows);
@@ -312,9 +338,16 @@ mod tests {
         assert_eq!(names["friends_of_chia"], "friends_of_chia");
         let tied = vec![channel("b", "same", 1), channel("a", "same", 1)];
         assert_eq!(
-            build_recent_rows(&tied, &[], &[], &WorkspaceId::new("ws"), &HashMap::new())[0]
-                .row
-                .route,
+            build_recent_rows(
+                &tied,
+                &[],
+                &[],
+                &WorkspaceId::new("ws"),
+                &HashMap::new(),
+                &HashMap::new()
+            )[0]
+            .row
+            .route,
             quick_switcher_route_for_summary(&tied[1], &WorkspaceId::new("ws"))
         );
     }
@@ -375,6 +408,7 @@ mod tests {
             &[],
             &models.app.active_workspace_id,
             &HashMap::new(),
+            &HashMap::new(),
         );
         models.set_sidebar_mode(SidebarMode::Recent);
         let routes = models.visible_sidebar_routes();
@@ -404,6 +438,7 @@ mod tests {
             &[dm],
             &[],
             &WorkspaceId::new("ws"),
+            &HashMap::new(),
             &HashMap::new(),
         );
         assert_eq!(

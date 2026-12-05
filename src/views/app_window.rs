@@ -4442,8 +4442,12 @@ impl AppWindow {
                         .filter_map(|row| {
                             row.route.clone().map(|route| {
                                 let conversation_key = route_conversation_key(&route);
-                                let notification_settings =
-                                    conversation_key.and_then(|id| overrides.get(id));
+                                let (row_muted, mention_count) =
+                                    crate::models::sidebar_model::row_notifications(
+                                        conversation_key.and_then(|id| overrides.get(id)),
+                                        conversation_key.is_some_and(|id| muted.contains(id)),
+                                        row.mention_count,
+                                    );
                                 crate::models::sidebar_model::SidebarRow {
                                     label: row.label.clone(),
                                     team: match &route {
@@ -4453,20 +4457,11 @@ impl AppWindow {
                                         _ => None,
                                     },
                                     unread_count: row.unread_count,
-                                    mention_count: if notification_settings
-                                        .is_some_and(|settings| settings.ignore_mentions)
-                                    {
-                                        0
-                                    } else {
-                                        row.mention_count
-                                    },
+                                    mention_count,
                                     preview: conversation_key
                                         .and_then(|id| self.sidebar_previews.get(id))
                                         .cloned(),
-                                    muted: notification_settings.map_or_else(
-                                        || conversation_key.is_some_and(|id| muted.contains(id)),
-                                        |settings| settings.muted,
-                                    ),
+                                    muted: row_muted,
                                     route,
                                 }
                             })
@@ -4494,6 +4489,7 @@ impl AppWindow {
                 &self.models.sidebar.sections,
                 &self.models.app.active_workspace_id,
                 &self.sidebar_previews,
+                &self.models.settings.conversation_notifications,
             );
         }
 
@@ -7643,7 +7639,7 @@ impl AppWindow {
         match sidebar.mode {
             SidebarMode::Recent => {
                 if let Some(index) = sidebar
-                    .visible_recent_rows()
+                    .visible_recent_rows(&self.models.navigation.current)
                     .position(|recent| &recent.row.route == route)
                 {
                     self.sidebar_handles
