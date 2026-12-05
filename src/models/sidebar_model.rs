@@ -677,6 +677,81 @@ mod tests {
         assert!(listed(dm("x").route, Some(&mute), 0));
     }
 
+    /// Recent's build applies a conversation's own settings, found under the
+    /// same key Grouped's build looks them up by (the route's conversation).
+    #[test]
+    fn recent_rows_apply_notification_settings_by_conversation() {
+        use crate::{
+            domain::{
+                channel_details::ConversationNotificationSettings,
+                conversation::{ConversationKind, ConversationSummary},
+                ids::ConversationId,
+            },
+            models::recent_sidebar::build_recent_rows,
+        };
+        let summary = |id: &str, kind: ConversationKind, mention_count| ConversationSummary {
+            id: ConversationId::new(id),
+            title: id.into(),
+            group: (kind == ConversationKind::Channel).then(|| ConversationGroup {
+                id: "alpha".into(),
+                display_name: "alpha".into(),
+                team_type: ConversationTeamType::Complex,
+            }),
+            kind,
+            topic: String::new(),
+            unread_count: 3,
+            mention_count,
+            muted: false,
+            last_activity_ms: 10,
+            last_message: None,
+        };
+        let channels = [
+            summary("quiet", ConversationKind::Channel, 0),
+            summary("pinged", ConversationKind::Channel, 1),
+            summary("ignored", ConversationKind::Channel, 1),
+        ];
+        let dms = [summary("alice_example", ConversationKind::DirectMessage, 0)];
+        let mute = ConversationNotificationSettings {
+            muted: true,
+            ..Default::default()
+        };
+        let notifications = HashMap::from([
+            ("quiet".to_string(), mute),
+            ("pinged".to_string(), mute),
+            (
+                "ignored".to_string(),
+                ConversationNotificationSettings {
+                    ignore_mentions: true,
+                    ..mute
+                },
+            ),
+            ("alice_example".to_string(), mute),
+        ]);
+        let build = |notifications| {
+            build_recent_rows(
+                &channels,
+                &dms,
+                &[],
+                &WorkspaceId::new("ws"),
+                &HashMap::new(),
+                notifications,
+            )
+        };
+        let mut sidebar = filtered_sidebar(true);
+        sidebar.recent_rows = build(&notifications);
+        for recent in &sidebar.recent_rows {
+            let key = recent.row.route.conversation_key().expect("conversation");
+            assert!(notifications.contains_key(key));
+            assert!(recent.row.muted);
+        }
+        let mut listed = recent_labels(&sidebar, &Route::Preferences);
+        listed.sort();
+        assert_eq!(listed, ["alice_example", "pinged"]);
+        // Without settings of its own every row keeps Keybase's view: all unread.
+        sidebar.recent_rows = build(&HashMap::new());
+        assert_eq!(recent_labels(&sidebar, &Route::Preferences).len(), 4);
+    }
+
     fn filtered_models(mode: SidebarMode) -> AppModels {
         let mut models = AppModels::empty_with_settings(SettingsModel::default());
         let sidebar = filtered_sidebar(false);
@@ -689,29 +764,56 @@ mod tests {
         models
     }
 
+    /// What the sidebar should draw, worked out from the contract rather than
+    /// from the listing code: Recent's rows in order, or Grouped's
+    /// Conversations rows then each team's rows (collapsed teams keep unread
+    /// and open rows), keeping only unread and open rows when the filter is on.
     fn drawn_routes(models: &AppModels) -> Vec<Route> {
         let current = &models.navigation.current;
-        match models.sidebar.mode {
-            SidebarMode::Recent => models
-                .sidebar
-                .visible_recent_rows(current)
-                .map(|recent| recent.row.route.clone())
+        let sidebar = &models.sidebar;
+        let shown =
+            |row: &SidebarRow| !sidebar.unread_only || row.is_unread() || &row.route == current;
+        match sidebar.mode {
+            SidebarMode::Recent => sidebar
+                .recent_rows
+                .iter()
+                .map(|recent| &recent.row)
+                .filter(|row| shown(row))
+                .map(|row| row.route.clone())
                 .collect(),
-            SidebarMode::Grouped => models
-                .sidebar
-                .grouped_listing(current)
-                .routes()
-                .cloned()
-                .collect(),
+            SidebarMode::Grouped => {
+                let conversations = sidebar
+                    .sections
+                    .iter()
+                    .filter(|section| section.is_conversations())
+                    .flat_map(|section| &section.rows);
+                let teams = sidebar
+                    .sections
+                    .iter()
+                    .filter(|section| !section.is_conversations())
+                    .flat_map(|section| {
+                        section.rows.iter().filter(|row| {
+                            !section.collapsed || row.is_unread() || &row.route == current
+                        })
+                    });
+                conversations
+                    .chain(teams)
+                    .filter(|row| shown(row))
+                    .map(|row| row.route.clone())
+                    .collect()
+            }
         }
     }
 
     #[test]
     fn keyboard_walks_exactly_the_conversations_drawn() {
         for mode in [SidebarMode::Recent, SidebarMode::Grouped] {
-            for unread_only in [false, true] {
+            for (unread_only, collapsed) in
+                [(false, false), (false, true), (true, false), (true, true)]
+            {
                 let mut models = filtered_models(mode);
                 models.set_sidebar_unread_only(unread_only);
+                models.sidebar.sections[1].collapsed = collapsed;
                 for current in ["alice", "a1", "bob", "b2"]
                     .map(|label| route_of(&models.sidebar, label))
                     .into_iter()
@@ -721,7 +823,7 @@ mod tests {
                     assert_eq!(
                         models.visible_sidebar_routes(),
                         drawn_routes(&models),
-                        "{mode:?}, unread only {unread_only}, {current:?} open"
+                        "{mode:?}, unread only {unread_only}, collapsed {collapsed}, {current:?} open"
                     );
                 }
             }
