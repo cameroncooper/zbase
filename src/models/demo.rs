@@ -1217,7 +1217,9 @@ impl AppModels {
         let mut direct_messages = demo_direct_messages();
         let scene = crate::app::demo::DemoScene::from_env();
         for summary in channels.iter_mut().chain(&mut direct_messages) {
-            let conversation = summary.group.is_none() || summary.is_simple_team();
+            // What Grouped lists under Conversations: direct messages and simple teams.
+            let conversation =
+                summary.kind != ConversationKind::Channel || summary.is_simple_team();
             if scene.everything_read() || (scene.conversations_read() && conversation) {
                 summary.unread_count = 0;
                 summary.mention_count = 0;
