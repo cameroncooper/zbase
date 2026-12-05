@@ -43,6 +43,9 @@ pub(super) fn render<H: SidebarHost>(
 ) -> AnyElement {
     let split = &handles.split;
     let listing = sidebar.grouped_listing(context.current_route);
+    if sidebar.unread_only && listing.is_empty() {
+        return super::list_caption(super::NO_UNREAD_CAPTION);
+    }
     let conversations = listing.conversations.as_ref();
     let has_teams = !listing.teams.is_empty();
     let fit = match (has_teams, split.height.get()) {

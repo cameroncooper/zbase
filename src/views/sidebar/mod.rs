@@ -467,6 +467,8 @@ pub trait SidebarHost: SidebarRowHost {
     );
     fn sidebar_show_updates(&mut self, window: &mut Window, cx: &mut Context<Self>);
     fn sidebar_set_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>);
+    /// Turns "Show unread only" on or off.
+    fn sidebar_set_unread_only(&mut self, unread_only: bool, cx: &mut Context<Self>);
     fn sidebar_toggle_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>);
     fn sidebar_open_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>);
     fn sidebar_open_preferences(&mut self, window: &mut Window, cx: &mut Context<Self>);
@@ -639,6 +641,7 @@ impl Sidebar {
             .child(Self::render_title_bar_row(
                 sidebar.width_px,
                 sidebar.mode,
+                sidebar.unread_only,
                 chrome,
                 cx,
             ))
@@ -685,6 +688,7 @@ impl Sidebar {
     fn render_title_bar_row<H: SidebarHost>(
         width_px: f32,
         mode: SidebarMode,
+        unread_only: bool,
         chrome: SidebarChrome,
         cx: &mut Context<H>,
     ) -> AnyElement {
@@ -720,7 +724,7 @@ impl Sidebar {
         let order = view_options.then(|| {
             let button = ToolbarButton {
                 id: "sidebar-view-options",
-                tooltip: "Sort by Recent or Group by Team".to_string(),
+                tooltip: "Sort, group, or show unread only".to_string(),
                 shortcut: None,
                 icon: "assets/icons/arrow-down-up.svg",
                 action: ToolbarAction::Order,
@@ -732,7 +736,7 @@ impl Sidebar {
                 div()
                     .relative()
                     .child(button)
-                    .child(Self::order_menu(mode, cx))
+                    .child(Self::order_menu(mode, unread_only, cx))
                     .into_any_element()
             } else {
                 button
@@ -805,8 +809,12 @@ impl Sidebar {
             .into_any_element()
     }
 
-    fn order_menu<H: SidebarHost>(mode: SidebarMode, cx: &mut Context<H>) -> AnyElement {
-        let entries = [
+    fn order_menu<H: SidebarHost>(
+        mode: SidebarMode,
+        unread_only: bool,
+        cx: &mut Context<H>,
+    ) -> AnyElement {
+        let mut entries = [
             (SidebarMode::Recent, "Sort by Recent", "⌥⌘1"),
             (SidebarMode::Grouped, "Group by Team", "⌥⌘2"),
         ]
@@ -822,7 +830,19 @@ impl Sidebar {
             )
             .shortcut(shortcut_label(keys))
         })
-        .collect();
+        .collect::<Vec<_>>();
+        entries.push(PopupMenuEntry::Separator);
+        entries.push(
+            PopupMenuEntry::choice(
+                crate::app::bootstrap::SHOW_UNREAD_ONLY_ITEM,
+                unread_only,
+                cx.listener(move |this: &mut H, _: &ClickEvent, _, cx| {
+                    this.sidebar_close_menu(false, cx);
+                    this.sidebar_set_unread_only(!unread_only, cx);
+                }),
+            )
+            .shortcut(shortcut_label("⌥⌘3")),
+        );
         deferred(
             anchored()
                 .anchor(Anchor::TopRight)
@@ -1156,6 +1176,21 @@ pub(super) fn disclosure(collapsed: bool, group: SharedString) -> AnyElement {
         .group_hover(group, |style| {
             style.opacity(1.).text_color(rgb(text_primary()))
         })
+        .into_any_element()
+}
+
+/// What an empty list says while "Show unread only" is on, in either layout.
+pub(super) const NO_UNREAD_CAPTION: &str = "No unread conversations";
+
+/// The note an empty conversation list shows in its place.
+pub(super) fn list_caption(text: &'static str) -> AnyElement {
+    div()
+        .flex_1()
+        .px_2()
+        .py_2()
+        .text_size(typography::caption())
+        .text_color(rgb(text_secondary()))
+        .child(text)
         .into_any_element()
 }
 
