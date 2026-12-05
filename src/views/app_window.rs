@@ -3352,6 +3352,10 @@ impl AppWindow {
             window,
             cx,
         );
+        if let Some(width) = crate::app::demo::sidebar_width_override() {
+            self.models.set_sidebar_width(width);
+            self.sync_sidebar_view_state(cx);
+        }
         // Shots show a key window unless the scene is about the inactive look.
         if scene != DemoScene::Inactive {
             cx.activate(true);

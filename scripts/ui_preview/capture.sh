@@ -19,6 +19,8 @@
 # Settings window. `chat-previews*` scenes run with ZBASE_DEMO_SIDEBAR_STYLE=previews.
 # Set ZBASE_DEMO_UNREAD_ONLY=1 to shoot any scene with "Show unread only" on
 # (e.g. order-menu with its mark, or chat-previews-grouped in the Previews style).
+# Set ZBASE_DEMO_SIDEBAR_WIDTH=<px> to open the sidebar at that width (160..360),
+# e.g. 210 to see the toolbar without its "Show unread only" button.
 # macOS only (screencapture + CoreGraphics window lookup).
 set -euo pipefail
 

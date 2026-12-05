@@ -19,6 +19,7 @@ pub const ENV_DEMO_SCENE: &str = "ZBASE_DEMO_SCENE";
 pub const ENV_DEMO_THEME: &str = "ZBASE_DEMO_THEME";
 pub const ENV_DEMO_SIDEBAR_STYLE: &str = "ZBASE_DEMO_SIDEBAR_STYLE";
 pub const ENV_DEMO_UNREAD_ONLY: &str = "ZBASE_DEMO_UNREAD_ONLY";
+pub const ENV_DEMO_SIDEBAR_WIDTH: &str = "ZBASE_DEMO_SIDEBAR_WIDTH";
 
 /// A UI state the demo build can open into, for repeatable screenshots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -272,6 +273,19 @@ pub fn unread_only_override() -> Option<bool> {
         other => {
             tracing::warn!("unknown {ENV_DEMO_UNREAD_ONLY}={other:?}; using the scene's choice");
             DemoScene::from_env().unread_only().then_some(true)
+        }
+    }
+}
+
+/// `ZBASE_DEMO_SIDEBAR_WIDTH=<px>` opens the sidebar at that width for this run
+/// only, kept within the range a drag allows, for shots of a narrow toolbar.
+pub fn sidebar_width_override() -> Option<f32> {
+    let raw = std::env::var(ENV_DEMO_SIDEBAR_WIDTH).ok()?;
+    match raw.trim().parse::<f32>() {
+        Ok(width) if width.is_finite() => Some(width),
+        _ => {
+            tracing::warn!("unknown {ENV_DEMO_SIDEBAR_WIDTH}={raw:?}; keeping the default width");
+            None
         }
     }
 }
