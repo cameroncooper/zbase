@@ -728,7 +728,7 @@ impl Sidebar {
                 shortcut: None,
                 icon: "assets/icons/arrow-down-up.svg",
                 action: ToolbarAction::Order,
-                on: order_open,
+                on: order_button_on(order_open, unread_only),
                 enabled: true,
             }
             .render(button_size, button_size, cx);
@@ -1222,9 +1222,24 @@ fn hsla_to_rgb(color: Hsla) -> u32 {
     (channel(rgba.r) << 16) | (channel(rgba.g) << 8) | channel(rgba.b)
 }
 
+/// The Sort/Group button shows as pressed while its menu is open, and also
+/// while "Show unread only" hides conversations, so the filter is never on
+/// unnoticed.
+fn order_button_on(menu_open: bool, unread_only: bool) -> bool {
+    menu_open || unread_only
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_order_button_stays_pressed_while_unread_only_is_on() {
+        assert!(!order_button_on(false, false));
+        assert!(order_button_on(true, false));
+        assert!(order_button_on(false, true));
+        assert!(order_button_on(true, true));
+    }
 
     #[test]
     fn mention_badges_read_differently_from_unread_counts() {
