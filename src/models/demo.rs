@@ -1215,8 +1215,10 @@ impl AppModels {
         let route = demo_route_for_conversation(&general_id);
         let mut channels = demo_channels();
         let mut direct_messages = demo_direct_messages();
-        if crate::app::demo::DemoScene::from_env().everything_read() {
-            for summary in channels.iter_mut().chain(&mut direct_messages) {
+        let scene = crate::app::demo::DemoScene::from_env();
+        for summary in channels.iter_mut().chain(&mut direct_messages) {
+            let conversation = summary.group.is_none() || summary.is_simple_team();
+            if scene.everything_read() || (scene.conversations_read() && conversation) {
                 summary.unread_count = 0;
                 summary.mention_count = 0;
             }

@@ -40,6 +40,11 @@ pub enum DemoScene {
     /// "Show unread only" on with every conversation read, on the Activity
     /// page so no open conversation stays listed.
     ChatUnreadOnlyEmpty,
+    /// The same in Grouped mode.
+    ChatGroupedUnreadOnlyEmpty,
+    /// Grouped with "Show unread only" on, direct messages and simple teams
+    /// read and team channels unread: the Conversations pane goes.
+    ChatGroupedUnreadOnlyTeams,
     /// Previews with live preview lines: someone typing, a draft, a failed send.
     ChatPreviewsLive,
     /// The menu under your name in the sidebar footer.
@@ -92,7 +97,7 @@ pub enum DemoScene {
 }
 
 impl DemoScene {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 50] = [
         Self::Chat,
         Self::ChatGrouped,
         Self::TeamDetails,
@@ -102,6 +107,8 @@ impl DemoScene {
         Self::ChatUnreadOnly,
         Self::ChatGroupedUnreadOnly,
         Self::ChatUnreadOnlyEmpty,
+        Self::ChatGroupedUnreadOnlyEmpty,
+        Self::ChatGroupedUnreadOnlyTeams,
         Self::ChatPreviewsLive,
         Self::IdentityMenu,
         Self::OrderMenu,
@@ -154,6 +161,8 @@ impl DemoScene {
             Self::ChatUnreadOnly => "chat-unread-only",
             Self::ChatGroupedUnreadOnly => "chat-grouped-unread-only",
             Self::ChatUnreadOnlyEmpty => "chat-unread-only-empty",
+            Self::ChatGroupedUnreadOnlyEmpty => "chat-grouped-unread-only-empty",
+            Self::ChatGroupedUnreadOnlyTeams => "chat-grouped-unread-only-teams",
             Self::ChatPreviewsLive => "chat-previews-live",
             Self::IdentityMenu => "identity-menu",
             Self::OrderMenu => "order-menu",
@@ -228,13 +237,26 @@ impl DemoScene {
     pub fn unread_only(self) -> bool {
         matches!(
             self,
-            Self::ChatUnreadOnly | Self::ChatGroupedUnreadOnly | Self::ChatUnreadOnlyEmpty
+            Self::ChatUnreadOnly
+                | Self::ChatGroupedUnreadOnly
+                | Self::ChatUnreadOnlyEmpty
+                | Self::ChatGroupedUnreadOnlyEmpty
+                | Self::ChatGroupedUnreadOnlyTeams
         )
     }
 
     /// The scene's conversations are all read.
     pub fn everything_read(self) -> bool {
-        self == Self::ChatUnreadOnlyEmpty
+        matches!(
+            self,
+            Self::ChatUnreadOnlyEmpty | Self::ChatGroupedUnreadOnlyEmpty
+        )
+    }
+
+    /// The scene's direct messages and simple teams are read; team channels
+    /// keep their unread.
+    pub fn conversations_read(self) -> bool {
+        self == Self::ChatGroupedUnreadOnlyTeams
     }
 }
 
@@ -248,7 +270,7 @@ pub fn unread_only_override() -> Option<bool> {
         "1" | "true" | "on" => Some(true),
         "0" | "false" | "off" => Some(false),
         other => {
-            tracing::warn!("unknown {ENV_DEMO_UNREAD_ONLY}={other:?}; keeping saved choice");
+            tracing::warn!("unknown {ENV_DEMO_UNREAD_ONLY}={other:?}; using the scene's choice");
             DemoScene::from_env().unread_only().then_some(true)
         }
     }

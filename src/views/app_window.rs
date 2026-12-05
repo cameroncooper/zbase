@@ -3391,10 +3391,13 @@ impl AppWindow {
             | DemoScene::ChatPreviews
             | DemoScene::Dm
             | DemoScene::ChatUnreadOnly => {}
-            DemoScene::ChatGroupedUnreadOnly => {
+            DemoScene::ChatGroupedUnreadOnly | DemoScene::ChatGroupedUnreadOnlyTeams => {
                 self.set_sidebar_mode(crate::models::settings_model::SidebarMode::Grouped, cx);
             }
-            DemoScene::ChatUnreadOnlyEmpty => {
+            DemoScene::ChatUnreadOnlyEmpty | DemoScene::ChatGroupedUnreadOnlyEmpty => {
+                if scene == DemoScene::ChatGroupedUnreadOnlyEmpty {
+                    self.set_sidebar_mode(crate::models::settings_model::SidebarMode::Grouped, cx);
+                }
                 self.navigate_to(self.activity_route(), window, cx);
             }
             DemoScene::ChatPreviewsLive => {
