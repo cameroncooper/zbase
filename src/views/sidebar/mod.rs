@@ -74,6 +74,16 @@ const FIRST_SECTION_GAP_PX: f32 = 8.;
 const SECTION_HEADER_PX: f32 = 24.;
 const HEADER_ICON_PX: f32 = 12.;
 const VIEW_OPTIONS_MIN_WIDTH_PX: f32 = 200.;
+/// The "Show unread only" button takes one more compact button's width, so it
+/// shows only where the toolbar's left edge stays as clear of the window
+/// buttons as it is at `VIEW_OPTIONS_MIN_WIDTH_PX` without it.
+const UNREAD_BUTTON_MIN_WIDTH_PX: f32 = VIEW_OPTIONS_MIN_WIDTH_PX + COMPACT_TOOLBAR_BUTTON_PX;
+/// The update button, when showing, takes one more, so the same clearance
+/// needs that much more width (Zbase's own toolbar at 200 px with the update
+/// button already reaches under the window buttons; this does not follow it).
+const UNREAD_BUTTON_MIN_WIDTH_WITH_UPDATE_PX: f32 =
+    UNREAD_BUTTON_MIN_WIDTH_PX + COMPACT_TOOLBAR_BUTTON_PX;
+const COMPACT_TOOLBAR_BUTTON_PX: f32 = 24.;
 const SCROLLBAR_GUTTER_PX: f32 = 8.;
 const SCROLLBAR_PX: f32 = 8.;
 /// The scrollbar sits this far in from the sidebar's right edge, straddling the
@@ -327,6 +337,8 @@ impl CompactRow<'_> {
 enum ToolbarAction {
     Back,
     Forward,
+    /// Turns "Show unread only" to this value.
+    UnreadOnly(bool),
     Order,
     Search,
     NewChat,
@@ -408,6 +420,9 @@ impl ToolbarButton {
                     match action {
                         ToolbarAction::Back => this.sidebar_navigate_history(false, window, cx),
                         ToolbarAction::Forward => this.sidebar_navigate_history(true, window, cx),
+                        ToolbarAction::UnreadOnly(unread_only) => {
+                            this.sidebar_set_unread_only(unread_only, cx)
+                        }
                         ToolbarAction::Order => {
                             this.sidebar_toggle_menu(SidebarMenu::Order, window, cx)
                         }
@@ -692,7 +707,6 @@ impl Sidebar {
         chrome: SidebarChrome,
         cx: &mut Context<H>,
     ) -> AnyElement {
-        let view_options = width_px >= VIEW_OPTIONS_MIN_WIDTH_PX;
         let roomy_px = if chrome.update_available {
             ROOMY_TOOLBAR_WITH_UPDATE_PX
         } else {
@@ -700,7 +714,11 @@ impl Sidebar {
         };
         let compact = width_px < roomy_px;
         let order_open = chrome.menu == Some(SidebarMenu::Order);
-        let button_size = if compact { 24. } else { TOOLBAR_BUTTON_PX };
+        let button_size = if compact {
+            COMPACT_TOOLBAR_BUTTON_PX
+        } else {
+            TOOLBAR_BUTTON_PX
+        };
         let history = [
             ToolbarButton {
                 id: "sidebar-back",
@@ -721,14 +739,27 @@ impl Sidebar {
                 enabled: chrome.can_go_forward,
             },
         ];
-        let order = view_options.then(|| {
+        let view = view_buttons(width_px, chrome.update_available, unread_only, order_open);
+        let unread = view.unread.map(|on| {
+            ToolbarButton {
+                id: "sidebar-unread-only",
+                tooltip: crate::app::bootstrap::SHOW_UNREAD_ONLY_ITEM.to_string(),
+                shortcut: Some(shortcut_label("⌥⌘3")),
+                icon: "assets/icons/message-dot.svg",
+                action: ToolbarAction::UnreadOnly(!on),
+                on,
+                enabled: true,
+            }
+            .render(button_size, button_size, cx)
+        });
+        let order = view.order.map(|on| {
             let button = ToolbarButton {
                 id: "sidebar-view-options",
                 tooltip: "Sort, group, or show unread only".to_string(),
                 shortcut: None,
                 icon: "assets/icons/arrow-down-up.svg",
                 action: ToolbarAction::Order,
-                on: order_button_on(order_open, unread_only),
+                on,
                 enabled: true,
             }
             .render(button_size, button_size, cx);
@@ -797,8 +828,9 @@ impl Sidebar {
                     .collect(),
             ))
             .child(group(
-                order
+                unread
                     .into_iter()
+                    .chain(order)
                     .chain(
                         tools
                             .into_iter()
@@ -1222,11 +1254,42 @@ fn hsla_to_rgb(color: Hsla) -> u32 {
     (channel(rgba.r) << 16) | (channel(rgba.g) << 8) | channel(rgba.b)
 }
 
-/// The Sort/Group button shows as pressed while its menu is open, and also
-/// while "Show unread only" hides conversations, so the filter is never on
-/// unnoticed.
-fn order_button_on(menu_open: bool, unread_only: bool) -> bool {
-    menu_open || unread_only
+/// The list's view buttons the toolbar shows: `Some(pressed)` for each one
+/// shown, `None` for one hidden at this width.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ViewButtons {
+    /// "Show unread only", lit while it is on.
+    unread: Option<bool>,
+    /// Sort/Group, pressed while its menu is open.
+    order: Option<bool>,
+}
+
+/// Both view buttons hide in a narrow sidebar; the unread button gives way
+/// first. Whenever "Show unread only" is on and its own button is hidden, the
+/// Sort/Group button shows pressed instead, so the filter is never on unnoticed
+/// while either button is visible.
+fn view_buttons(
+    width_px: f32,
+    update_available: bool,
+    unread_only: bool,
+    order_open: bool,
+) -> ViewButtons {
+    if width_px < VIEW_OPTIONS_MIN_WIDTH_PX {
+        return ViewButtons {
+            unread: None,
+            order: None,
+        };
+    }
+    let unread_min_px = if update_available {
+        UNREAD_BUTTON_MIN_WIDTH_WITH_UPDATE_PX
+    } else {
+        UNREAD_BUTTON_MIN_WIDTH_PX
+    };
+    let unread_shown = width_px >= unread_min_px;
+    ViewButtons {
+        unread: unread_shown.then_some(unread_only),
+        order: Some(order_open || (unread_only && !unread_shown)),
+    }
 }
 
 #[cfg(test)]
@@ -1234,11 +1297,129 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_order_button_stays_pressed_while_unread_only_is_on() {
-        assert!(!order_button_on(false, false));
-        assert!(order_button_on(true, false));
-        assert!(order_button_on(false, true));
-        assert!(order_button_on(true, true));
+    fn the_unread_button_is_lit_exactly_while_unread_only_is_on() {
+        for width in [224., 236., 260., 280., 360.] {
+            for order_open in [false, true] {
+                assert_eq!(
+                    view_buttons(width, false, false, order_open),
+                    ViewButtons {
+                        unread: Some(false),
+                        order: Some(order_open),
+                    },
+                    "off at {width}"
+                );
+                assert_eq!(
+                    view_buttons(width, false, true, order_open),
+                    ViewButtons {
+                        unread: Some(true),
+                        order: Some(order_open),
+                    },
+                    "on at {width}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_unread_button_shows_at_both_row_styles_default_widths() {
+        use crate::models::settings_model::SidebarStyle;
+        for style in [SidebarStyle::Compact, SidebarStyle::Previews] {
+            let width = crate::views::sidebar_width_for_style(style);
+            assert!(view_buttons(width, false, false, false).unread.is_some());
+        }
+        // With an update waiting, the Previews width still has room ...
+        let previews = crate::views::sidebar_width_for_style(SidebarStyle::Previews);
+        assert!(view_buttons(previews, true, false, false).unread.is_some());
+        // ... but the Compact width does not, so the Sort/Group button carries
+        // the sign until the update is installed.
+        let compact = crate::views::sidebar_width_for_style(SidebarStyle::Compact);
+        assert_eq!(
+            view_buttons(compact, true, true, false),
+            ViewButtons {
+                unread: None,
+                order: Some(true),
+            }
+        );
+    }
+
+    #[test]
+    fn the_unread_button_gives_way_in_a_narrow_sidebar() {
+        // Without the update button: shown from 224 px.
+        assert!(view_buttons(224., false, true, false).unread.is_some());
+        let narrow = view_buttons(223., false, true, false);
+        assert_eq!(narrow.unread, None);
+        // Hidden, so the Sort/Group button carries the sign instead.
+        assert_eq!(narrow.order, Some(true));
+        assert_eq!(view_buttons(223., false, false, false).order, Some(false));
+        assert_eq!(view_buttons(200., false, true, false).order, Some(true));
+        // With the update button: shown from 248 px.
+        assert!(view_buttons(248., true, true, false).unread.is_some());
+        assert_eq!(view_buttons(247., true, true, false).unread, None);
+        assert_eq!(view_buttons(247., true, true, false).order, Some(true));
+        // Below 200 px neither shows; the View menu and ⌥⌘3 remain.
+        for update in [false, true] {
+            assert_eq!(
+                view_buttons(199., update, true, false),
+                ViewButtons {
+                    unread: None,
+                    order: None,
+                }
+            );
+        }
+    }
+
+    /// Where the right-aligned macOS toolbar starts, measured from the sidebar's
+    /// left edge, as `Sidebar::render_title_bar_row` lays it out.
+    fn toolbar_left_edge_px(width_px: f32, update_available: bool, unread_shown: bool) -> f32 {
+        let roomy_px = if update_available {
+            ROOMY_TOOLBAR_WITH_UPDATE_PX
+        } else {
+            ROOMY_TOOLBAR_PX
+        };
+        let compact = width_px < roomy_px;
+        let button = if compact {
+            COMPACT_TOOLBAR_BUTTON_PX
+        } else {
+            TOOLBAR_BUTTON_PX
+        };
+        let gap = if compact { 0. } else { 2. };
+        let between = if compact { 4. } else { 8. };
+        let history = 2. * (button - 4.) + gap;
+        let mut tools = 2;
+        if width_px >= VIEW_OPTIONS_MIN_WIDTH_PX {
+            tools += 1;
+        }
+        if unread_shown {
+            tools += 1;
+        }
+        if update_available {
+            tools += 1;
+        }
+        let tools_px = tools as f32 * button + (tools - 1) as f32 * gap;
+        width_px - SIDEBAR_PADDING_PX - (history + between + tools_px)
+    }
+
+    #[test]
+    fn the_unread_button_never_crowds_the_window_buttons() {
+        // Where Zbase's own toolbar starts at its narrowest with the Sort/Group
+        // button (76 px; the window buttons end at about 72 px), less the 2 px
+        // Zbase's roomy layout already gives up when its update button shows
+        // (its two roomy widths differ by 28 px, the update button takes 30).
+        let clearance = toolbar_left_edge_px(VIEW_OPTIONS_MIN_WIDTH_PX, false, false) - 2.;
+        for update in [false, true] {
+            for width in 160..=360 {
+                let width = width as f32;
+                let shown = view_buttons(width, update, false, false).unread.is_some();
+                if shown {
+                    let edge = toolbar_left_edge_px(width, update, true);
+                    assert!(
+                        edge >= clearance,
+                        "at {width} px (update {update}) the toolbar starts at {edge}, \
+                         left of {clearance}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
