@@ -432,6 +432,13 @@ mod tests {
         }
     }
 
+    /// A page that is not a conversation, as the main window can show it.
+    fn elsewhere() -> Route {
+        Route::Activity {
+            workspace_id: WorkspaceId::new("ws"),
+        }
+    }
+
     fn read(mut row: SidebarRow) -> SidebarRow {
         row.unread_count = 0;
         row
@@ -501,7 +508,7 @@ mod tests {
 
     #[test]
     fn unread_only_lists_only_unread_recent_rows_in_order() {
-        let elsewhere = Route::Preferences;
+        let elsewhere = elsewhere();
         assert_eq!(
             recent_labels(&filtered_sidebar(false), &elsewhere),
             ["alice", "a1", "bob", "a2", "b1", "b2"]
@@ -516,7 +523,7 @@ mod tests {
 
     #[test]
     fn unread_only_grouped_lists_conversations_first_and_drops_emptied_sections() {
-        let elsewhere = Route::Preferences;
+        let elsewhere = elsewhere();
         assert_eq!(
             grouped_labels(&filtered_sidebar(false), &elsewhere),
             [
@@ -558,7 +565,7 @@ mod tests {
         {
             row.unread_count = 0;
         }
-        let elsewhere = Route::Preferences;
+        let elsewhere = elsewhere();
         assert!(recent_labels(&sidebar, &elsewhere).is_empty());
         assert!(sidebar.grouped_listing(&elsewhere).is_empty());
         // Teams with unread but no direct messages: the Conversations pane goes.
@@ -580,7 +587,7 @@ mod tests {
     fn unread_only_and_the_text_filter_both_apply_in_recent() {
         let mut sidebar = filtered_sidebar(false);
         sidebar.filter = "b".into();
-        let elsewhere = Route::Preferences;
+        let elsewhere = elsewhere();
         assert_eq!(recent_labels(&sidebar, &elsewhere), ["bob", "b1", "b2"]);
         sidebar.unread_only = true;
         assert!(recent_labels(&sidebar, &elsewhere).is_empty());
@@ -592,7 +599,7 @@ mod tests {
     fn collapsed_sections_list_the_same_rows_with_unread_only_on() {
         let mut sidebar = filtered_sidebar(false);
         sidebar.sections[1].collapsed = true;
-        let elsewhere = Route::Preferences;
+        let elsewhere = elsewhere();
         let a1 = route_of(&sidebar, "a1");
         let collapsed_off = [&elsewhere, &a1].map(|current| grouped_labels(&sidebar, current));
         sidebar.unread_only = true;
@@ -616,7 +623,7 @@ mod tests {
     #[test]
     fn a_new_message_makes_a_hidden_conversation_listed() {
         let mut sidebar = filtered_sidebar(true);
-        let elsewhere = Route::Preferences;
+        let elsewhere = elsewhere();
         assert!(!recent_labels(&sidebar, &elsewhere).contains(&"b1".to_string()));
         sidebar.recent_rows[4].row.unread_count = 1;
         sidebar.sections[2].rows[0].unread_count = 1;
@@ -657,7 +664,7 @@ mod tests {
                 rows: vec![shown],
                 collapsed: false,
             }];
-            let elsewhere = Route::Preferences;
+            let elsewhere = elsewhere();
             let in_recent = !recent_labels(&sidebar, &elsewhere).is_empty();
             let in_grouped = !sidebar.grouped_listing(&elsewhere).is_empty();
             assert_eq!(in_recent, in_grouped);
@@ -744,12 +751,12 @@ mod tests {
             assert!(notifications.contains_key(key));
             assert!(recent.row.muted);
         }
-        let mut listed = recent_labels(&sidebar, &Route::Preferences);
+        let mut listed = recent_labels(&sidebar, &elsewhere());
         listed.sort();
         assert_eq!(listed, ["alice_example", "pinged"]);
         // Without settings of its own every row keeps Keybase's view: all unread.
         sidebar.recent_rows = build(&HashMap::new());
-        assert_eq!(recent_labels(&sidebar, &Route::Preferences).len(), 4);
+        assert_eq!(recent_labels(&sidebar, &elsewhere()).len(), 4);
     }
 
     fn filtered_models(mode: SidebarMode) -> AppModels {
@@ -759,7 +766,7 @@ mod tests {
         models.sidebar.recent_rows = sidebar.recent_rows;
         models.set_sidebar_unread_only(true);
         models.set_sidebar_mode(mode);
-        models.navigation.current = Route::Preferences;
+        models.navigation.current = elsewhere();
         models.sidebar.highlighted_route = None;
         models
     }
@@ -817,7 +824,7 @@ mod tests {
                 for current in ["alice", "a1", "bob", "b2"]
                     .map(|label| route_of(&models.sidebar, label))
                     .into_iter()
-                    .chain([Route::Preferences])
+                    .chain([elsewhere()])
                 {
                     models.navigation.current = current.clone();
                     assert_eq!(
@@ -873,8 +880,8 @@ mod tests {
                 let mut models = filtered_models(mode);
                 models.set_sidebar_unread_only(unread_only);
                 let routes = models.visible_sidebar_routes();
-                // After Activity, Search or Preferences, or hidden by the filter.
-                for hidden in [Route::Preferences, route_of(&models.sidebar, "b1")] {
+                // After Activity or Search, or hidden by the filter.
+                for hidden in [elsewhere(), route_of(&models.sidebar, "b1")] {
                     if routes.contains(&hidden) {
                         continue;
                     }
@@ -894,7 +901,7 @@ mod tests {
         let mut models = filtered_models(SidebarMode::Grouped);
         let conversations = models.sidebar.sections.remove(0);
         models.sidebar.sections.push(conversations);
-        let elsewhere = Route::Preferences;
+        let elsewhere = elsewhere();
         assert_eq!(
             grouped_labels(&models.sidebar, &elsewhere),
             ["alice", "[group_alpha]", "a2"]
@@ -992,7 +999,7 @@ mod tests {
                     .collect(),
                 collapsed: false,
             }];
-            let elsewhere = Route::Preferences;
+            let elsewhere = elsewhere();
             let in_recent = sidebar.visible_recent_rows(&elsewhere).count();
             let in_grouped = sidebar.grouped_listing(&elsewhere).routes().count();
             (in_recent, in_grouped)
