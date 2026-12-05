@@ -3387,7 +3387,16 @@ impl AppWindow {
                 };
                 self.show_reaction_hover_tooltip(content, x, y, cx);
             }
-            DemoScene::Chat | DemoScene::ChatPreviews | DemoScene::Dm => {}
+            DemoScene::Chat
+            | DemoScene::ChatPreviews
+            | DemoScene::Dm
+            | DemoScene::ChatUnreadOnly => {}
+            DemoScene::ChatGroupedUnreadOnly => {
+                self.set_sidebar_mode(crate::models::settings_model::SidebarMode::Grouped, cx);
+            }
+            DemoScene::ChatUnreadOnlyEmpty => {
+                self.navigate_to(self.activity_route(), window, cx);
+            }
             DemoScene::ChatPreviewsLive => {
                 self.apply_typing_indicator_update(
                     &ConversationId::new(demo::DEMO_DM_ID),

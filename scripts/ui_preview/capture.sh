@@ -4,6 +4,7 @@
 #   scripts/ui_preview/capture.sh [--no-build] [--out DIR] [--theme light|dark] [--text-size 100..200] [SCENE...]
 #
 # Scenes: team-details chat chat-grouped chat-previews chat-previews-grouped chat-grouped-collapsed chat-previews-live
+# chat-unread-only chat-grouped-unread-only chat-unread-only-empty
 # identity-menu order-menu chat-states
 # thread thread-empty profile preferences
 # quick-switcher quick-switcher-search search search-empty dm members
@@ -15,11 +16,12 @@
 # never touched. Every scene is shot with the window active (key), except
 # `inactive`, which hands focus to Finder first; `preferences` shoots the separate
 # Settings window. `chat-previews*` scenes run with ZBASE_DEMO_SIDEBAR_STYLE=previews.
+# Set ZBASE_DEMO_UNREAD_ONLY=1 to shoot any scene with "Show unread only" on.
 # macOS only (screencapture + CoreGraphics window lookup).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-ALL_SCENES=(dm-details bots-dm featured-zoom featured-zoom-review bot-add bot-add-review bot-remove bots bot-details bot-access bot-unrestricted bot-commands team-details files-media files-documents files-empty chat chat-grouped chat-previews chat-previews-grouped chat-grouped-collapsed chat-previews-live identity-menu
+ALL_SCENES=(dm-details bots-dm featured-zoom featured-zoom-review bot-add bot-add-review bot-remove bots bot-details bot-access bot-unrestricted bot-commands team-details files-media files-documents files-empty chat chat-grouped chat-previews chat-previews-grouped chat-grouped-collapsed chat-previews-live chat-unread-only chat-grouped-unread-only chat-unread-only-empty identity-menu
   order-menu chat-states details details-dropdown thread thread-empty profile preferences quick-switcher
   quick-switcher-search search search-empty dm members members-filter-empty new-chat offline
   inactive composer-format composer-autocomplete reaction-tooltip reaction-tooltip-long)

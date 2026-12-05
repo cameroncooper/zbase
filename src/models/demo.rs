@@ -1213,8 +1213,14 @@ impl AppModels {
         let workspace_id = demo_workspace_id();
         let general_id = ConversationId::new(DEMO_GENERAL_ID);
         let route = demo_route_for_conversation(&general_id);
-        let channels = demo_channels();
-        let direct_messages = demo_direct_messages();
+        let mut channels = demo_channels();
+        let mut direct_messages = demo_direct_messages();
+        if crate::app::demo::DemoScene::from_env().everything_read() {
+            for summary in channels.iter_mut().chain(&mut direct_messages) {
+                summary.unread_count = 0;
+                summary.mention_count = 0;
+            }
+        }
         let general = find_demo_conversation(&general_id).expect("missing demo #general");
         let me = demo_user_summary(&UserId::new(DEMO_ME));
 

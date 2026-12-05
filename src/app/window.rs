@@ -59,6 +59,9 @@ fn load_settings() -> SettingsModel {
         if let Some(style) = crate::app::demo::sidebar_style_override() {
             settings.sidebar_style = style;
         }
+        if let Some(unread_only) = crate::app::demo::unread_only_override() {
+            settings.sidebar_unread_only = unread_only;
+        }
     }
     settings
 }
