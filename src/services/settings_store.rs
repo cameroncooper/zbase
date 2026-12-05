@@ -206,6 +206,9 @@ fn parse_settings(raw: &str) -> SettingsModel {
                     _ => SidebarStyle::Compact,
                 };
             }
+            "sidebar_unread_only" => {
+                settings.sidebar_unread_only = value == "true";
+            }
             "sidebar_conversations_share" => {
                 settings.sidebar_conversations_share = value
                     .parse::<f32>()
@@ -253,6 +256,10 @@ fn serialize_settings(settings: &SettingsModel) -> String {
         }
     );
     content.push_str(&format!("text_size={}\n", settings.text_size.percent()));
+    content.push_str(&format!(
+        "sidebar_unread_only={}\n",
+        settings.sidebar_unread_only
+    ));
     if let Some(share) = settings.sidebar_conversations_share {
         content.push_str(&format!("sidebar_conversations_share={share:.4}\n"));
     }
@@ -433,6 +440,20 @@ mod tests {
         assert!(parse_settings(&serialized).show_menu_bar_icon);
         // Settings saved before the option existed keep the icon off.
         assert!(!parse_settings("theme=dark\n").show_menu_bar_icon);
+    }
+
+    #[test]
+    fn unread_only_round_trips_and_is_off_unless_saved_on() {
+        let mut settings = SettingsModel::default();
+        assert!(!settings.sidebar_unread_only);
+        assert!(serialize_settings(&settings).contains("sidebar_unread_only=false\n"));
+        settings.sidebar_unread_only = true;
+        let serialized = serialize_settings(&settings);
+        assert!(serialized.contains("sidebar_unread_only=true\n"));
+        assert!(parse_settings(&serialized).sidebar_unread_only);
+        // Settings saved before the option existed, or holding nonsense, keep it off.
+        assert!(!parse_settings("theme=dark\n").sidebar_unread_only);
+        assert!(!parse_settings("sidebar_unread_only=maybe\n").sidebar_unread_only);
     }
 
     #[test]

@@ -339,6 +339,26 @@ mod tests {
         models.restore_sidebar_mode();
         assert_eq!(models.sidebar.mode, SidebarMode::Grouped);
     }
+
+    #[test]
+    fn unread_only_is_restored_at_launch_and_kept_across_accounts() {
+        use crate::{
+            domain::ids::UserId,
+            models::{AppModels, settings_model::SettingsModel},
+        };
+        let mut models = AppModels::empty_with_settings(SettingsModel::default());
+        assert!(!models.sidebar.unread_only);
+        models.app.current_user_id = Some(UserId::new("alice"));
+        assert!(models.set_sidebar_unread_only(true));
+        assert!(!models.set_sidebar_unread_only(true));
+        assert!(models.settings.sidebar_unread_only);
+        models.app.current_user_id = Some(UserId::new("bob"));
+        models.restore_sidebar_mode();
+        assert!(models.sidebar.unread_only);
+        let relaunched = AppModels::empty_with_settings(models.settings.clone());
+        assert!(relaunched.sidebar.unread_only);
+    }
+
     #[test]
     fn recent_navigation_and_filtering_ignore_group_collapse_and_reads_keep_rows() {
         use crate::models::{

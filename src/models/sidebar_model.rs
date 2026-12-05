@@ -28,6 +28,9 @@ pub struct SidebarModel {
     pub recent_rows: Vec<super::recent_sidebar::RecentSidebarRow>,
     pub mode: super::settings_model::SidebarMode,
     pub style: super::settings_model::SidebarStyle,
+    /// "Show unread only": list just the unread conversations and the open
+    /// one. Mirrors the saved setting, so the sidebar redraws when it changes.
+    pub unread_only: bool,
     pub filter: String,
     pub highlighted_route: Option<Route>,
     pub width_px: f32,
@@ -232,6 +235,7 @@ mod tests {
         SidebarModel {
             mode: Default::default(),
             style: Default::default(),
+            unread_only: false,
             recent_rows: Vec::new(),
             sections: vec![
                 section(CONVERSATIONS_SECTION_ID, vec![row("alice", None)], false),

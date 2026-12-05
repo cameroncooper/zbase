@@ -1209,6 +1209,7 @@ impl AppModels {
 
     pub fn demo_with_settings(settings: SettingsModel) -> Self {
         let sidebar_style = settings.sidebar_style;
+        let sidebar_unread_only = settings.sidebar_unread_only;
         let workspace_id = demo_workspace_id();
         let general_id = ConversationId::new(DEMO_GENERAL_ID);
         let route = demo_route_for_conversation(&general_id);
@@ -1300,6 +1301,7 @@ impl AppModels {
             sidebar: SidebarModel {
                 mode: Default::default(),
                 style: sidebar_style,
+                unread_only: sidebar_unread_only,
                 recent_rows: Vec::new(),
                 sections: vec![
                     SidebarSection {

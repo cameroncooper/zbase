@@ -180,6 +180,7 @@ pub struct AppModels {
 impl AppModels {
     pub fn empty_with_settings(settings: SettingsModel) -> Self {
         let sidebar_style = settings.sidebar_style;
+        let sidebar_unread_only = settings.sidebar_unread_only;
         let workspace_id = WorkspaceId::new("ws_primary");
         let conversation_id = ConversationId::new("conv_placeholder");
         let route = Route::WorkspaceHome {
@@ -212,6 +213,7 @@ impl AppModels {
             sidebar: SidebarModel {
                 mode: Default::default(),
                 style: sidebar_style,
+                unread_only: sidebar_unread_only,
                 recent_rows: Vec::new(),
                 sections: vec![],
                 filter: String::new(),
@@ -474,6 +476,16 @@ impl AppModels {
             .get(&self.sidebar_mode_key())
             .copied()
             .unwrap_or_default();
+        // Global, unlike Recent/Grouped: wanting only unread doesn't depend on the account.
+        self.sidebar.unread_only = self.settings.sidebar_unread_only;
+    }
+
+    /// Turns "Show unread only" on or off; `false` when it already was.
+    pub fn set_sidebar_unread_only(&mut self, unread_only: bool) -> bool {
+        let changed = self.settings.sidebar_unread_only != unread_only;
+        self.settings.sidebar_unread_only = unread_only;
+        self.sidebar.unread_only = unread_only;
+        changed
     }
 
     pub fn set_sidebar_style(&mut self, style: settings_model::SidebarStyle) -> bool {
