@@ -402,6 +402,8 @@ pub struct AppWindow {
     last_mark_read_attempt: HashMap<String, (String, Instant)>,
     window_is_focused: bool,
     settings_window: Option<gpui_kit::AnyWindowHandle>,
+    /// The Settings window's view, to scroll it to a section while open.
+    settings_view: Option<WeakEntity<crate::views::settings_window::SettingsWindow>>,
     /// Settings › Catch-up summaries: the key row's actions and notice.
     catch_up_keys: crate::catch_up::key_management::KeyManagement,
     catch_up: catch_up::CatchUpUi,
@@ -1099,6 +1101,7 @@ impl AppWindow {
             last_mark_read_attempt: HashMap::new(),
             window_is_focused: false,
             settings_window: None,
+            settings_view: None,
             catch_up_keys: crate::catch_up::key_management::KeyManagement::new(
                 crate::catch_up::secret_store::default_secret_store(),
             ),
@@ -3588,7 +3591,11 @@ impl AppWindow {
                 // store, so the key row shows "Key saved (ends …demo)".
                 self.models.settings.catch_up.set_enabled(true);
                 self.models.settings.catch_up.set_key_saved(true);
-                self.open_preferences_action(&commands::OpenPreferences, window, cx);
+                self.open_settings_window_at(
+                    Some(crate::views::preferences::SettingsSection::CatchUp),
+                    window,
+                    cx,
+                );
             }
             DemoScene::QuickSwitcher => {
                 self.toggle_quick_switcher_action(&commands::ToggleQuickSwitcher, window, cx);
@@ -10071,6 +10078,16 @@ impl AppWindow {
 
     /// Brings the Settings window forward, opening it over this window if needed.
     pub(crate) fn open_settings_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_window_at(None, window, cx);
+    }
+
+    /// As `open_settings_window`, with `section` scrolled to the top.
+    pub(crate) fn open_settings_window_at(
+        &mut self,
+        section: Option<crate::views::preferences::SettingsSection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.models.dismiss_overlays();
         // The key row shows the saved key's last four characters; read them
         // once, and only while the feature is on, so the Keychain is not
@@ -10089,6 +10106,11 @@ impl AppWindow {
                 })
                 .is_ok()
         {
+            if let Some(section) = section
+                && let Some(view) = self.settings_view.as_ref()
+            {
+                let _ = view.update(cx, |view, cx| view.show_section(section, cx));
+            }
             return;
         }
         let app = cx.entity().downgrade();
@@ -10101,9 +10123,14 @@ impl AppWindow {
                 app.clone(),
                 main_window,
                 main_bounds,
+                section,
                 cx,
             );
-            let _ = app.update(cx, |this, _| this.settings_window = handle);
+            let _ = app.update(cx, |this, _| {
+                let (window, view) = handle.unzip();
+                this.settings_window = window;
+                this.settings_view = view;
+            });
         });
     }
 

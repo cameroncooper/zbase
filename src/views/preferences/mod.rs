@@ -23,8 +23,8 @@ use crate::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, BoxShadow, CursorStyle, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity, div, point, px,
-    rgb,
+    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, WeakEntity, div,
+    point, px, rgb,
 };
 
 const CONTENT_MAX_WIDTH_PX: f32 = 640.;
@@ -57,11 +57,15 @@ pub struct AccountSummary {
 impl PreferencesView {
     /// The scrollable settings sections. `app` is the main window that owns the
     /// settings; controls do nothing once it is gone.
+    /// The scroll position of the sections is tracked in `scroll`; with
+    /// `bring_to_top`, that section is scrolled to the top of the window.
     pub fn render(
         &self,
         settings: &SettingsModel,
         context: &PreferencesContext,
         app: &WeakEntity<AppWindow>,
+        scroll: &ScrollHandle,
+        bring_to_top: Option<SettingsSection>,
     ) -> AnyElement {
         let theme_options = [
             (ThemeMode::System, "System"),
@@ -225,64 +229,82 @@ impl PreferencesView {
             ),
         );
 
+        let mut sections: Vec<AnyElement> = Vec::new();
+        if let Some(account) = context.account.as_ref() {
+            sections.push(section("Account", vec![account_row(account)]));
+        }
+        sections.push(section(
+            "Appearance",
+            vec![
+                theme_row.into_any_element(),
+                text_size_row(settings.text_size, app),
+                density_row,
+                names_row,
+            ],
+        ));
+        sections.push(section(
+            "Layout",
+            vec![order_row, sidebar_row, side_panel_row],
+        ));
+        if !notification_rows.is_empty() {
+            sections.push(section("Notifications", notification_rows));
+        }
+        if bring_to_top == Some(SettingsSection::CatchUp) {
+            scroll.scroll_to_top_of_item(sections.len());
+        }
+        sections.push(section(
+            "Catch-up summaries",
+            catch_up_rows(settings, &context.catch_up_key, app),
+        ));
+        sections.push(section("Accessibility", vec![motion_row]));
+        sections.push(section(
+            "Updates",
+            update_settings_rows(&context.updates, app),
+        ));
+        sections.push(
+            div()
+                .px(px(4.))
+                .text_size(typography::font_px(12.))
+                .text_color(rgb(text_secondary()))
+                .child(format!(
+                    "zBase {} · Settings are saved on this Mac.",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .into_any_element(),
+        );
+
+        // Each section is a direct child of the scrolling element, so the
+        // scroll handle knows where each one is.
         div()
             .flex_1()
             .min_h(px(0.))
             .id("preferences-scroll")
             .overflow_y_scroll()
+            .track_scroll(scroll)
             .scrollbar_width(px(8.))
-            .child(
+            .px(px(24.))
+            .pt(px(8.))
+            .pb(px(20.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(20.))
+            .children(sections.into_iter().map(|section| {
                 div()
                     .w_full()
-                    .max_w(px(CONTENT_MAX_WIDTH_PX))
-                    .mx_auto()
-                    .px(px(24.))
-                    .pt(px(8.))
-                    .pb(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(20.))
-                    .when_some(context.account.as_ref(), |content, account| {
-                        content.child(section("Account", vec![account_row(account)]))
-                    })
-                    .child(section(
-                        "Appearance",
-                        vec![
-                            theme_row.into_any_element(),
-                            text_size_row(settings.text_size, app),
-                            density_row,
-                            names_row,
-                        ],
-                    ))
-                    .child(section(
-                        "Layout",
-                        vec![order_row, sidebar_row, side_panel_row],
-                    ))
-                    .when(!notification_rows.is_empty(), |content| {
-                        content.child(section("Notifications", notification_rows))
-                    })
-                    .child(section(
-                        "Catch-up summaries",
-                        catch_up_rows(settings, &context.catch_up_key, app),
-                    ))
-                    .child(section("Accessibility", vec![motion_row]))
-                    .child(section(
-                        "Updates",
-                        update_settings_rows(&context.updates, app),
-                    ))
-                    .child(
-                        div()
-                            .px(px(4.))
-                            .text_size(typography::font_px(12.))
-                            .text_color(rgb(text_secondary()))
-                            .child(format!(
-                                "zBase {} · Settings are saved on this Mac.",
-                                env!("CARGO_PKG_VERSION")
-                            )),
-                    ),
-            )
+                    .max_w(px(CONTENT_MAX_WIDTH_PX - 48.))
+                    .flex_shrink_0()
+                    .child(section)
+            }))
             .into_any_element()
     }
+}
+
+/// A section Settings can be opened at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsSection {
+    /// Catch-up summaries, from the catch-up panel's "Open Preferences".
+    CatchUp,
 }
 
 /// Whether macOS shows zBase's banners, with the way to change it. `None` when

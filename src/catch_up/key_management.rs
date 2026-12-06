@@ -155,6 +155,30 @@ impl KeyManagement {
         self.hint_loaded = false;
     }
 
+    /// A summary request found the store empty: the record and the key row
+    /// say so too, so the panel's "No key saved" and Settings never disagree.
+    /// Returns whether `settings` changed.
+    pub fn note_missing(&mut self, settings: &mut CatchUpSettings) -> bool {
+        self.hint = None;
+        self.hint_loaded = true;
+        if settings.key_saved {
+            settings.set_key_saved(false);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Demo scenes about having no key empty the in-memory store, so Settings
+    /// shows "No key saved" as the panel does.
+    #[cfg(any(test, feature = "demo-fixtures"))]
+    pub fn demo_empty_store(&mut self, settings: &mut CatchUpSettings) {
+        let _ = self.store.remove();
+        self.check = None;
+        self.notice = None;
+        self.note_missing(settings);
+    }
+
     /// The saved key, read from the store now, for one summary request; the
     /// caller drops it when the request is made. `Ok(None)` only when the
     /// store truly holds none; a store that cannot be read just now (a locked
@@ -652,5 +676,31 @@ mod tests {
             KeyNotice::StoreUnavailable("the Keychain".into()).words(),
             "Couldn't reach the Keychain. Try again."
         );
+    }
+
+    #[test]
+    fn a_missing_key_found_by_a_request_is_said_in_settings_too() {
+        let mut keys = KeyManagement::new(Box::new(MemorySecretStore::new()));
+        let mut settings = CatchUpSettings::default();
+        keys.paste(&mut settings, Some(FICTIONAL_KEY.into()));
+        assert!(keys.note_missing(&mut settings));
+        assert!(!settings.key_saved);
+        assert_eq!(keys.row_state(&settings).status, "No key saved");
+        assert!(!keys.note_missing(&mut settings));
+    }
+
+    #[test]
+    fn the_no_key_scene_empties_the_store_and_settings_agree() {
+        let mut keys = KeyManagement::new(Box::new(MemorySecretStore::new()));
+        let mut settings = CatchUpSettings::default();
+        keys.paste(&mut settings, Some(FICTIONAL_KEY.into()));
+        keys.demo_empty_store(&mut settings);
+        assert!(matches!(keys.load_key(), Ok(None)));
+        let state = keys.row_state(&settings);
+        assert_eq!(state.status, "No key saved");
+        assert_eq!(state.notice, None);
+        keys.forget_hint();
+        assert!(!keys.refresh_hint(&mut settings));
+        assert_eq!(keys.row_state(&settings).status, "No key saved");
     }
 }

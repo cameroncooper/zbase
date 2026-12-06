@@ -231,6 +231,10 @@ pub struct BackendRuntimeState {
     pub catch_up_read_markers: HashMap<ConversationId, u64>,
     /// Set on arrival when the person had missed messages; cleared on leaving.
     pub catch_up_points: HashMap<ConversationId, CatchUpPoint>,
+    /// The newest message number known when the person arrived in each
+    /// conversation; a "New messages" line above it was there on arrival.
+    /// Memory only; cleared with the points.
+    pub catch_up_arrival_newest: HashMap<ConversationId, u64>,
     pub featured_bots: crate::domain::bots::FeaturedBotCatalog,
     pub bots: HashMap<ConversationId, crate::domain::bots::ConversationBots>,
     pub conversation_badges: HashMap<BackendId, ConversationBadgeState>,

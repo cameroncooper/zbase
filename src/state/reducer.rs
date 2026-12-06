@@ -160,6 +160,7 @@ fn reduce_ui_action(state: &mut UiState, action: UiAction) -> ReducerOutput {
                 // Leaving for Activity, Search or a home page leaves the
                 // conversation too (E2).
                 state.backend.catch_up_points.clear();
+                state.backend.catch_up_arrival_newest.clear();
                 return ReducerOutput::default();
             };
             // Any way in (a click, Back or Forward, the launch) is an arrival:
@@ -209,6 +210,7 @@ fn reduce_ui_action(state: &mut UiState, action: UiAction) -> ReducerOutput {
 
             let Some(conversation_id) = conversation_id_from_route(&route) else {
                 state.backend.catch_up_points.clear();
+                state.backend.catch_up_arrival_newest.clear();
                 return ReducerOutput::default();
             };
             // A jump from search or activity is an arrival too, even back into
@@ -1015,6 +1017,7 @@ fn reduce_backend_event(state: &mut UiState, event: BackendEvent) -> ReducerOutp
                     == Some(&conversation_id)
             {
                 note_catch_up_arrival(state, &conversation_id);
+                follow_unread_line(state);
             }
             if state.timeline.conversation_id == payload.selected_conversation_id {
                 for message in payload.selected_messages {
@@ -1919,6 +1922,7 @@ fn reduce_backend_event(state: &mut UiState, event: BackendEvent) -> ReducerOutp
             }
             if state.timeline.conversation_id.as_ref() == Some(&conversation_id) {
                 state.timeline.unread_marker = read_upto;
+                follow_unread_line(state);
             }
             if changed {
                 let workspace_id = state
@@ -1942,6 +1946,7 @@ fn reduce_backend_event(state: &mut UiState, event: BackendEvent) -> ReducerOutp
             remember_read_position(state, &conversation_id, read_upto.as_ref());
             if state.timeline.conversation_id.as_ref() == Some(&conversation_id) {
                 state.timeline.unread_marker = read_upto;
+                follow_unread_line(state);
             }
             refresh_sidebar(state);
         }
@@ -2120,6 +2125,10 @@ fn note_catch_up_arrival(state: &mut UiState, conversation: &ConversationId) {
     let Some(newest) = newest_message_number(state, conversation) else {
         return;
     };
+    state
+        .backend
+        .catch_up_arrival_newest
+        .insert(conversation.clone(), newest);
     let candidate = match state.backend.catch_up_read_markers.get(conversation) {
         Some(&read) if read < newest => Some((read, false)),
         Some(_) => None,
@@ -2159,6 +2168,47 @@ fn note_catch_up_arrival(state: &mut UiState, conversation: &ConversationId) {
     }
 }
 
+/// While the open conversation shows a "New messages" line above messages
+/// that were there when the person arrived, the summary never covers less
+/// than the line marks as new: with no point, or a point later than the line,
+/// the point becomes the line. A point earlier than the line stays; a line
+/// only above messages that arrived while the person watched changes nothing
+/// (S19c, E11); a marker at or past the newest message draws no line.
+fn follow_unread_line(state: &mut UiState) {
+    let Some(conversation) = state.timeline.conversation_id.clone() else {
+        return;
+    };
+    if previous_route_conversation(state).as_ref() != Some(&conversation) {
+        return;
+    }
+    let Some(read) = state
+        .timeline
+        .unread_marker
+        .as_ref()
+        .and_then(|marker| marker.0.parse::<u64>().ok())
+    else {
+        return;
+    };
+    let Some(&arrival_newest) = state.backend.catch_up_arrival_newest.get(&conversation) else {
+        return;
+    };
+    let replaces = state
+        .backend
+        .catch_up_points
+        .get(&conversation)
+        .and_then(|point| point.message_id.0.parse::<u64>().ok())
+        .is_none_or(|existing| read < existing);
+    if read < arrival_newest && replaces {
+        state.backend.catch_up_points.insert(
+            conversation,
+            CatchUpPoint {
+                message_id: MessageId::new(read.to_string()),
+                approximate: false,
+            },
+        );
+    }
+}
+
 /// The conversation the current route shows, before a navigation replaces it.
 fn previous_route_conversation(state: &UiState) -> Option<ConversationId> {
     state
@@ -2173,6 +2223,10 @@ fn forget_catch_up_points_except(state: &mut UiState, conversation: &Conversatio
     state
         .backend
         .catch_up_points
+        .retain(|id, _| id == conversation);
+    state
+        .backend
+        .catch_up_arrival_newest
         .retain(|id, _| id == conversation);
 }
 
@@ -4368,6 +4422,73 @@ mod tests {
         state.backend.catch_up_read_markers.insert(id.clone(), 1013);
         reduce_ui_action(&mut state, UiAction::Navigate(channel_route(&id)));
         assert_eq!(point_of(&state, &id), Some(("1013".into(), false)));
+    }
+
+    /// The "New messages" line and the summary agree: a line that shows up
+    /// with no point (or before it) becomes the point; a line after the point,
+    /// or none, leaves it.
+    #[test]
+    fn the_point_never_covers_less_than_the_new_messages_line() {
+        let id = ConversationId::new("kb_conv:general");
+        let mut state = catch_up_state(&id, "1017", 0);
+        reduce_ui_action(&mut state, UiAction::Navigate(channel_route(&id)));
+        state.timeline.conversation_id = Some(id.clone());
+        assert_eq!(point_of(&state, &id), None, "nothing known yet");
+        let marker = |state: &mut UiState, read: &str| {
+            reduce_backend_event(
+                state,
+                BackendEvent::ReadMarkerUpdated {
+                    conversation_id: id.clone(),
+                    read_upto: Some(MessageId::new(read)),
+                },
+            );
+        };
+        marker(&mut state, "1014");
+        assert_eq!(state.timeline.unread_marker, Some(MessageId::new("1014")));
+        assert_eq!(point_of(&state, &id), Some(("1014".into(), false)));
+        marker(&mut state, "1012");
+        assert_eq!(point_of(&state, &id), Some(("1012".into(), false)));
+        marker(&mut state, "1015");
+        assert_eq!(point_of(&state, &id), Some(("1012".into(), false)));
+        marker(&mut state, "1017");
+        assert_eq!(point_of(&state, &id), Some(("1012".into(), false)));
+
+        // Caught up on arrival, then a message arrives while the person
+        // watches: the line above it is not a missed span (S19c, E11).
+        let other = ConversationId::new("kb_conv:random");
+        let mut summary = channel_summary(&other.0, "random");
+        summary.last_message = MessagePreview::from_message(&message(&other, "2005", 100));
+        state.workspace.channels.push(summary);
+        state
+            .backend
+            .catch_up_read_markers
+            .insert(other.clone(), 2005);
+        reduce_ui_action(&mut state, UiAction::Navigate(channel_route(&other)));
+        state.timeline.conversation_id = Some(other.clone());
+        reduce_backend_event(
+            &mut state,
+            BackendEvent::MessageUpserted(message(&other, "2006", 200)),
+        );
+        reduce_backend_event(
+            &mut state,
+            BackendEvent::ReadMarkerUpdated {
+                conversation_id: other.clone(),
+                read_upto: Some(MessageId::new("2005")),
+            },
+        );
+        assert_eq!(point_of(&state, &other), None);
+        reduce_ui_action(&mut state, UiAction::Navigate(channel_route(&id)));
+
+        // A line for a conversation that is not on screen changes nothing.
+        reduce_ui_action(
+            &mut state,
+            UiAction::Navigate(Route::Activity {
+                workspace_id: WorkspaceId::new("workspace"),
+            }),
+        );
+        state.timeline.conversation_id = Some(id.clone());
+        marker(&mut state, "1010");
+        assert_eq!(point_of(&state, &id), None);
     }
 
     /// Going to Activity leaves the conversation: coming back with nothing

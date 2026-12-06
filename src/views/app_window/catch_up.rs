@@ -227,9 +227,26 @@ impl AppWindow {
     }
 
     /// Starts (or shows) the summary for the open conversation.
+    /// With no key on record, reads the store before saying "No key saved": a
+    /// key kept when the settings file was reset is found and the record
+    /// corrected, so the panel and Settings agree. The store is read at most
+    /// once until the next Paste, Check, Remove or switch-on (S20e), so a
+    /// refused Keychain prompt never comes back on each click. With a key on
+    /// record nothing is read here; the request reads it.
+    fn sync_catch_up_key_record(&mut self) {
+        let settings = &mut self.models.settings.catch_up;
+        if !settings.enabled || settings.key_saved {
+            return;
+        }
+        if self.catch_up_keys.refresh_hint(settings) {
+            self.persist_settings();
+        }
+    }
+
     fn catch_up_start(&mut self, cx: &mut Context<Self>) {
         let conversation = self.models.conversation.summary.id.clone();
         self.catch_up.dont_ask_again = false;
+        self.sync_catch_up_key_record();
         let step = self
             .catch_up
             .controller
@@ -376,10 +393,19 @@ impl AppWindow {
         request: SummaryRequest,
     ) {
         let settings = &self.models.settings.catch_up;
-        if !settings.enabled
-            || !settings.key_saved
-            || !self.catch_up.controller.is_loading(&conversation, attempt)
-        {
+        if !settings.enabled || !self.catch_up.controller.is_loading(&conversation, attempt) {
+            return;
+        }
+        // The key went away while this waited (found missing by another
+        // request): say so rather than leave it summarizing.
+        if !settings.key_saved {
+            let step = self.catch_up.controller.finished(
+                settings,
+                &conversation,
+                attempt,
+                Err(SummarizeError::NoKey),
+            );
+            self.run_catch_up_step(conversation, step, true);
             return;
         }
         #[cfg(any(test, feature = "demo-fixtures"))]
@@ -405,6 +431,13 @@ impl AppWindow {
                     Err(SummarizeError::NoKey),
                 );
                 self.run_catch_up_step(conversation, step, true);
+                // The key was removed outside Zbase: Settings says so too.
+                if self
+                    .catch_up_keys
+                    .note_missing(&mut self.models.settings.catch_up)
+                {
+                    self.persist_settings();
+                }
                 return;
             }
             Err(error) => {
@@ -540,6 +573,7 @@ impl AppWindow {
     fn catch_up_try_again(&mut self, cx: &mut Context<Self>) {
         let conversation = self.models.conversation.summary.id.clone();
         self.catch_up.dont_ask_again = false;
+        self.sync_catch_up_key_record();
         let step = self
             .catch_up
             .controller
@@ -755,7 +789,11 @@ impl AppWindow {
                 .child(div().flex().child(if preferences {
                     secondary_button("catch-up-preferences", "Open Preferences").on_click(
                         cx.listener(|this, _, window, cx| {
-                            this.open_preferences_action(&commands::OpenPreferences, window, cx)
+                            this.open_settings_window_at(
+                                Some(crate::views::preferences::SettingsSection::CatchUp),
+                                window,
+                                cx,
+                            )
                         }),
                     )
                 } else {
@@ -890,9 +928,29 @@ impl AppWindow {
             conversation_id: conversation.clone(),
             point,
         });
+        if scene == DemoScene::CatchUpCaughtUp {
+            // Caught up means read to the end: no "New messages" line either,
+            // as in a live run, where the point follows that line.
+            use crate::models::timeline_model::TimelineRow;
+            let timeline = &mut self.models.timeline;
+            timeline
+                .rows
+                .retain(|row| !matches!(row, TimelineRow::UnreadDivider(_)));
+            timeline.unread_marker = None;
+            let rows = timeline.rows.len();
+            self.timeline_row_render_cache.invalidate();
+            self.sync_timeline_list_state_len(rows);
+        }
+        self.models.settings.catch_up.set_enabled(true);
+        if scene == DemoScene::CatchUpNoKey {
+            // The store is emptied too, so Settings says "No key saved" as the
+            // panel does.
+            self.catch_up_keys
+                .demo_empty_store(&mut self.models.settings.catch_up);
+        } else {
+            self.models.settings.catch_up.set_key_saved(key_saved);
+        }
         let settings = &mut self.models.settings.catch_up;
-        settings.set_enabled(true);
-        settings.set_key_saved(key_saved && scene != DemoScene::CatchUpNoKey);
         // Skipping the confirm step stands for a choice the person made, so
         // the scene makes it only with a key saved: never in a live run,
         // where the key is pasted later and the first send must ask (S27d).
