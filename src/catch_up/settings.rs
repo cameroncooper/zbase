@@ -85,6 +85,13 @@ impl CatchUpSettings {
     }
 }
 
+/// The one gate the Catch me up control, its keystroke and its command-palette
+/// entry all use (E6): the feature is on. Without a key the control still shows
+/// and the panel says no key is saved.
+pub fn catch_up_commands_available(settings: &CatchUpSettings) -> bool {
+    settings.enabled
+}
+
 /// Saves a pasted key to the secret store and records that one is saved.
 /// Text that does not look like a key is refused and nothing is stored.
 /// Returns the key as saved (invisible characters and quotes around it

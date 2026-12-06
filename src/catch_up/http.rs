@@ -184,4 +184,67 @@ mod tests {
         assert!(!shown.contains("summary"));
         assert_eq!(shown, "HttpResponse { status: 200, body_len: 24 }");
     }
+
+    /// A tiny server on this computer: answers each connection with `reply`
+    /// (or never answers when it is `None`) and counts the connections.
+    fn local_server(
+        reply: Option<&'static str>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = format!("http://{}/v1/messages", listener.local_addr().unwrap());
+        let count = std::sync::Arc::new(AtomicUsize::new(0));
+        let seen = std::sync::Arc::clone(&count);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut buffer = [0u8; 4096];
+                let _ = stream.read(&mut buffer);
+                match reply {
+                    Some(reply) => {
+                        let _ = stream.write_all(reply.as_bytes());
+                    }
+                    // Hold the connection open without a word.
+                    None => std::thread::sleep(Duration::from_secs(5)),
+                }
+            }
+        });
+        (address, count)
+    }
+
+    fn local_request(url: String) -> HttpRequest {
+        HttpRequest {
+            method: "POST".into(),
+            url,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: b"{}".to_vec(),
+        }
+    }
+
+    /// S26c: a redirect is never followed; the 302 comes back as the answer
+    /// (a failure for the summarizer) after exactly one request.
+    #[test]
+    fn a_redirect_is_never_followed() {
+        let (url, count) = local_server(Some(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/elsewhere\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        ));
+        let response = ReqwestTransport::new(Duration::from_secs(5))
+            .send(local_request(url))
+            .unwrap();
+        assert_eq!(response.status, 302);
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// S11: a service that never answers ends as "took too long", not a hang.
+    #[test]
+    fn a_silent_service_times_out() {
+        let (url, _) = local_server(None);
+        let started = std::time::Instant::now();
+        let result = ReqwestTransport::new(Duration::from_millis(300)).send(local_request(url));
+        assert_eq!(result.unwrap_err(), TransportError::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
 }

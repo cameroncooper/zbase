@@ -3180,6 +3180,7 @@ mod tests {
             unread_marker: None,
             account_display_name: Some("alice".to_string()),
             conversation_notifications: Vec::new(),
+            read_markers: Vec::new(),
         };
         store
             .persist_bootstrap_payload(&payload)

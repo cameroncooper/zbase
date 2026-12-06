@@ -82,10 +82,26 @@ pub enum DemoScene {
     ComposerAutocomplete,
     ReactionTooltip,
     ReactionTooltipLong,
+    /// Catch me up: a ready summary of #general's three missed messages.
+    CatchUp,
+    /// Catch me up: the confirm step before anything is sent.
+    CatchUpConfirm,
+    /// Catch me up: the messages are being gathered.
+    CatchUpGathering,
+    /// Catch me up: the summary is being written.
+    CatchUpLoading,
+    /// Catch me up: the service could not be reached.
+    CatchUpFailed,
+    /// Catch me up: on, but no key saved.
+    CatchUpNoKey,
+    /// Catch me up in the Alice DM after reading: the spans are offered.
+    CatchUpCaughtUp,
+    /// Catch me up on fictional Spanish lines in #design.
+    CatchUpSpanish,
 }
 
 impl DemoScene {
-    pub const ALL: [Self; 46] = [
+    pub const ALL: [Self; 54] = [
         Self::Chat,
         Self::ChatGrouped,
         Self::TeamDetails,
@@ -132,6 +148,14 @@ impl DemoScene {
         Self::ComposerAutocomplete,
         Self::ReactionTooltip,
         Self::ReactionTooltipLong,
+        Self::CatchUp,
+        Self::CatchUpConfirm,
+        Self::CatchUpGathering,
+        Self::CatchUpLoading,
+        Self::CatchUpFailed,
+        Self::CatchUpNoKey,
+        Self::CatchUpCaughtUp,
+        Self::CatchUpSpanish,
     ];
 
     pub fn slug(self) -> &'static str {
@@ -182,6 +206,14 @@ impl DemoScene {
             Self::ComposerAutocomplete => "composer-autocomplete",
             Self::ReactionTooltip => "reaction-tooltip",
             Self::ReactionTooltipLong => "reaction-tooltip-long",
+            Self::CatchUp => "catch-up",
+            Self::CatchUpConfirm => "catch-up-confirm",
+            Self::CatchUpGathering => "catch-up-gathering",
+            Self::CatchUpLoading => "catch-up-loading",
+            Self::CatchUpFailed => "catch-up-failed",
+            Self::CatchUpNoKey => "catch-up-no-key",
+            Self::CatchUpCaughtUp => "catch-up-caught-up",
+            Self::CatchUpSpanish => "catch-up-spanish",
         }
     }
 

@@ -54,6 +54,9 @@ pub fn install(cx: &mut App) {
             Some("Workspace"),
             cx,
         ),
+        // Installed once at launch; the handler does nothing while Catch me
+        // up is off (E6, challenge finding 18).
+        command_binding("cmd-shift-u", commands::CatchMeUp, Some("Workspace"), cx),
         command_binding(
             "cmd-shift-d",
             commands::ToggleDetailsPane,

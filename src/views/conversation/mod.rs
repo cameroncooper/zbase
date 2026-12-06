@@ -127,7 +127,13 @@ impl ConversationView {
                     this.open_composer_file_upload_with_paths(file_paths, cx);
                 }
             }))
-            .child(ConversationHeader.render(conversation, right_pane, find_in_chat.open, cx))
+            .child(ConversationHeader.render(
+                conversation,
+                right_pane,
+                find_in_chat.open,
+                crate::catch_up::settings::catch_up_commands_available(&settings.catch_up),
+                cx,
+            ))
             .when_some(connection_banner(connectivity, cx), |container, banner| {
                 container.child(banner)
             })
@@ -429,6 +435,7 @@ fn header_actions(
     member_count: u32,
     right_pane: &RightPaneMode,
     find_open: bool,
+    catch_up_available: bool,
 ) -> Vec<HeaderAction> {
     let is_dm = matches!(kind, ConversationKind::DirectMessage);
     let mut actions = vec![HeaderAction {
@@ -469,6 +476,18 @@ fn header_actions(
         active: *right_pane == RightPaneMode::Details,
         pane: Some(RightPaneMode::Details),
     });
+    // Only while "Summarize what I missed" is on (E6).
+    if catch_up_available {
+        actions.push(HeaderAction {
+            id: "conversation-header-catch-up",
+            icon: "assets/icons/catch-up.svg",
+            label: "Catch me up",
+            shortcut: "⇧⌘U",
+            count: None,
+            active: *right_pane == RightPaneMode::CatchUp,
+            pane: Some(RightPaneMode::CatchUp),
+        });
+    }
 
     actions
 }
@@ -479,6 +498,7 @@ impl ConversationHeader {
         conversation: &ConversationModel,
         right_pane: &RightPaneMode,
         find_open: bool,
+        catch_up_available: bool,
         cx: &mut Context<AppWindow>,
     ) -> AnyElement {
         let kind = &conversation.summary.kind;
@@ -596,6 +616,7 @@ impl ConversationHeader {
             member_count,
             right_pane,
             find_open,
+            catch_up_available,
         );
 
         div()
@@ -887,13 +908,39 @@ mod tests {
             ConversationKind::GroupDirectMessage,
             ConversationKind::Channel,
         ] {
-            let actions = header_actions(&kind, 2, &RightPaneMode::Hidden, false);
+            let actions = header_actions(&kind, 2, &RightPaneMode::Hidden, false, false);
             assert!(
                 actions
                     .iter()
                     .any(|action| action.pane == Some(RightPaneMode::Details)),
                 "{kind:?}"
             );
+        }
+    }
+
+    /// E6 / S2: the Catch me up control exists only while the feature is on,
+    /// in every kind of conversation, and shows pressed while its pane is open.
+    #[test]
+    fn catch_up_control_only_while_on() {
+        for kind in [
+            ConversationKind::DirectMessage,
+            ConversationKind::GroupDirectMessage,
+            ConversationKind::Channel,
+        ] {
+            let off = header_actions(&kind, 2, &RightPaneMode::Hidden, false, false);
+            assert!(
+                !off.iter()
+                    .any(|action| action.pane == Some(RightPaneMode::CatchUp)),
+                "{kind:?}"
+            );
+            let on = header_actions(&kind, 2, &RightPaneMode::CatchUp, false, true);
+            let control = on
+                .iter()
+                .find(|action| action.pane == Some(RightPaneMode::CatchUp))
+                .expect("the control shows while on");
+            assert_eq!(control.label, "Catch me up");
+            assert_eq!(control.shortcut, "⇧⌘U");
+            assert!(control.active);
         }
     }
 

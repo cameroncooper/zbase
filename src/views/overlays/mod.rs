@@ -129,7 +129,10 @@ impl OverlayHost {
                 ))
             })
             .when(overlay.command_palette_open, |container| {
-                container.child(Self::render_command_palette(cx))
+                container.child(Self::render_command_palette(
+                    overlay.command_palette_catch_up,
+                    cx,
+                ))
             })
             .when_some(overlay.fullscreen_image.as_ref(), |container, image| {
                 container.child(Self::render_fullscreen_image_overlay(image, viewport, cx))
@@ -1084,7 +1087,7 @@ impl OverlayHost {
         }
     }
 
-    fn render_command_palette(cx: &mut Context<AppWindow>) -> AnyElement {
+    fn render_command_palette(catch_up: bool, cx: &mut Context<AppWindow>) -> AnyElement {
         div()
             .mt(px(OVERLAY_TOP_PX))
             .w(px(400.))
@@ -1155,7 +1158,17 @@ impl OverlayHost {
                         "",
                         "mark-all-read",
                         cx,
-                    )),
+                    ))
+                    // Only while "Summarize what I missed" is on (E6).
+                    .when(catch_up, |rows| {
+                        rows.child(Self::command_palette_row(
+                            "overlay-command-catch-up",
+                            "Catch me up",
+                            "⌘⇧U",
+                            "catch-up",
+                            cx,
+                        ))
+                    }),
             )
             .into_any_element()
     }

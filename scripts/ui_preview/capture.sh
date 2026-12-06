@@ -22,7 +22,9 @@ ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 ALL_SCENES=(dm-details bots-dm featured-zoom featured-zoom-review bot-add bot-add-review bot-remove bots bot-details bot-access bot-unrestricted bot-commands team-details files-media files-documents files-empty chat chat-grouped chat-previews chat-previews-grouped chat-grouped-collapsed chat-previews-live identity-menu
   order-menu chat-states details details-dropdown thread thread-empty profile preferences preferences-catch-up quick-switcher
   quick-switcher-search search search-empty dm members members-filter-empty new-chat offline
-  inactive composer-format composer-autocomplete reaction-tooltip reaction-tooltip-long)
+  inactive composer-format composer-autocomplete reaction-tooltip reaction-tooltip-long
+  catch-up catch-up-confirm catch-up-gathering catch-up-loading catch-up-failed catch-up-no-key
+  catch-up-caught-up catch-up-spanish)
 THEMES=(light dark)
 OUT="$ROOT/target/ui_preview/shots"
 BUILD=1

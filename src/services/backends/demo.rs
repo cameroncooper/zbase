@@ -28,6 +28,54 @@ impl DemoBackend {
         }
     }
 
+    /// A catch-up span from the fixtures, with the same stopping rules as the
+    /// Keybase read: after the point, from the time cutoff, newest `limit`.
+    fn catch_up_span(
+        conversation_id: &ConversationId,
+        after: Option<&MessageId>,
+        since_ms: Option<i64>,
+        limit: usize,
+    ) -> crate::catch_up::controller::SpanPage {
+        let number = |id: &MessageId| id.0.parse::<u64>().ok();
+        let after = after.and_then(number);
+        let spanish_scene = conversation_id.0 == demo::DEMO_DESIGN_ID
+            && crate::app::demo::DemoScene::from_env()
+                == crate::app::demo::DemoScene::CatchUpSpanish;
+        let source = if spanish_scene {
+            demo::demo_spanish_catch_up_messages()
+        } else {
+            demo::demo_conversation_messages(conversation_id)
+        };
+        let mut messages: Vec<_> = source
+            .into_iter()
+            .filter(|message| match (after, number(&message.id)) {
+                (Some(after), Some(id)) => id > after,
+                _ => true,
+            })
+            .filter(|message| match (since_ms, message.timestamp_ms) {
+                (Some(since), Some(time)) => time >= since,
+                _ => true,
+            })
+            .collect();
+        let newest_message = messages.iter().filter_map(|m| number(&m.id)).max();
+        if messages.len() > limit {
+            messages.drain(..messages.len() - limit);
+        }
+        crate::catch_up::controller::SpanPage {
+            entries: messages
+                .into_iter()
+                .map(|record| crate::catch_up::controller::SpanEntry {
+                    author_username: record.author_id.0.clone(),
+                    exploding: false,
+                    record,
+                })
+                .collect(),
+            complete: true,
+            total_about: None,
+            newest_message,
+        }
+    }
+
     pub fn conversation_events(conversation_id: ConversationId) -> Vec<BackendEvent> {
         let typing =
             (conversation_id.0 == demo::DEMO_GENERAL_ID).then(|| BackendEvent::TypingUpdated {
@@ -175,6 +223,26 @@ impl ChatBackend for DemoBackend {
                 operation,
                 ..
             } => self.bot_events(ConversationId::new(conversation.0), request, operation),
+            RoutedBackendCommand::LoadCatchUpSpan {
+                conversation,
+                request,
+                after,
+                since_ms,
+                limit,
+                ..
+            } => {
+                let conversation_id = ConversationId::new(conversation.0);
+                vec![BackendEvent::CatchUpSpan {
+                    result: Ok(Self::catch_up_span(
+                        &conversation_id,
+                        after.as_ref(),
+                        since_ms,
+                        limit,
+                    )),
+                    conversation_id,
+                    request,
+                }]
+            }
             RoutedBackendCommand::LoadConversation { conversation, .. } => {
                 Self::conversation_events(ConversationId::new(conversation.0))
             }

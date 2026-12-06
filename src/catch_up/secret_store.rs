@@ -236,20 +236,6 @@ mod windows_store {
     }
 }
 
-// Same parsing as `env_flag` in src/app/window.rs, kept private here.
-#[cfg(all(not(test), feature = "demo-fixtures"))]
-fn env_flag(name: &str) -> bool {
-    std::env::var(name)
-        .ok()
-        .map(|raw| {
-            matches!(
-                raw.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
-        .unwrap_or(false)
-}
-
 #[cfg(test)]
 pub fn default_secret_store() -> Box<dyn SecretStore> {
     Box::new(MemorySecretStore::new())
@@ -258,7 +244,12 @@ pub fn default_secret_store() -> Box<dyn SecretStore> {
 #[cfg(not(test))]
 pub fn default_secret_store() -> Box<dyn SecretStore> {
     #[cfg(feature = "demo-fixtures")]
-    if env_flag("ZBASE_BENCH_USE_DEMO") && env_flag("ZBASE_BENCH_SKIP_BACKEND") {
+    if super::service::demo_backend_in_use() {
+        // The live switch starts empty: the one real request uses a key pasted
+        // into this in-memory store at that moment, never a fictional one.
+        if super::service::demo_live() {
+            return Box::new(MemorySecretStore::new());
+        }
         return Box::new(MemorySecretStore::with_key(ApiKey::new(
             "sk-demo-fictional-key-for-screenshots-demo",
         )));

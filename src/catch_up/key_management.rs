@@ -155,6 +155,24 @@ impl KeyManagement {
         self.hint_loaded = false;
     }
 
+    /// The saved key, read from the store now, for one summary request; the
+    /// caller drops it when the request is made. `Ok(None)` only when the
+    /// store truly holds none; a store that cannot be read just now (a locked
+    /// Keychain, a refused prompt) is its own failure, never "no key" (S20e).
+    pub fn load_key(
+        &self,
+    ) -> Result<Option<super::key::ApiKey>, super::summarizer::SummarizeError> {
+        self.store.load().map_err(|error| {
+            tracing::debug!(%error, "catch_up.key.load_failed");
+            match error {
+                SecretError::Unavailable(label) => {
+                    super::summarizer::SummarizeError::KeyStoreUnavailable(label)
+                }
+                SecretError::NotAKey => super::summarizer::SummarizeError::NoKey,
+            }
+        })
+    }
+
     pub fn row_state(&self, settings: &CatchUpSettings) -> KeyRowState {
         let has_key = settings.key_saved;
         let status = match (&self.hint, has_key) {

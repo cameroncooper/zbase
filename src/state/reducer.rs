@@ -32,8 +32,8 @@ use super::{
     event::{AppEvent, BackendEvent, BootstrapSource},
     ids::{ClientMessageId, OpId, QueryId},
     state::{
-        BootPhase, ConnectionState, UiSidebarRowState, UiSidebarSectionState, UiState,
-        UserProfileState,
+        BootPhase, CatchUpPoint, ConnectionState, UiSidebarRowState, UiSidebarSectionState,
+        UiState, UserProfileState,
     },
 };
 
@@ -152,12 +152,22 @@ fn reduce_ui_action(state: &mut UiState, action: UiAction) -> ReducerOutput {
             }
         }
         UiAction::Navigate(route) => {
+            let previous = previous_route_conversation(state);
             state.navigation.current_route = Some(route.clone());
             state.sidebar.highlighted_route = Some(route.clone());
 
             let Some(conversation_id) = conversation_id_from_route(&route) else {
+                // Leaving for Activity, Search or a home page leaves the
+                // conversation too (E2).
+                state.backend.catch_up_points.clear();
                 return ReducerOutput::default();
             };
+            // Any way in (a click, Back or Forward, the launch) is an arrival:
+            // the point is taken now, before this visit marks anything read.
+            if previous.as_ref() != Some(&conversation_id) {
+                forget_catch_up_points_except(state, &conversation_id);
+                note_catch_up_arrival(state, &conversation_id);
+            }
 
             let changed = state.timeline.conversation_id.as_ref() != Some(&conversation_id);
             state.timeline.conversation_id = Some(conversation_id.clone());
@@ -193,12 +203,21 @@ fn reduce_ui_action(state: &mut UiState, action: UiAction) -> ReducerOutput {
             ReducerOutput { effects }
         }
         UiAction::NavigateQuiet(route) => {
+            let previous = previous_route_conversation(state);
             state.navigation.current_route = Some(route.clone());
             state.sidebar.highlighted_route = Some(route.clone());
 
             let Some(conversation_id) = conversation_id_from_route(&route) else {
+                state.backend.catch_up_points.clear();
                 return ReducerOutput::default();
             };
+            // A jump from search or activity is an arrival too, even back into
+            // the conversation the timeline still holds; its mark-read comes
+            // later, from scrolling.
+            if previous.as_ref() != Some(&conversation_id) {
+                forget_catch_up_points_except(state, &conversation_id);
+                note_catch_up_arrival(state, &conversation_id);
+            }
 
             let changed = state.timeline.conversation_id.as_ref() != Some(&conversation_id);
             state.timeline.conversation_id = Some(conversation_id.clone());
@@ -669,12 +688,39 @@ fn reduce_ui_action(state: &mut UiState, action: UiAction) -> ReducerOutput {
         UiAction::MarkConversationRead {
             conversation_id,
             message_id,
-        } => ReducerOutput {
-            effects: vec![Effect::Backend(BackendCommand::MarkRead {
-                conversation_id,
-                message_id,
-            })],
-        },
+            arrival,
+        } => {
+            // Before the mark-read goes out, so the point is where the person
+            // left off, not where the mark-read moves the marker.
+            if arrival {
+                note_catch_up_arrival(state, &conversation_id);
+            }
+            ReducerOutput {
+                effects: vec![Effect::Backend(BackendCommand::MarkRead {
+                    conversation_id,
+                    message_id,
+                })],
+            }
+        }
+        UiAction::CatchUpArrival { conversation_id } => {
+            note_catch_up_arrival(state, &conversation_id);
+            ReducerOutput::default()
+        }
+        #[cfg(any(test, feature = "demo-fixtures"))]
+        UiAction::DemoSeedCatchUp {
+            conversation_id,
+            point,
+        } => {
+            match point {
+                Some(point) => {
+                    state.backend.catch_up_points.insert(conversation_id, point);
+                }
+                None => {
+                    state.backend.catch_up_points.remove(&conversation_id);
+                }
+            }
+            ReducerOutput::default()
+        }
         UiAction::ReturnToLatestMessages => {
             let Some(conversation_id) = state.timeline.conversation_id.clone() else {
                 return ReducerOutput::default();
@@ -827,6 +873,9 @@ fn reduce_backend_event(state: &mut UiState, event: BackendEvent) -> ReducerOutp
         state.new_chat.people_dirty = true;
     }
     match event {
+        // The window takes these before the store; one that slips through
+        // is dropped, so message text is never kept in the store.
+        BackendEvent::CatchUpSpan { .. } => {}
         BackendEvent::AccountConnected { account_id } => {
             if let Some(account) = state.backend.accounts.get_mut(&account_id) {
                 account.connection_state = ConnectionState::Connected;
@@ -908,6 +957,19 @@ fn reduce_backend_event(state: &mut UiState, event: BackendEvent) -> ReducerOutp
                     .conversation_notifications
                     .insert(conversation_id, settings);
             }
+            // A marker that moved on since the service was asked is kept: a
+            // read position only goes forward here.
+            let service_markers = !payload.read_markers.is_empty();
+            for (conversation_id, read) in payload.read_markers {
+                if let Ok(read) = read.0.parse::<u64>() {
+                    let marker = state
+                        .backend
+                        .catch_up_read_markers
+                        .entry(conversation_id)
+                        .or_insert(read);
+                    *marker = (*marker).max(read);
+                }
+            }
 
             let workspace_id = state
                 .workspace
@@ -939,6 +1001,20 @@ fn reduce_backend_event(state: &mut UiState, event: BackendEvent) -> ReducerOutp
                     state.sidebar.highlighted_route = Some(route);
                 }
                 state.timeline.unread_marker = payload.unread_marker;
+            }
+            // The conversation open at launch is an arrival once the service's
+            // read positions are known (S4); a cache bootstrap has none.
+            if service_markers
+                && let Some(conversation_id) = state.timeline.conversation_id.clone()
+                && state
+                    .navigation
+                    .current_route
+                    .as_ref()
+                    .and_then(conversation_id_from_route)
+                    .as_ref()
+                    == Some(&conversation_id)
+            {
+                note_catch_up_arrival(state, &conversation_id);
             }
             if state.timeline.conversation_id == payload.selected_conversation_id {
                 for message in payload.selected_messages {
@@ -2000,12 +2076,116 @@ fn reduce_backend_event(state: &mut UiState, event: BackendEvent) -> ReducerOutp
     ReducerOutput::default()
 }
 
+/// The newest message number known for a conversation: its inbox preview, or
+/// the open timeline's newest message.
+fn newest_message_number(state: &UiState, conversation: &ConversationId) -> Option<u64> {
+    let from_summary = state
+        .workspace
+        .channels
+        .iter()
+        .chain(state.workspace.direct_messages.iter())
+        .find(|summary| summary.id == *conversation)
+        .and_then(|summary| summary.last_message.as_ref())
+        .and_then(|preview| preview.message_id.as_ref())
+        .and_then(|id| id.0.parse::<u64>().ok());
+    let from_timeline = (state.timeline.conversation_id.as_ref() == Some(conversation))
+        .then(|| {
+            state
+                .timeline
+                .messages
+                .iter()
+                .filter_map(|message| message.id.0.parse::<u64>().ok())
+                .max()
+        })
+        .flatten();
+    from_summary.max(from_timeline)
+}
+
+fn unread_count_of(state: &UiState, conversation: &ConversationId) -> u32 {
+    state
+        .workspace
+        .channels
+        .iter()
+        .chain(state.workspace.direct_messages.iter())
+        .find(|summary| summary.id == *conversation)
+        .map(|summary| summary.unread_count)
+        .unwrap_or(0)
+}
+
+/// The person arrived in a conversation: if they had missed messages, the
+/// catch-up point is set to the last one they had read (or, with the read
+/// position unknown, about `unread_count` numbers back, marked approximate).
+/// A later arrival with a larger gap replaces it; a smaller one does not.
+fn note_catch_up_arrival(state: &mut UiState, conversation: &ConversationId) {
+    let Some(newest) = newest_message_number(state, conversation) else {
+        return;
+    };
+    let candidate = match state.backend.catch_up_read_markers.get(conversation) {
+        Some(&read) if read < newest => Some((read, false)),
+        Some(_) => None,
+        None => {
+            let unread = u64::from(unread_count_of(state, conversation));
+            (unread > 0).then(|| (newest.saturating_sub(unread), true))
+        }
+    };
+    let Some((read, approximate)) = candidate else {
+        return;
+    };
+    // A larger gap replaces the point; so does an exact position over an
+    // approximate one.
+    let replaces = state
+        .backend
+        .catch_up_points
+        .get(conversation)
+        .and_then(|point| {
+            point
+                .message_id
+                .0
+                .parse::<u64>()
+                .ok()
+                .map(|existing| (existing, point.approximate))
+        })
+        .is_none_or(|(existing, was_approximate)| {
+            read < existing || (was_approximate && !approximate)
+        });
+    if replaces {
+        state.backend.catch_up_points.insert(
+            conversation.clone(),
+            CatchUpPoint {
+                message_id: MessageId::new(read.to_string()),
+                approximate,
+            },
+        );
+    }
+}
+
+/// The conversation the current route shows, before a navigation replaces it.
+fn previous_route_conversation(state: &UiState) -> Option<ConversationId> {
+    state
+        .navigation
+        .current_route
+        .as_ref()
+        .and_then(conversation_id_from_route)
+}
+
+/// Leaving a conversation forgets its catch-up point (memory only).
+fn forget_catch_up_points_except(state: &mut UiState, conversation: &ConversationId) {
+    state
+        .backend
+        .catch_up_points
+        .retain(|id, _| id == conversation);
+}
+
 fn remember_read_position(
     state: &mut UiState,
     conversation: &ConversationId,
     read: Option<&MessageId>,
 ) {
     if let Some(read) = read.and_then(|id| id.0.parse::<u64>().ok()) {
+        state
+            .backend
+            .catch_up_read_markers
+            .insert(conversation.clone(), read);
         // Another client can intentionally mark a conversation unread.
         state
             .backend
@@ -3971,6 +4151,316 @@ mod tests {
             },
         );
         assert!(state.workspace.channels[0].unread_count > 0);
+    }
+
+    /// A channel whose newest message is `newest`, with `unread` unread.
+    fn catch_up_state(id: &ConversationId, newest: &str, unread: u32) -> UiState {
+        let mut state = UiState::default();
+        let mut summary = channel_summary(&id.0, "general");
+        summary.last_message = MessagePreview::from_message(&message(id, newest, 100));
+        summary.unread_count = unread;
+        state.workspace.channels.push(summary);
+        state
+    }
+
+    fn arrive(state: &mut UiState, id: &ConversationId) {
+        reduce_ui_action(
+            state,
+            UiAction::Navigate(Route::Channel {
+                workspace_id: WorkspaceId::new("workspace"),
+                channel_id: ChannelId::new(&id.0),
+            }),
+        );
+        reduce_ui_action(
+            state,
+            UiAction::MarkConversationRead {
+                conversation_id: id.clone(),
+                message_id: None,
+                arrival: true,
+            },
+        );
+    }
+
+    fn point_of(state: &UiState, id: &ConversationId) -> Option<(String, bool)> {
+        state
+            .backend
+            .catch_up_points
+            .get(id)
+            .map(|point| (point.message_id.0.clone(), point.approximate))
+    }
+
+    /// S4: the bootstrap's read marker, then arrival, then Keybase's own
+    /// read-marker events after the mark-read: the point stays where the
+    /// person left off.
+    #[test]
+    fn catch_up_point_follows_keybase_order_on_arrival() {
+        let id = ConversationId::new("kb_conv:general");
+        let mut state = catch_up_state(&id, "1017", 3);
+        reduce_backend_event(
+            &mut state,
+            BackendEvent::BootstrapLoaded {
+                source: BootstrapSource::Server,
+                account_id: AccountId::new("account"),
+                payload: super::super::event::BootstrapPayload {
+                    read_markers: vec![(id.clone(), MessageId::new("1014"))],
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(state.backend.catch_up_read_markers.get(&id), Some(&1014));
+        assert!(
+            !state.backend.confirmed_read_positions.contains_key(&id),
+            "the badge map is not seeded (F2)"
+        );
+        let output = reduce_ui_action(
+            &mut state,
+            UiAction::MarkConversationRead {
+                conversation_id: id.clone(),
+                message_id: None,
+                arrival: true,
+            },
+        );
+        assert!(matches!(
+            output.effects.as_slice(),
+            [Effect::Backend(BackendCommand::MarkRead { .. })]
+        ));
+        assert_eq!(point_of(&state, &id), Some(("1014".into(), false)));
+        for event in [
+            BackendEvent::ConversationUnreadChanged {
+                conversation_id: id.clone(),
+                unread_count: 0,
+                mention_count: 0,
+                read_upto: Some(MessageId::new("1017")),
+            },
+            BackendEvent::ReadMarkerUpdated {
+                conversation_id: id.clone(),
+                read_upto: Some(MessageId::new("1017")),
+            },
+        ] {
+            reduce_backend_event(&mut state, event);
+        }
+        assert_eq!(state.backend.catch_up_read_markers.get(&id), Some(&1017));
+        assert_eq!(point_of(&state, &id), Some(("1014".into(), false)));
+    }
+
+    /// S19c: a message arriving while the person watches, and its mark-read,
+    /// never move the point.
+    #[test]
+    fn a_live_message_does_not_shrink_the_point() {
+        let id = ConversationId::new("kb_conv:general");
+        let mut state = catch_up_state(&id, "1017", 3);
+        state.backend.catch_up_read_markers.insert(id.clone(), 1014);
+        arrive(&mut state, &id);
+        reduce_backend_event(
+            &mut state,
+            BackendEvent::ReadMarkerUpdated {
+                conversation_id: id.clone(),
+                read_upto: Some(MessageId::new("1017")),
+            },
+        );
+        reduce_backend_event(
+            &mut state,
+            BackendEvent::MessageUpserted(message(&id, "1018", 300)),
+        );
+        reduce_ui_action(
+            &mut state,
+            UiAction::MarkConversationRead {
+                conversation_id: id.clone(),
+                message_id: None,
+                arrival: false,
+            },
+        );
+        assert_eq!(point_of(&state, &id), Some(("1014".into(), false)));
+    }
+
+    /// Nothing missed: no point. Focus back after more arrived while away:
+    /// the larger gap replaces it; a smaller one does not.
+    #[test]
+    fn caught_up_arrival_sets_no_point_and_larger_gaps_replace() {
+        let id = ConversationId::new("kb_conv:general");
+        let mut state = catch_up_state(&id, "1017", 0);
+        state.backend.catch_up_read_markers.insert(id.clone(), 1017);
+        arrive(&mut state, &id);
+        assert_eq!(point_of(&state, &id), None);
+
+        state.backend.catch_up_read_markers.insert(id.clone(), 1015);
+        reduce_ui_action(
+            &mut state,
+            UiAction::CatchUpArrival {
+                conversation_id: id.clone(),
+            },
+        );
+        assert_eq!(point_of(&state, &id), Some(("1015".into(), false)));
+        state.backend.catch_up_read_markers.insert(id.clone(), 1016);
+        reduce_ui_action(
+            &mut state,
+            UiAction::CatchUpArrival {
+                conversation_id: id.clone(),
+            },
+        );
+        assert_eq!(point_of(&state, &id), Some(("1015".into(), false)));
+        state.backend.catch_up_read_markers.insert(id.clone(), 1010);
+        reduce_ui_action(
+            &mut state,
+            UiAction::CatchUpArrival {
+                conversation_id: id.clone(),
+            },
+        );
+        assert_eq!(point_of(&state, &id), Some(("1010".into(), false)));
+    }
+
+    /// E2: with the read position unknown, about `unread_count` back, marked
+    /// approximate.
+    #[test]
+    fn unknown_read_position_gives_an_approximate_point() {
+        let id = ConversationId::new("kb_conv:general");
+        let mut state = catch_up_state(&id, "1017", 3);
+        arrive(&mut state, &id);
+        assert_eq!(point_of(&state, &id), Some(("1014".into(), true)));
+    }
+
+    /// Leaving forgets the point; nothing is kept for later.
+    #[test]
+    fn leaving_forgets_the_point() {
+        let id = ConversationId::new("kb_conv:general");
+        let other = ConversationId::new("kb_conv:other");
+        let mut state = catch_up_state(&id, "1017", 3);
+        state
+            .workspace
+            .channels
+            .push(channel_summary(&other.0, "other"));
+        state.backend.catch_up_read_markers.insert(id.clone(), 1014);
+        arrive(&mut state, &id);
+        assert!(point_of(&state, &id).is_some());
+        arrive(&mut state, &other);
+        assert_eq!(point_of(&state, &id), None);
+    }
+
+    /// A jump from search is an arrival too.
+    #[test]
+    fn a_quiet_jump_sets_the_point() {
+        let id = ConversationId::new("kb_conv:general");
+        let mut state = catch_up_state(&id, "1017", 3);
+        state.backend.catch_up_read_markers.insert(id.clone(), 1012);
+        reduce_ui_action(
+            &mut state,
+            UiAction::NavigateQuiet(Route::Channel {
+                workspace_id: WorkspaceId::new("workspace"),
+                channel_id: ChannelId::new(&id.0),
+            }),
+        );
+        assert_eq!(point_of(&state, &id), Some(("1012".into(), false)));
+    }
+
+    fn channel_route(id: &ConversationId) -> Route {
+        Route::Channel {
+            workspace_id: WorkspaceId::new("workspace"),
+            channel_id: ChannelId::new(&id.0),
+        }
+    }
+
+    /// Back and Forward (a plain `Navigate`, with no arrival mark-read) are
+    /// arrivals: the point is taken before anything marks the visit read.
+    #[test]
+    fn navigating_back_into_a_conversation_is_an_arrival() {
+        let id = ConversationId::new("kb_conv:general");
+        let mut state = catch_up_state(&id, "1017", 3);
+        state.backend.catch_up_read_markers.insert(id.clone(), 1013);
+        reduce_ui_action(&mut state, UiAction::Navigate(channel_route(&id)));
+        assert_eq!(point_of(&state, &id), Some(("1013".into(), false)));
+    }
+
+    /// Going to Activity leaves the conversation: coming back with nothing
+    /// new is "nothing missed", and a jump back in with more is an arrival,
+    /// though the timeline still holds that conversation.
+    #[test]
+    fn leaving_for_activity_and_back_starts_afresh() {
+        let id = ConversationId::new("kb_conv:general");
+        let mut state = catch_up_state(&id, "1017", 3);
+        state.backend.catch_up_read_markers.insert(id.clone(), 1014);
+        reduce_ui_action(&mut state, UiAction::Navigate(channel_route(&id)));
+        assert_eq!(point_of(&state, &id), Some(("1014".into(), false)));
+        state.backend.catch_up_read_markers.insert(id.clone(), 1017);
+        reduce_ui_action(
+            &mut state,
+            UiAction::Navigate(Route::Activity {
+                workspace_id: WorkspaceId::new("workspace"),
+            }),
+        );
+        assert_eq!(point_of(&state, &id), None);
+        reduce_ui_action(&mut state, UiAction::Navigate(channel_route(&id)));
+        assert_eq!(point_of(&state, &id), None, "nothing new: nothing missed");
+
+        reduce_ui_action(
+            &mut state,
+            UiAction::Navigate(Route::Activity {
+                workspace_id: WorkspaceId::new("workspace"),
+            }),
+        );
+        state.backend.catch_up_read_markers.insert(id.clone(), 1015);
+        reduce_ui_action(&mut state, UiAction::NavigateQuiet(channel_route(&id)));
+        assert_eq!(point_of(&state, &id), Some(("1015".into(), false)));
+    }
+
+    /// S4, the launch conversation: once the service's read positions arrive,
+    /// the conversation open at launch gets its point, before the launch's
+    /// own mark-read moves the marker.
+    #[test]
+    fn the_launch_conversation_gets_its_point_at_bootstrap() {
+        let id = ConversationId::new("kb_conv:general");
+        let mut state = catch_up_state(&id, "1017", 3);
+        state.timeline.conversation_id = Some(id.clone());
+        state.navigation.current_route = Some(channel_route(&id));
+        reduce_backend_event(
+            &mut state,
+            BackendEvent::BootstrapLoaded {
+                source: BootstrapSource::Server,
+                account_id: AccountId::new("account"),
+                payload: super::super::event::BootstrapPayload {
+                    read_markers: vec![(id.clone(), MessageId::new("1011"))],
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(point_of(&state, &id), Some(("1011".into(), false)));
+    }
+
+    /// A read position only moves forward: a bootstrap carrying an older
+    /// marker than one already seen keeps the newer one.
+    #[test]
+    fn a_bootstrap_never_moves_a_read_position_back() {
+        let id = ConversationId::new("kb_conv:general");
+        let mut state = catch_up_state(&id, "1017", 3);
+        state.backend.catch_up_read_markers.insert(id.clone(), 1016);
+        reduce_backend_event(
+            &mut state,
+            BackendEvent::BootstrapLoaded {
+                source: BootstrapSource::Server,
+                account_id: AccountId::new("account"),
+                payload: super::super::event::BootstrapPayload {
+                    read_markers: vec![(id.clone(), MessageId::new("1012"))],
+                    ..Default::default()
+                },
+            },
+        );
+        assert_eq!(state.backend.catch_up_read_markers.get(&id), Some(&1016));
+    }
+
+    /// An exact position replaces an approximate point.
+    #[test]
+    fn an_exact_position_replaces_an_approximate_point() {
+        let id = ConversationId::new("kb_conv:general");
+        let mut state = catch_up_state(&id, "1017", 3);
+        arrive(&mut state, &id);
+        assert_eq!(point_of(&state, &id), Some(("1014".into(), true)));
+        state.backend.catch_up_read_markers.insert(id.clone(), 1015);
+        reduce_ui_action(
+            &mut state,
+            UiAction::CatchUpArrival {
+                conversation_id: id.clone(),
+            },
+        );
+        assert_eq!(point_of(&state, &id), Some(("1015".into(), false)));
     }
 
     #[test]

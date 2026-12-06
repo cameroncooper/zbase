@@ -116,7 +116,10 @@ impl RightPaneHost {
     ) -> AnyElement {
         let content = match navigation.right_pane {
             RightPaneMode::Hidden => div().into_any_element(),
-            RightPaneMode::Bots => bot_panel.unwrap_or_else(|| div().into_any_element()),
+            // Both panes are drawn by the window, which holds their state.
+            RightPaneMode::Bots | RightPaneMode::CatchUp => {
+                bot_panel.unwrap_or_else(|| div().into_any_element())
+            }
             RightPaneMode::Thread => ThreadPane.render(
                 thread,
                 timeline,
