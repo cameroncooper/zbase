@@ -56,6 +56,7 @@ pub enum DemoScene {
     ThreadEmpty,
     Profile,
     Preferences,
+    PreferencesCatchUp,
     QuickSwitcher,
     QuickSwitcherSearch,
     Search,
@@ -84,7 +85,7 @@ pub enum DemoScene {
 }
 
 impl DemoScene {
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 46] = [
         Self::Chat,
         Self::ChatGrouped,
         Self::TeamDetails,
@@ -111,6 +112,7 @@ impl DemoScene {
         Self::ThreadEmpty,
         Self::Profile,
         Self::Preferences,
+        Self::PreferencesCatchUp,
         Self::QuickSwitcher,
         Self::QuickSwitcherSearch,
         Self::Search,
@@ -160,6 +162,7 @@ impl DemoScene {
             Self::ThreadEmpty => "thread-empty",
             Self::Profile => "profile",
             Self::Preferences => "preferences",
+            Self::PreferencesCatchUp => "preferences-catch-up",
             Self::QuickSwitcher => "quick-switcher",
             Self::QuickSwitcherSearch => "quick-switcher-search",
             Self::Search => "search",

@@ -2,6 +2,10 @@
 //! macOS System Settings. Only settings that change the app are listed. Shown in
 //! its own window (see `settings_window`); every control writes back through the
 //! main window, which owns and persists the settings.
+use crate::catch_up::{
+    key_management::{KeyRowState, NoticeTone},
+    service::{SERVICE_NAME, VENDOR_NAME},
+};
 use crate::services::notifications_service::{self, NotificationPermission};
 use crate::views::typography;
 use crate::{
@@ -11,9 +15,9 @@ use crate::{
         settings_model::{Density, SettingsModel, SidebarMode, SidebarStyle, TextSize, ThemeMode},
     },
     views::{
-        accent, accent_strong, app_window::AppWindow, avatar::Avatar, field_border, is_dark_theme,
-        secondary_button, section_label, shell_border, success, text_primary, text_secondary, tint,
-        warning,
+        accent, accent_strong, app_window::AppWindow, avatar::Avatar, danger, field_border,
+        is_dark_theme, secondary_button, section_label, shell_border, success, text_primary,
+        text_secondary, tint, warning,
     },
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -38,6 +42,8 @@ pub struct PreferencesContext {
     pub updates: crate::services::updates::UpdateSnapshot,
     pub notification_permission: NotificationPermission,
     pub account: Option<AccountSummary>,
+    /// Catch-up summaries: what the key row shows.
+    pub catch_up_key: KeyRowState,
 }
 
 #[derive(Clone, Debug)]
@@ -255,6 +261,10 @@ impl PreferencesView {
                     .when(!notification_rows.is_empty(), |content| {
                         content.child(section("Notifications", notification_rows))
                     })
+                    .child(section(
+                        "Catch-up summaries",
+                        catch_up_rows(settings, &context.catch_up_key, app),
+                    ))
                     .child(section("Accessibility", vec![motion_row]))
                     .child(section(
                         "Updates",
@@ -305,6 +315,94 @@ fn notifications_row(permission: NotificationPermission) -> Option<AnyElement> {
         .on_click(move |_, _, _| act())
         .into_any_element();
     Some(setting_row("Desktop notifications", description, button))
+}
+
+/// Catch-up summaries: the switch, and while it is on, the key row with Paste,
+/// Check and Remove and the notice under it. The key itself is never shown;
+/// the row reads only "Key saved (ends …ab12)".
+fn catch_up_rows(
+    settings: &SettingsModel,
+    key: &KeyRowState,
+    app: &WeakEntity<AppWindow>,
+) -> Vec<AnyElement> {
+    let enabled = settings.catch_up.enabled;
+    let mut rows = vec![setting_row(
+        "Summarize what I missed",
+        format!(
+            "Adds a Catch me up button to conversations. When you ask, the messages you missed are sent to {SERVICE_NAME} ({VENDOR_NAME}) with your own key. Off, nothing is sent."
+        ),
+        toggle("preferences-catch-up", enabled, app, move |this, cx| {
+            this.set_catch_up_enabled(!enabled, cx);
+        }),
+    )];
+    // The key row shows while the feature is on, and while it is off only if a
+    // key is still saved, so the key can always be removed.
+    if !enabled && !key.has_key {
+        return rows;
+    }
+    let buttons = div()
+        .flex()
+        .gap(px(8.))
+        .when(enabled, |row| {
+            row.child(
+                secondary_button("settings-catch-up-paste-key", "Paste key")
+                    .on_click(update_app(app, |this, cx| this.paste_catch_up_key(cx))),
+            )
+        })
+        .when(enabled && key.has_key, |row| {
+            row.child(
+                secondary_button(
+                    "settings-catch-up-check-key",
+                    if key.checking {
+                        "Checking…"
+                    } else {
+                        "Check key"
+                    },
+                )
+                .on_click(update_app(app, |this, cx| this.check_catch_up_key(cx))),
+            )
+        })
+        .when(key.has_key, |row| {
+            row.child(
+                secondary_button("settings-catch-up-remove-key", "Remove key")
+                    .on_click(update_app(app, |this, cx| this.remove_catch_up_key(cx))),
+            )
+        });
+    rows.push(setting_row(
+        format!("Your {SERVICE_NAME} key"),
+        if !enabled {
+            format!(
+                "{}. Not used while Summarize what I missed is off.",
+                key.status
+            )
+        } else if key.has_key {
+            key.status.clone()
+        } else {
+            format!(
+                "{}. Copy it from {VENDOR_NAME}'s site, then click Paste key.",
+                key.status
+            )
+        },
+        buttons.into_any_element(),
+    ));
+    if let Some(notice) = &key.notice {
+        let color = match notice.tone() {
+            NoticeTone::Neutral => text_secondary(),
+            NoticeTone::Good => success(),
+            NoticeTone::Warning => warning(),
+            NoticeTone::Bad => danger(),
+        };
+        rows.push(
+            div()
+                .px_4()
+                .py_2()
+                .text_size(typography::caption())
+                .text_color(rgb(color))
+                .child(notice.words())
+                .into_any_element(),
+        );
+    }
+    rows
 }
 
 /// The sample uses the same inherited scale as the rest of Settings.
@@ -441,7 +539,9 @@ fn section(title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
         .into_any_element()
 }
 
-fn row_text(title: &'static str, description: &'static str) -> gpui_kit::Div {
+fn row_text(title: impl Into<SharedString>, description: impl Into<SharedString>) -> gpui_kit::Div {
+    let title = title.into();
+    let description = description.into();
     div()
         .flex_1()
         .min_w(px(0.))
@@ -466,7 +566,11 @@ fn row_text(title: &'static str, description: &'static str) -> gpui_kit::Div {
 }
 
 /// Label and description on the left, the control on the right.
-fn setting_row(title: &'static str, description: &'static str, control: AnyElement) -> AnyElement {
+fn setting_row(
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    control: AnyElement,
+) -> AnyElement {
     div()
         .min_h(px(56.))
         .px(px(16.))

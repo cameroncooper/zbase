@@ -5,7 +5,7 @@
 #
 # Scenes: team-details chat chat-grouped chat-previews chat-previews-grouped chat-grouped-collapsed chat-previews-live
 # identity-menu order-menu chat-states
-# thread thread-empty profile preferences
+# thread thread-empty profile preferences preferences-catch-up
 # quick-switcher quick-switcher-search search search-empty dm members
 # members-filter-empty new-chat offline inactive composer-format composer-autocomplete
 # reaction-tooltip reaction-tooltip-long (default: all).
@@ -20,7 +20,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 ALL_SCENES=(dm-details bots-dm featured-zoom featured-zoom-review bot-add bot-add-review bot-remove bots bot-details bot-access bot-unrestricted bot-commands team-details files-media files-documents files-empty chat chat-grouped chat-previews chat-previews-grouped chat-grouped-collapsed chat-previews-live identity-menu
-  order-menu chat-states details details-dropdown thread thread-empty profile preferences quick-switcher
+  order-menu chat-states details details-dropdown thread thread-empty profile preferences preferences-catch-up quick-switcher
   quick-switcher-search search search-empty dm members members-filter-empty new-chat offline
   inactive composer-format composer-autocomplete reaction-tooltip reaction-tooltip-long)
 THEMES=(light dark)
@@ -125,7 +125,7 @@ for scene in "${SCENES[@]}"; do
 
     # The Settings scene is its own window; everything else is the main window.
     title_args=()
-    [[ "$scene" == preferences ]] && title_args=(Settings)
+    [[ "$scene" == preferences || "$scene" == preferences-catch-up ]] && title_args=(Settings)
     wid=""
     deadline=$((SECONDS + WINDOW_TIMEOUT_SECS))
     while [[ $SECONDS -lt $deadline ]]; do

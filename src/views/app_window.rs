@@ -401,6 +401,8 @@ pub struct AppWindow {
     last_mark_read_attempt: HashMap<String, (String, Instant)>,
     window_is_focused: bool,
     settings_window: Option<gpui_kit::AnyWindowHandle>,
+    /// Settings › Catch-up summaries: the key row's actions and notice.
+    catch_up_keys: crate::catch_up::key_management::KeyManagement,
     hover_clear_seq: u64,
     hover_clear_pending: bool,
     quick_switcher_query_seq: u64,
@@ -1095,6 +1097,9 @@ impl AppWindow {
             last_mark_read_attempt: HashMap::new(),
             window_is_focused: false,
             settings_window: None,
+            catch_up_keys: crate::catch_up::key_management::KeyManagement::new(
+                crate::catch_up::secret_store::default_secret_store(),
+            ),
             hover_clear_seq: 0,
             hover_clear_pending: false,
             quick_switcher_query_seq: 0,
@@ -1596,6 +1601,7 @@ impl AppWindow {
         }
         needs_refresh |= self.drain_github_pr_results();
         needs_refresh |= self.poll_github_prs();
+        needs_refresh |= self.catch_up_keys.drain();
         let quick_switcher_typing = self.models.overlay.quick_switcher_open
             && !self.models.quick_switcher.query.trim().is_empty()
             && self.text_input_activity_recent();
@@ -3539,6 +3545,13 @@ impl AppWindow {
                 });
             }
             DemoScene::Preferences => {
+                self.open_preferences_action(&commands::OpenPreferences, window, cx);
+            }
+            DemoScene::PreferencesCatchUp => {
+                // Catch me up on, with the demo's fictional key in the in-memory
+                // store, so the key row shows "Key saved (ends …demo)".
+                self.models.settings.catch_up.set_enabled(true);
+                self.models.settings.catch_up.set_key_saved(true);
                 self.open_preferences_action(&commands::OpenPreferences, window, cx);
             }
             DemoScene::QuickSwitcher => {
@@ -7328,6 +7341,61 @@ impl AppWindow {
         }
     }
 
+    /// Settings › Summarize what I missed. Turning it off forgets every
+    /// "Don't ask again"; turning it on reads the saved key's last four
+    /// characters for the key row.
+    pub(crate) fn set_catch_up_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.models.settings.catch_up.enabled == enabled {
+            return;
+        }
+        self.models.settings.catch_up.set_enabled(enabled);
+        if enabled {
+            // Turning it on reads the store afresh, also after an earlier failure.
+            self.catch_up_keys.forget_hint();
+            self.catch_up_keys
+                .refresh_hint(&mut self.models.settings.catch_up);
+        }
+        self.persist_settings();
+        self.refresh(cx);
+    }
+
+    /// Settings › Paste key: stores the clipboard's text as the person's key if
+    /// it is key-shaped, then empties the clipboard so the key does not sit there.
+    pub(crate) fn paste_catch_up_key(&mut self, cx: &mut Context<Self>) {
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        let outcome = self
+            .catch_up_keys
+            .paste(&mut self.models.settings.catch_up, clipboard);
+        if outcome.saved {
+            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
+        }
+        self.persist_settings();
+        self.refresh(cx);
+    }
+
+    /// Settings › Check key: tries the saved key on a free call, off the UI thread.
+    pub(crate) fn check_catch_up_key(&mut self, cx: &mut Context<Self>) {
+        let transport = Arc::new(crate::catch_up::http::ReqwestTransport::new(
+            Duration::from_secs(20),
+        ));
+        let settings = &mut self.models.settings.catch_up;
+        let was_saved = settings.key_saved;
+        self.catch_up_keys.start_check(settings, transport);
+        if settings.key_saved != was_saved {
+            // The record said a key was saved but the store holds none.
+            self.persist_settings();
+        }
+        self.refresh(cx);
+    }
+
+    /// Settings › Remove key.
+    pub(crate) fn remove_catch_up_key(&mut self, cx: &mut Context<Self>) {
+        self.catch_up_keys
+            .remove(&mut self.models.settings.catch_up);
+        self.persist_settings();
+        self.refresh(cx);
+    }
+
     pub(crate) fn set_name_style(
         &mut self,
         style: crate::domain::user::NameStyle,
@@ -9952,6 +10020,16 @@ impl AppWindow {
     /// Brings the Settings window forward, opening it over this window if needed.
     pub(crate) fn open_settings_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.models.dismiss_overlays();
+        // The key row shows the saved key's last four characters; read them
+        // once, and only while the feature is on, so the Keychain is not
+        // touched for people who leave it off.
+        if self.models.settings.catch_up.enabled
+            && self
+                .catch_up_keys
+                .refresh_hint(&mut self.models.settings.catch_up)
+        {
+            self.persist_settings();
+        }
         if let Some(handle) = self.settings_window
             && handle
                 .update(cx, |_, settings_window, _| {
@@ -9988,6 +10066,7 @@ impl AppWindow {
             sidebar_mode: self.models.sidebar.mode,
             updates: self.update_ui.snapshot.clone(),
             notification_permission: self.notification_permission,
+            catch_up_key: self.catch_up_keys.row_state(&self.models.settings.catch_up),
             account: app.current_user_id.as_ref().map(|user_id| {
                 crate::views::preferences::AccountSummary {
                     display_name: if app.current_user_display_name.trim().is_empty() {
