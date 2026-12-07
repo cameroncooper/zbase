@@ -57,8 +57,9 @@ pub(super) struct CatchUpUi {
     /// Look again was asked for while a look was running.
     detect_again: bool,
     last_detect: Option<Instant>,
-    detect_tx: Sender<AssistantStatus>,
-    detect_rx: Receiver<AssistantStatus>,
+    /// A look's answer, or `None` when it was cancelled before it finished.
+    detect_tx: Sender<Option<AssistantStatus>>,
+    detect_rx: Receiver<Option<AssistantStatus>>,
     /// Demo scenes fix the assistant's state, so no look overrides it.
     #[cfg(any(test, feature = "demo-fixtures"))]
     demo_pinned: bool,
@@ -158,7 +159,8 @@ pub(crate) fn catch_up_subtitle(details: &SummaryDetails) -> String {
 }
 
 /// "Send 42 messages from 5 people (since Dec 5, 4:10 PM) to Claude, through
-/// Claude Code on this computer? Only you see the summary."
+/// Claude Code on this computer, under your own Claude account, its terms and
+/// its privacy settings? Only you see the summary."
 pub(crate) fn confirm_words(details: &SummaryDetails, service_name: &str) -> String {
     let about = if details.approximate { "about " } else { "" };
     let since = details
@@ -167,9 +169,11 @@ pub(crate) fn confirm_words(details: &SummaryDetails, service_name: &str) -> Str
         .map(|since| format!(" (since {since})"))
         .unwrap_or_default();
     format!(
-        "Send {about}{} from {}{since} to Claude, through {service_name} on this computer? Only you see the summary.",
+        "Send {about}{} from {}{since} to {}, through {service_name} on this computer, under your own {} account, its terms and its privacy settings? Only you see the summary.",
         plural(details.covered, "message", "messages"),
         plural(details.people, "person", "people"),
+        crate::catch_up::service::ASSISTANT_NAME,
+        crate::catch_up::service::ASSISTANT_NAME,
     )
 }
 
@@ -483,12 +487,18 @@ impl AppWindow {
         self.catch_up.detect_again = false;
         self.catch_up.last_detect = Some(Instant::now());
         let sender = self.catch_up.detect_tx.clone();
+        // The same flag a summary run uses: turning the feature off or
+        // quitting ends a look in progress too.
+        let cancel = Arc::clone(&self.catch_up.cancel);
         let spawned = std::thread::Builder::new()
             .name("catch-up-detect".into())
             .spawn(move || {
-                let status = std::panic::catch_unwind(detect_assistant)
-                    .unwrap_or(AssistantStatus::CouldNotCheck);
-                let _ = sender.send(status);
+                let status = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    detect_assistant(&cancel)
+                }))
+                .unwrap_or(AssistantStatus::CouldNotCheck);
+                let answer = (!cancel.load(Ordering::SeqCst)).then_some(status);
+                let _ = sender.send(answer);
             });
         if spawned.is_err() {
             self.catch_up.detecting = false;
@@ -515,9 +525,17 @@ impl AppWindow {
     /// Takes in what a look found. Returns whether anything changed.
     pub(super) fn drain_catch_up_detection(&mut self, cx: &mut Context<Self>) -> bool {
         let mut changed = false;
-        while let Ok(status) = self.catch_up.detect_rx.try_recv() {
+        while let Ok(answer) = self.catch_up.detect_rx.try_recv() {
             self.catch_up.detecting = false;
             changed = true;
+            let Some(status) = answer else {
+                // Cancelled: says nothing about Claude Code. Look again if
+                // the feature is on again by now.
+                if self.models.settings.catch_up.enabled && self.catch_up.assistant.is_none() {
+                    self.catch_up_detect();
+                }
+                continue;
+            };
             #[cfg(any(test, feature = "demo-fixtures"))]
             if self.catch_up.demo_pinned {
                 continue;
@@ -537,6 +555,11 @@ impl AppWindow {
             }
         }
         changed
+    }
+
+    /// The app is closing: a Claude Code run or look in progress is ended.
+    pub(crate) fn catch_up_stop_for_quit(&self) {
+        self.catch_up.cancel.store(true, Ordering::SeqCst);
     }
 
     /// Settings › Look again.
@@ -1135,11 +1158,11 @@ mod tests {
     fn confirm_words_say_what_leaves() {
         assert_eq!(
             confirm_words(&details(42, 42, 5, false), "Claude Code"),
-            "Send 42 messages from 5 people (since Dec 5, 4:10 PM) to Claude, through Claude Code on this computer? Only you see the summary."
+            "Send 42 messages from 5 people (since Dec 5, 4:10 PM) to Claude, through Claude Code on this computer, under your own Claude account, its terms and its privacy settings? Only you see the summary."
         );
         assert_eq!(
             confirm_words(&details(1, 1, 1, true), "Claude Code"),
-            "Send about 1 message from 1 person (since Dec 5, 4:10 PM) to Claude, through Claude Code on this computer? Only you see the summary."
+            "Send about 1 message from 1 person (since Dec 5, 4:10 PM) to Claude, through Claude Code on this computer, under your own Claude account, its terms and its privacy settings? Only you see the summary."
         );
     }
 

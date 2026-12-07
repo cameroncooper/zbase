@@ -3,7 +3,7 @@
 //! words, the detection and the summary panel read everything from here.
 use super::summarizer::Summarizer;
 
-pub use super::claude_code::{AssistantStatus, SERVICE_NAME};
+pub use super::claude_code::{ASSISTANT_NAME, AssistantStatus, SERVICE_NAME};
 
 /// Where to get the assistant, for Settings when it is not installed.
 pub const INSTALL_URL: &str = "https://code.claude.com/docs/en/setup";
@@ -12,25 +12,56 @@ pub const INSTALL_URL: &str = "https://code.claude.com/docs/en/setup";
 /// a real program.
 #[cfg(not(test))]
 mod real {
-    use std::sync::{Arc, atomic::AtomicBool};
+    use std::{
+        path::PathBuf,
+        sync::{Arc, Mutex, atomic::AtomicBool},
+    };
 
     use super::super::claude_code::{
-        AssistantStatus, ClaudeCodeSummarizer, RealFiles, SERVICE_NAME, Surroundings, check_status,
-        find_program,
+        AssistantStatus, ClaudeCodeSummarizer, RealFiles, SERVICE_NAME, Surroundings,
+        check_status_with, find_program, process_run_lock,
     };
     use super::super::runner::{ProcessRunner, SystemRunner};
     use super::super::summarizer::{SummarizeError, Summarizer, Summary, SummaryRequest};
 
-    pub fn detect() -> AssistantStatus {
-        let surroundings = Surroundings::current();
-        match find_program(&RealFiles, &surroundings) {
-            None => AssistantStatus::NotInstalled,
-            Some(program) => check_status(&program, &SystemRunner, &surroundings),
-        }
+    /// The program that passed the last check. A summary runs exactly this
+    /// path, never a fresh lookup, so what was checked is what runs.
+    static CHECKED_PROGRAM: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    fn set_checked_program(program: Option<PathBuf>) {
+        *CHECKED_PROGRAM
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = program;
     }
 
-    /// Runs the real assistant, finding it afresh on every summary so an
-    /// install or a move since the last check is noticed.
+    fn checked_program() -> Option<PathBuf> {
+        CHECKED_PROGRAM
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub fn detect(cancel: &AtomicBool) -> AssistantStatus {
+        let surroundings = Surroundings::current();
+        let Some(program) = find_program(&RealFiles, &surroundings) else {
+            set_checked_program(None);
+            return AssistantStatus::NotInstalled;
+        };
+        let status = check_status_with(
+            &program,
+            &SystemRunner,
+            &surroundings,
+            &process_run_lock(),
+            cancel,
+        );
+        // A check that was cancelled says nothing about the program.
+        if !cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            set_checked_program((status == AssistantStatus::Ready).then_some(program));
+        }
+        status
+    }
+
+    /// Runs the assistant that passed the last check.
     pub struct InstalledAssistant {
         pub runner: Arc<dyn ProcessRunner>,
     }
@@ -45,12 +76,16 @@ mod real {
             request: &SummaryRequest,
             cancel: &AtomicBool,
         ) -> Result<Summary, SummarizeError> {
-            let surroundings = Surroundings::current();
-            let Some(program) = find_program(&RealFiles, &surroundings) else {
+            let Some(program) = checked_program() else {
                 return Err(SummarizeError::NotInstalled);
             };
-            ClaudeCodeSummarizer::new(program, Arc::clone(&self.runner), surroundings)
-                .summarize(request, cancel)
+            ClaudeCodeSummarizer::with_lock(
+                program,
+                Arc::clone(&self.runner),
+                Surroundings::current(),
+                process_run_lock(),
+            )
+            .summarize(request, cancel)
         }
     }
 
@@ -65,16 +100,19 @@ mod real {
 /// Runs programs, so it is called only off the window's thread. A demo run on
 /// the fictional workspace (not switched to `live`) and a test build run
 /// nothing: they get a canned answer.
-pub fn detect_assistant() -> AssistantStatus {
+pub fn detect_assistant(cancel: &std::sync::atomic::AtomicBool) -> AssistantStatus {
     #[cfg(test)]
-    return AssistantStatus::NotInstalled;
+    {
+        let _ = cancel;
+        AssistantStatus::NotInstalled
+    }
     #[cfg(not(test))]
     {
         #[cfg(feature = "demo-fixtures")]
         if demo_backend_in_use() && !demo_live() {
             return AssistantStatus::Ready;
         }
-        real::detect()
+        real::detect(cancel)
     }
 }
 

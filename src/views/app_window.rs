@@ -1179,6 +1179,7 @@ impl AppWindow {
                 this.notification_level_selected(true, event, cx);
             }),
             cx.on_app_quit(|this, cx| { this.save_update_session_on_quit(cx); std::future::ready(()) }),
+            cx.on_app_quit(|this, _| { this.catch_up_stop_for_quit(); std::future::ready(()) }),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
             cx.on_app_quit(|this, _| {
                 let flush = this.window_preferences_writer.flush();

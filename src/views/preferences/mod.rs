@@ -2,7 +2,7 @@
 //! macOS System Settings. Only settings that change the app are listed. Shown in
 //! its own window (see `settings_window`); every control writes back through the
 //! main window, which owns and persists the settings.
-use crate::catch_up::service::{AssistantStatus, INSTALL_URL, SERVICE_NAME};
+use crate::catch_up::service::{ASSISTANT_NAME, AssistantStatus, INSTALL_URL, SERVICE_NAME};
 use crate::services::notifications_service::{self, NotificationPermission};
 use crate::views::typography;
 use crate::{
@@ -380,7 +380,7 @@ fn catch_up_rows(
     let mut rows = vec![setting_row(
         "Summarize what I missed",
         format!(
-            "Adds a Catch me up button to conversations. When you ask, the messages you missed are sent to Claude, through {SERVICE_NAME} on this computer, under your own Claude account, its terms and its privacy settings. Off, nothing is run or sent."
+            "Adds a Catch me up button to conversations. When you ask, the messages you missed are sent to {ASSISTANT_NAME}, through {SERVICE_NAME} on this computer, under your own {ASSISTANT_NAME} account, its terms and its privacy settings. Off, nothing is run or sent."
         ),
         toggle("preferences-catch-up", enabled, app, move |this, cx| {
             this.set_catch_up_enabled(!enabled, cx);

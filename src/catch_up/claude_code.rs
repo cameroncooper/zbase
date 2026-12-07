@@ -7,7 +7,7 @@ use std::{
     ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     sync::{
-        Arc, Mutex, TryLockError,
+        Arc, Mutex, MutexGuard, TryLockError,
         atomic::{AtomicBool, Ordering},
     },
     thread,
@@ -17,11 +17,15 @@ use std::{
 use serde_json::{Value, json};
 
 use super::runner::{
-    ProcessRunner, RunError, RunOutput, RunRequest, empty_run_folder, prepare_run_folder,
+    ProcessRunner, RunError, RunFolder, RunOutput, RunRequest, acquire_run_folder, empty_run_folder,
 };
 use super::summarizer::{SummarizeError, Summarizer, Summary, SummaryRequest};
 
 pub const SERVICE_NAME: &str = "Claude Code";
+
+/// Whose assistant answers, for the words that say what is sent and under
+/// whose account.
+pub const ASSISTANT_NAME: &str = "Claude";
 
 /// The oldest Claude Code that has every switch the lockdown uses.
 pub const MIN_VERSION: (u32, u32, u32) = (2, 1, 316);
@@ -49,7 +53,10 @@ No greetings, no filler, no preamble, nothing after the bullets. \
 If nothing of substance was said, say so in one bullet.";
 
 /// Environment settings that lock Claude Code down for every run.
-const LOCKDOWN_ENV: [(&str, &str); 8] = [
+const LOCKDOWN_ENV: [(&str, &str); 11] = [
+    ("CLAUDE_CODE_RESTRICTED", "1"),
+    ("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1"),
+    ("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1"),
     ("CLAUDE_CODE_SAFE_MODE", "1"),
     ("CLAUDE_CODE_DISABLE_CLAUDE_MDS", "1"),
     ("CLAUDE_CODE_DISABLE_AUTO_MEMORY", "1"),
@@ -105,6 +112,18 @@ const PROXY_NAMES: [&str; 6] = [
     "no_proxy",
 ];
 
+/// Sign-in settings that, when set in Zbase's own environment, mean the person
+/// signs in a way Zbase does not pass on. Only the names are looked at; the
+/// values are never read.
+const SIGN_IN_VARIABLES: [&str; 6] = [
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_USE_BEDROCK",
+    "CLAUDE_CODE_USE_VERTEX",
+    "CLAUDE_CODE_USE_FOUNDRY",
+];
+
 /// What Zbase itself sees, injected so tests can plant values.
 pub struct Surroundings {
     pub home: PathBuf,
@@ -128,6 +147,18 @@ impl Surroundings {
             env: std::env::vars_os().collect(),
             temp_base: std::env::temp_dir(),
         }
+    }
+
+    /// A home folder that is a full path; empty or relative is none.
+    fn absolute_home(&self) -> Option<&Path> {
+        Some(self.home.as_path()).filter(|home| home.is_absolute())
+    }
+
+    /// Whether Zbase's own environment names a sign-in it does not pass on.
+    fn names_an_unused_sign_in(&self) -> bool {
+        SIGN_IN_VARIABLES
+            .iter()
+            .any(|name| self.var(name).is_some())
     }
 
     fn var(&self, name: &str) -> Option<&OsString> {
@@ -221,26 +252,26 @@ fn version_numbers(text: &str) -> Option<(u32, u32, u32)> {
 pub fn find_program(lookup: &dyn FileLookup, s: &Surroundings) -> Option<PathBuf> {
     let name = program_name();
     let mut folders: Vec<PathBuf> = Vec::new();
+    // An empty or relative home would point the fixed places at the current
+    // folder, so the home-based places are skipped.
+    let home = s.absolute_home();
     if cfg!(windows) {
-        folders.push(s.home.join(".local").join("bin"));
+        if let Some(home) = home {
+            folders.push(home.join(".local").join("bin"));
+        }
     } else {
-        folders.push(s.home.join(".local").join("bin"));
-        folders.push(s.home.join(".claude").join("local"));
+        if let Some(home) = home {
+            folders.push(home.join(".local").join("bin"));
+            folders.push(home.join(".claude").join("local"));
+        }
         folders.push(PathBuf::from("/opt/homebrew/bin"));
         folders.push(PathBuf::from("/usr/local/bin"));
-        folders.push(s.home.join(".npm-global").join("bin"));
-        folders.push(s.home.join(".volta").join("bin"));
-        folders.push(s.home.join(".bun").join("bin"));
-        let mut nvm: Vec<((u32, u32, u32), PathBuf)> = lookup
-            .list_dir(&s.home.join(".nvm").join("versions").join("node"))
-            .into_iter()
-            .filter_map(|path| {
-                let version = version_numbers(path.file_name()?.to_str()?)?;
-                Some((version, path.join("bin")))
-            })
-            .collect();
-        nvm.sort_by_key(|entry| std::cmp::Reverse(entry.0));
-        folders.extend(nvm.into_iter().map(|(_, bin)| bin));
+        if let Some(home) = home {
+            folders.push(home.join(".npm-global").join("bin"));
+            folders.push(home.join(".volta").join("bin"));
+            folders.push(home.join(".bun").join("bin"));
+            folders.extend(nvm_bins(lookup, home));
+        }
     }
     if let Some(path_var) = &s.path_var {
         folders.extend(std::env::split_paths(path_var).filter(|entry| entry.is_absolute()));
@@ -249,6 +280,20 @@ pub fn find_program(lookup: &dyn FileLookup, s: &Surroundings) -> Option<PathBuf
         .into_iter()
         .map(|folder| folder.join(name))
         .find(|candidate| lookup.is_executable_file(candidate))
+}
+
+/// The `bin` folder of each Node install under nvm, newest first.
+fn nvm_bins(lookup: &dyn FileLookup, home: &Path) -> Vec<PathBuf> {
+    let mut nvm: Vec<((u32, u32, u32), PathBuf)> = lookup
+        .list_dir(&home.join(".nvm").join("versions").join("node"))
+        .into_iter()
+        .filter_map(|path| {
+            let version = version_numbers(path.file_name()?.to_str()?)?;
+            Some((version, path.join("bin")))
+        })
+        .collect();
+    nvm.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+    nvm.into_iter().map(|(_, bin)| bin).collect()
 }
 
 /// What Zbase found out about the person's Claude Code.
@@ -265,14 +310,22 @@ pub enum AssistantStatus {
     Ready,
 }
 
-/// One Claude Code run at a time across the whole app, so Claude Code does not
-/// record a new project folder on every run and the run folder is never shared.
-static RUN_LOCK: Mutex<()> = Mutex::new(());
+/// The one-run-at-a-time lock: Claude Code then does not record a new project
+/// folder on every run, and the run folder is never shared. The app uses one
+/// for the whole process; tests make their own.
+pub type RunLock = Arc<Mutex<()>>;
 
-/// Takes the one-run-at-a-time lock, giving up if `cancel` becomes set.
-fn lock_runs(cancel: &AtomicBool) -> Option<std::sync::MutexGuard<'static, ()>> {
+/// The process-wide lock.
+#[cfg(not(test))]
+pub fn process_run_lock() -> RunLock {
+    static LOCK: std::sync::OnceLock<RunLock> = std::sync::OnceLock::new();
+    Arc::clone(LOCK.get_or_init(|| Arc::new(Mutex::new(()))))
+}
+
+/// Takes the lock, giving up if `cancel` becomes set.
+fn lock_runs<'a>(lock: &'a Mutex<()>, cancel: &AtomicBool) -> Option<MutexGuard<'a, ()>> {
     loop {
-        match RUN_LOCK.try_lock() {
+        match lock.try_lock() {
             Ok(guard) => return Some(guard),
             Err(TryLockError::Poisoned(poisoned)) => return Some(poisoned.into_inner()),
             Err(TryLockError::WouldBlock) => {
@@ -292,8 +345,10 @@ fn run_env(program: &Path, s: &Surroundings, run_dir: &Path) -> Vec<(OsString, O
         .iter()
         .map(|(name, value)| (OsString::from(name), OsString::from(value)))
         .collect();
-    if !cfg!(windows) {
-        env.push((OsString::from("HOME"), s.home.clone().into_os_string()));
+    if !cfg!(windows)
+        && let Some(home) = s.absolute_home()
+    {
+        env.push((OsString::from("HOME"), home.as_os_str().to_os_string()));
     }
     for name in PASS_THROUGH {
         if let Some(value) = s.var(name) {
@@ -316,6 +371,10 @@ fn run_env(program: &Path, s: &Surroundings, run_dir: &Path) -> Vec<(OsString, O
     } else {
         env.push((OsString::from("TMPDIR"), run_dir.as_os_str().to_os_string()));
     }
+    env.push((
+        OsString::from("CLAUDE_CODE_TMPDIR"),
+        run_dir.as_os_str().to_os_string(),
+    ));
     env.push((OsString::from("PATH"), search_path(program, s)));
     env
 }
@@ -338,6 +397,15 @@ fn search_path(program: &Path, s: &Surroundings) -> OsString {
         .and_then(|p| p.parent().map(Path::to_path_buf))
     {
         add(target);
+    }
+    if !cfg!(windows)
+        && let Some(home) = s.absolute_home()
+    {
+        // A node that Claude Code's own launcher needs may live only under
+        // nvm: the newest install is searched last.
+        if let Some(newest) = nvm_bins(&RealFiles, home).into_iter().next() {
+            add(newest);
+        }
     }
     if cfg!(windows) {
         if let Some(root) = s.var("SystemRoot") {
@@ -411,31 +479,33 @@ pub fn summarize_command(program: &Path, s: &Surroundings, run_dir: &Path) -> Ru
 
 /// Asks the program its version, then whether it is signed in
 /// (`<program> --version`, `<program> auth status`). Waits its turn behind
-/// any other Claude Code run.
+/// any other Claude Code run, and ends early if `cancel` is set.
+pub fn check_status_with(
+    program: &Path,
+    runner: &dyn ProcessRunner,
+    s: &Surroundings,
+    lock: &Mutex<()>,
+    cancel: &AtomicBool,
+) -> AssistantStatus {
+    let Some(_turn) = lock_runs(lock, cancel) else {
+        return AssistantStatus::CouldNotCheck;
+    };
+    let Ok(folder) = acquire_run_folder(&s.temp_base, cancel) else {
+        return AssistantStatus::CouldNotCheck;
+    };
+    let status = check_in_folder(program, runner, s, folder.path(), cancel);
+    tracing::info!(status = ?status, "catch_up.claude_code.check");
+    status
+}
+
+/// The same with a lock of its own and no cancel, for tests.
+#[cfg(test)]
 pub fn check_status(
     program: &Path,
     runner: &dyn ProcessRunner,
     s: &Surroundings,
 ) -> AssistantStatus {
-    let never = AtomicBool::new(false);
-    let Some(_turn) = lock_runs(&never) else {
-        return AssistantStatus::CouldNotCheck;
-    };
-    check_status_in_turn(program, runner, s)
-}
-
-fn check_status_in_turn(
-    program: &Path,
-    runner: &dyn ProcessRunner,
-    s: &Surroundings,
-) -> AssistantStatus {
-    let Ok(run_dir) = prepare_run_folder(&s.temp_base) else {
-        return AssistantStatus::CouldNotCheck;
-    };
-    let status = check_in_folder(program, runner, s, &run_dir);
-    empty_run_folder(&run_dir);
-    tracing::info!(status = ?status, "catch_up.claude_code.check");
-    status
+    check_status_with(program, runner, s, &Mutex::new(()), &AtomicBool::new(false))
 }
 
 fn check_in_folder(
@@ -443,9 +513,9 @@ fn check_in_folder(
     runner: &dyn ProcessRunner,
     s: &Surroundings,
     run_dir: &Path,
+    cancel: &AtomicBool,
 ) -> AssistantStatus {
-    let never = AtomicBool::new(false);
-    let version = match runner.run(check_request(program, s, run_dir, &["--version"]), &never) {
+    let version = match runner.run(check_request(program, s, run_dir, &["--version"]), cancel) {
         Ok(RunOutput {
             exit_code: Some(0),
             stdout,
@@ -463,19 +533,29 @@ fn check_in_folder(
     }
     let output = match runner.run(
         check_request(program, s, run_dir, &["auth", "status"]),
-        &never,
+        cancel,
     ) {
         Ok(output) => output,
         Err(_) => return AssistantStatus::CouldNotCheck,
     };
+    // Not signed in, but Zbase's own surroundings name a sign-in that Zbase
+    // does not pass on: that is the likely reason, and signing in again would
+    // not help.
+    let not_signed_in = || {
+        if s.names_an_unused_sign_in() {
+            AssistantStatus::UnsupportedSignIn
+        } else {
+            AssistantStatus::NotSignedIn
+        }
+    };
     match output.exit_code {
-        Some(1) => AssistantStatus::NotSignedIn,
+        Some(1) => not_signed_in(),
         Some(0) => {
             let Ok(value) = serde_json::from_slice::<Value>(&output.stdout) else {
                 return AssistantStatus::CouldNotCheck;
             };
             if value["loggedIn"] == Value::Bool(false) {
-                return AssistantStatus::NotSignedIn;
+                return not_signed_in();
             }
             match value["authMethod"].as_str() {
                 Some("claude.ai" | "oauth_token" | "api_key") => AssistantStatus::Ready,
@@ -489,6 +569,10 @@ fn check_in_folder(
 
 /// The transcript as the one input: an object, so a message holding
 /// backticks, tags or JSON of its own stays a string inside its own entry.
+/// Every `@` is written as the JSON escape `\u0040`, so no raw `@` reaches
+/// the program, which could otherwise read `@path` as a request to attach a
+/// file. (`@` can only occur inside a string here, where the escape means the
+/// same character.)
 fn transcript_json(request: &SummaryRequest) -> String {
     json!({
         "you": request.viewer_username,
@@ -507,6 +591,7 @@ fn transcript_json(request: &SummaryRequest) -> String {
             .collect::<Vec<_>>(),
     })
     .to_string()
+    .replace('@', "\\u0040")
 }
 
 /// Runs the person's Claude Code, locked down, to write the summary.
@@ -514,18 +599,31 @@ pub struct ClaudeCodeSummarizer {
     program: PathBuf,
     runner: Arc<dyn ProcessRunner>,
     surroundings: Surroundings,
+    lock: RunLock,
 }
 
 impl ClaudeCodeSummarizer {
+    /// With a one-run-at-a-time lock of its own, for tests.
+    #[cfg(test)]
     pub fn new(
         program: PathBuf,
         runner: Arc<dyn ProcessRunner>,
         surroundings: Surroundings,
     ) -> Self {
+        Self::with_lock(program, runner, surroundings, Arc::new(Mutex::new(())))
+    }
+
+    pub fn with_lock(
+        program: PathBuf,
+        runner: Arc<dyn ProcessRunner>,
+        surroundings: Surroundings,
+        lock: RunLock,
+    ) -> Self {
         Self {
             program,
             runner,
             surroundings,
+            lock,
         }
     }
 
@@ -533,9 +631,10 @@ impl ClaudeCodeSummarizer {
     fn run_once(
         &self,
         request: &SummaryRequest,
-        run_dir: &Path,
+        folder: &RunFolder,
         cancel: &AtomicBool,
     ) -> Result<Summary, SummarizeError> {
+        let run_dir = folder.path();
         let mut command = summarize_command(&self.program, &self.surroundings, run_dir);
         command.stdin = transcript_json(request).into_bytes();
         let outcome = self.runner.run(command, cancel);
@@ -545,14 +644,19 @@ impl ClaudeCodeSummarizer {
             Err(RunError::TimedOut) => Err(SummarizeError::TimedOut),
             Err(RunError::CouldNotStart) => Err(SummarizeError::NotInstalled),
             Err(RunError::TooMuchOutput | RunError::Cancelled) => Err(SummarizeError::Other),
-            Ok(output) => self.read_answer(output),
+            Ok(output) => self.read_answer(output, run_dir, cancel),
         }
     }
 
-    /// Reads Claude Code's JSON answer. Only a finished, non-empty answer with
-    /// a clean exit is a summary; anything else is a failure, and none of the
-    /// program's text is shown or logged.
-    fn read_answer(&self, output: RunOutput) -> Result<Summary, SummarizeError> {
+    /// Reads Claude Code's JSON answer. Only a finished (`success`),
+    /// non-empty answer with a clean exit is a summary; anything else is a
+    /// failure, and none of the program's text is shown or logged.
+    fn read_answer(
+        &self,
+        output: RunOutput,
+        run_dir: &Path,
+        cancel: &AtomicBool,
+    ) -> Result<Summary, SummarizeError> {
         let parsed = serde_json::from_slice::<Value>(&output.stdout).ok();
         if output.exit_code == Some(0) {
             let Some(value) = &parsed else {
@@ -562,12 +666,21 @@ impl ClaudeCodeSummarizer {
                     SummarizeError::CutShort
                 });
             };
-            if value["is_error"] != Value::Bool(true) {
+            if value["is_error"] != Value::Bool(true)
+                && value["subtype"].as_str() == Some("success")
+            {
                 return summary_from_answer(value);
             }
         }
         // A failed run: signed out is the one reason Zbase checks again.
-        let status = check_status_in_turn(&self.program, self.runner.as_ref(), &self.surroundings);
+        let status = check_in_folder(
+            &self.program,
+            self.runner.as_ref(),
+            &self.surroundings,
+            run_dir,
+            cancel,
+        );
+        empty_run_folder(run_dir);
         if status == AssistantStatus::NotSignedIn {
             return Err(SummarizeError::NotSignedIn);
         }
@@ -595,7 +708,10 @@ fn summary_from_answer(value: &Value) -> Result<Summary, SummarizeError> {
 }
 
 /// Maps a failed answer to a reason. The text is read only to tell a few
-/// reasons apart and is never kept, shown or logged.
+/// reasons apart and is never kept, shown or logged. The usage-limit and busy
+/// wordings below are guesses, unconfirmed until a real run shows what Claude
+/// Code prints; anything unrecognized falls through to the plain "couldn't
+/// answer", so a wrong guess can only fail safe.
 fn error_from_answer(value: &Value) -> SummarizeError {
     let text = value["result"]
         .as_str()
@@ -623,12 +739,12 @@ impl Summarizer for ClaudeCodeSummarizer {
         if cancel.load(Ordering::SeqCst) {
             return Err(SummarizeError::Other);
         }
-        let Some(_turn) = lock_runs(cancel) else {
+        let Some(_turn) = lock_runs(&self.lock, cancel) else {
             return Err(SummarizeError::Other);
         };
         let started = Instant::now();
-        let result = match prepare_run_folder(&self.surroundings.temp_base) {
-            Ok(run_dir) => self.run_once(request, &run_dir, cancel),
+        let result = match acquire_run_folder(&self.surroundings.temp_base, cancel) {
+            Ok(folder) => self.run_once(request, &folder, cancel),
             Err(_) => Err(SummarizeError::Other),
         };
         // Only how it ended and how long it took; never any text.

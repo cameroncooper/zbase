@@ -13,6 +13,7 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -31,6 +32,9 @@ const POLL: Duration = Duration::from_millis(50);
 /// How long output may keep arriving after the program itself has ended (a
 /// process it started may hold the pipe open) before that group is ended too.
 const EXIT_GRACE: Duration = Duration::from_millis(500);
+
+/// How long, after the program is ended, to wait for its last output.
+const READER_WAIT: Duration = Duration::from_secs(2);
 
 /// One run: the program, its arguments and environment (nothing else is
 /// passed on), the folder it starts in, what it reads, and how long it has.
@@ -127,7 +131,8 @@ impl ProcessRunner for SystemRunner {
         }
 
         let overflow = Arc::new(AtomicBool::new(false));
-        let reader = child.stdout.take().map(|mut stdout| {
+        let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>();
+        if let Some(mut stdout) = child.stdout.take() {
             let overflow = overflow.clone();
             thread::spawn(move || {
                 let mut collected: Vec<u8> = Vec::new();
@@ -144,13 +149,17 @@ impl ProcessRunner for SystemRunner {
                         }
                     }
                 }
-                collected
-            })
-        });
+                let _ = output_tx.send(collected);
+            });
+        } else {
+            let _ = output_tx.send(Vec::new());
+        }
+        let pid = child.id();
 
         let started = Instant::now();
         let mut exit_code: Option<Option<i32>> = None;
         let mut exited_at: Option<Instant> = None;
+        let mut stdout: Option<Vec<u8>> = None;
         let failure = loop {
             if cancel.load(Ordering::SeqCst) {
                 break Some(RunError::Cancelled);
@@ -168,8 +177,14 @@ impl ProcessRunner for SystemRunner {
                     Err(_) => break Some(RunError::CouldNotStart),
                 }
             }
-            let reader_done = reader.as_ref().is_none_or(|handle| handle.is_finished());
-            if exit_code.is_some() && reader_done {
+            if stdout.is_none() {
+                match output_rx.try_recv() {
+                    Ok(bytes) => stdout = Some(bytes),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => stdout = Some(Vec::new()),
+                }
+            }
+            if exit_code.is_some() && stdout.is_some() {
                 break None;
             }
             if let Some(at) = exited_at
@@ -177,7 +192,6 @@ impl ProcessRunner for SystemRunner {
             {
                 // The program ended but something it started still holds the
                 // output open: end that too and take what arrived.
-                kill_group(&mut child);
                 break None;
             }
             if started.elapsed() >= request.timeout {
@@ -186,52 +200,70 @@ impl ProcessRunner for SystemRunner {
             thread::sleep(POLL);
         };
 
-        if failure.is_some() || exit_code.is_none() {
+        // Whatever happened, nothing the program started is left running in
+        // its group.
+        if exit_code.is_none() {
             kill_group(&mut child);
+        } else {
+            kill_process_group(pid);
         }
-        let code = match exit_code {
-            Some(code) => code,
-            None => child.wait().ok().and_then(|status| status.code()),
+        if exit_code.is_none() {
+            exit_code = Some(child.wait().ok().and_then(|status| status.code()));
+        }
+        if let Some(error) = failure {
+            return Err(error);
+        }
+        // Waits only a moment for the last output; a process outside the group
+        // that still holds the pipe cannot hold this run up.
+        let stdout = match stdout {
+            Some(bytes) => bytes,
+            None => output_rx.recv_timeout(READER_WAIT).unwrap_or_default(),
         };
-        let stdout = reader
-            .map(|handle| handle.join().unwrap_or_default())
-            .unwrap_or_default();
-        match failure {
-            Some(error) => Err(error),
-            None => {
-                if overflow.load(Ordering::SeqCst) || stdout.len() > MAX_OUTPUT_BYTES {
-                    return Err(RunError::TooMuchOutput);
-                }
-                Ok(RunOutput {
-                    exit_code: code,
-                    stdout,
-                })
-            }
+        if overflow.load(Ordering::SeqCst) || stdout.len() > MAX_OUTPUT_BYTES {
+            return Err(RunError::TooMuchOutput);
         }
+        Ok(RunOutput {
+            exit_code: exit_code.flatten(),
+            stdout,
+        })
     }
 }
 
 /// Ends the program and, on Mac and Linux, every process in its group.
 fn kill_group(child: &mut Child) {
-    #[cfg(unix)]
-    {
-        let pid = child.id() as libc::pid_t;
-        // SAFETY: killpg only sends a signal to the group this run created.
-        unsafe {
-            libc::killpg(pid, libc::SIGKILL);
-        }
-    }
+    kill_process_group(child.id());
     let _ = child.kill();
     let _ = child.wait();
 }
 
+/// Ends every process left in the group the run created (Mac and Linux).
+fn kill_process_group(pid: u32) {
+    #[cfg(unix)]
+    {
+        // SAFETY: killpg only sends a signal to the group this run created.
+        unsafe {
+            libc::killpg(pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = pid;
+}
+
 /// The one fixed run folder under `base`, created owner-only (0700 on Unix)
 /// and emptied. A link or a file standing where the folder should be is
-/// removed (never followed) and replaced by a real folder.
+/// removed (never followed) and replaced by a real folder. A folder that
+/// belongs to someone else is an error, never used.
 pub fn prepare_run_folder(base: &Path) -> io::Result<PathBuf> {
-    let dir = base.join(RUN_FOLDER_NAME);
+    prepare_named_folder(base, RUN_FOLDER_NAME)
+}
+
+fn prepare_named_folder(base: &Path, name: &str) -> io::Result<PathBuf> {
+    let dir = base.join(name);
     match fs::symlink_metadata(&dir) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            if !is_ours(&meta) {
+                return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+            }
             empty_run_folder(&dir);
         }
         Ok(_) => {
@@ -251,6 +283,111 @@ pub fn prepare_run_folder(base: &Path) -> io::Result<PathBuf> {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     }
     Ok(dir)
+}
+
+/// Whether the person running Zbase owns this (always true off Unix).
+fn is_ours(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        meta.uid() == unsafe { libc::geteuid() }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        true
+    }
+}
+
+/// The run folder for one run, held for the run's whole length: on Mac and
+/// Linux an exclusive file lock beside the folder keeps a second copy of the
+/// app out of it. Emptied when dropped.
+pub struct RunFolder {
+    path: PathBuf,
+    _lock: Option<fs::File>,
+}
+
+impl RunFolder {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for RunFolder {
+    fn drop(&mut self) {
+        empty_run_folder(&self.path);
+    }
+}
+
+/// Takes the run folder and its file lock. Uses the fixed name when it can be
+/// owned; if a folder or lock file there belongs to someone else, a name with
+/// this user's id (and, failing that, this process's) is used instead. Gives
+/// up with `Interrupted` if `cancel` is set while waiting for another copy of
+/// the app.
+pub fn acquire_run_folder(base: &Path, cancel: &AtomicBool) -> io::Result<RunFolder> {
+    let mut names = vec![RUN_FOLDER_NAME.to_string()];
+    #[cfg(unix)]
+    {
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let uid = unsafe { libc::geteuid() };
+        names.push(format!("{RUN_FOLDER_NAME}-{uid}"));
+        names.push(format!("{RUN_FOLDER_NAME}-{uid}-{}", std::process::id()));
+    }
+    let mut last = io::Error::from(io::ErrorKind::PermissionDenied);
+    for name in names {
+        fs::create_dir_all(base)?;
+        let lock = match lock_beside(base, &name, cancel) {
+            Ok(lock) => lock,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
+            Err(error) => {
+                last = error;
+                continue;
+            }
+        };
+        match prepare_named_folder(base, &name) {
+            Ok(path) => return Ok(RunFolder { path, _lock: lock }),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+/// The exclusive lock file `<name>.lock` beside the run folder (Unix only).
+#[cfg(unix)]
+fn lock_beside(base: &Path, name: &str, cancel: &AtomicBool) -> io::Result<Option<fs::File>> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::unix::io::AsRawFd;
+    let path = base.join(format!("{name}.lock"));
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&path)?;
+    let meta = file.metadata()?;
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
+    loop {
+        // SAFETY: the descriptor is open for as long as `file` lives.
+        let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if taken == 0 {
+            return Ok(Some(file));
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        thread::sleep(POLL);
+    }
+}
+
+#[cfg(not(unix))]
+fn lock_beside(_: &Path, _: &str, _: &AtomicBool) -> io::Result<Option<fs::File>> {
+    Ok(None)
 }
 
 fn create_private_dir(dir: &Path) -> io::Result<()> {
