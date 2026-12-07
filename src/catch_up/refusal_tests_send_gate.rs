@@ -552,6 +552,7 @@ fn gathered_from(controller: &CatchUpController, ids_of_set: &[&str]) -> Gathere
         ids: ids(ids_of_set),
         details,
         point: None,
+        begun_in_view: true,
     }
 }
 
@@ -656,4 +657,116 @@ fn the_gate_with_a_recorded_count_dispatches_and_shows_that_count() {
     let step = controller.dispatch_counted(&conv(), set, Basis::Recorded, false);
     assert!(matches!(step, Step::Dispatch { .. }), "{step:?}");
     assert_eq!(controller.counted_ids(&conv()).unwrap(), ids(&["11", "12"]));
+}
+
+// -- Presence and timing: when a run may start ------------------------------
+
+fn other() -> ConversationId {
+    ConversationId::new("conv-gate-other")
+}
+
+/// Gap 1: leaving a conversation while it gathers, with "Don't ask again"
+/// saved, must not start a run (or ask a question) while the person is away.
+#[test]
+fn leaving_while_it_gathers_starts_nothing_even_with_dont_ask_saved() {
+    let settings = settings(true);
+    let mut controller = CatchUpController::new("Claude");
+    controller.note_presence(Some(conv()), true);
+    let Step::LoadSpan { attempt } = controller.click(&settings, &conv()) else {
+        panic!()
+    };
+    // The person opens another conversation before the messages arrive.
+    controller.note_presence(Some(other()), true);
+    let step = controller.span_loaded(&settings, &conv(), attempt, Ok(span(two())));
+    assert!(matches!(step, Step::Nothing), "{step:?}");
+    assert!(controller.counted_ids(&conv()).is_none());
+    assert!(matches!(controller.panel(&conv()), Panel::Hidden));
+    // On their return the panel offers it afresh: a new click gathers again
+    // and, under the saved don't-ask, the recorded count is shown as it runs.
+    controller.note_presence(Some(conv()), true);
+    let Step::LoadSpan { attempt } = controller.click(&settings, &conv()) else {
+        panic!("offered afresh")
+    };
+    let step = controller.span_loaded(&settings, &conv(), attempt, Ok(span(two())));
+    assert!(matches!(step, Step::Dispatch { .. }), "{step:?}");
+    assert_eq!(controller.counted_ids(&conv()).unwrap(), ids(&["11", "12"]));
+}
+
+/// Gap 2: a double-click on a stale Send must not send the re-asked count
+/// before the person has seen it: a Send on a question on screen for less
+/// than half a second is ignored, not queued.
+#[test]
+fn a_double_click_on_a_re_asked_question_sends_nothing() {
+    let mut settings = settings(false);
+    let mut controller = question(&settings);
+    controller.note_presence(Some(conv()), true);
+    controller.set_send_after(std::time::Duration::from_millis(500));
+    controller.expire_question_for_test(&conv());
+    // First click: the question is old, so it re-reads (with the tick).
+    let Step::LoadSpan { attempt } = controller.send(&mut settings, &conv(), true) else {
+        panic!()
+    };
+    // The re-read finds a different set: the question is asked again.
+    let step = controller.span_loaded(
+        &settings,
+        &conv(),
+        attempt,
+        Ok(span(vec![entry(11, "alice", "hi")])),
+    );
+    assert!(matches!(step, Step::Nothing));
+    assert_eq!(controller.counted_ids(&conv()).unwrap(), ids(&["11"]));
+    // The second click of the double-click lands at once: ignored.
+    assert!(matches!(
+        controller.send(&mut settings, &conv(), true),
+        Step::Nothing
+    ));
+    assert!(settings.dont_ask.is_empty(), "nothing went, nothing saved");
+    assert!(matches!(controller.panel(&conv()), Panel::Confirm(_)));
+    // Once the question has been on screen for half a second a Send counts,
+    // and it sends exactly what the question counted.
+    controller.advance_clock_for_test(std::time::Duration::from_millis(600));
+    let Step::Dispatch { request, .. } = controller.send(&mut settings, &conv(), false) else {
+        panic!("a Send on a question that was seen goes")
+    };
+    assert_eq!(texts(&request), ["hi"]);
+    assert_eq!(controller.counted_ids(&conv()).unwrap(), ids(&["11"]));
+}
+
+/// Gap 3: with "Don't ask again" saved, a run must not start while the
+/// panel is closed (another pane opened over it).
+#[test]
+fn a_run_never_starts_while_the_panel_is_closed_by_another_pane() {
+    let settings = settings(true);
+    let mut controller = CatchUpController::new("Claude");
+    controller.note_presence(Some(conv()), true);
+    let Step::LoadSpan { attempt } = controller.click(&settings, &conv()) else {
+        panic!()
+    };
+    // The person opens Details: this conversation is still open, but the
+    // Catch me up panel is not showing.
+    controller.note_presence(Some(conv()), false);
+    let step = controller.span_loaded(&settings, &conv(), attempt, Ok(span(two())));
+    assert!(matches!(step, Step::Nothing), "{step:?}");
+    assert!(controller.counted_ids(&conv()).is_none());
+    // The same holds for the automatic resend of a run in progress.
+    controller.note_presence(Some(conv()), true);
+    let Step::LoadSpan { attempt } = controller.click(&settings, &conv()) else {
+        panic!()
+    };
+    let Step::Dispatch { attempt, .. } =
+        controller.span_loaded(&settings, &conv(), attempt, Ok(span(two())))
+    else {
+        panic!("present: the recorded count goes")
+    };
+    controller.note_presence(Some(conv()), false);
+    let step = controller.finished(
+        &settings,
+        &conv(),
+        attempt,
+        Err(SummarizeError::Unreachable),
+    );
+    assert!(
+        matches!(step, Step::Nothing),
+        "no resend while away: {step:?}"
+    );
 }

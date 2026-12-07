@@ -200,6 +200,19 @@ fn body_text(text: impl Into<SharedString>) -> AnyElement {
 }
 
 impl AppWindow {
+    /// Tells the controller, at the moment of a decision, which conversation
+    /// is open and whether the Catch me up panel is showing: the gate refuses
+    /// to start a run unless both hold.
+    fn catch_up_note_presence(&mut self) {
+        let open = (self.models.navigation.current.conversation_key().is_some())
+            .then(|| self.models.conversation.summary.id.clone());
+        let showing = self.models.navigation.right_pane == RightPaneMode::CatchUp;
+        self.catch_up.controller.note_presence(open, showing);
+        self.catch_up
+            .controller
+            .set_send_after(crate::catch_up::controller::SEND_AFTER_ON_SCREEN);
+    }
+
     fn catch_up_viewer(&self) -> String {
         self.models
             .app
@@ -246,6 +259,7 @@ impl AppWindow {
 
     /// Starts (or shows) the summary for the open conversation.
     fn catch_up_start(&mut self, cx: &mut Context<Self>) {
+        self.catch_up_note_presence();
         let conversation = self.models.conversation.summary.id.clone();
         self.catch_up.dont_ask_again = false;
         // Opening the panel afresh: an earlier "nothing found" is forgotten.
@@ -379,6 +393,7 @@ impl AppWindow {
         attempt: u64,
         result: Result<SpanPage, SpanError>,
     ) {
+        self.catch_up_note_presence();
         let approximate = self.catch_up.approximate.remove(&attempt).unwrap_or(false);
         let span = match result {
             Ok(page) => {
@@ -623,6 +638,7 @@ impl AppWindow {
     /// Every tick: finished summaries, resends whose pause is over, and
     /// leaving a conversation. Returns whether anything changed.
     pub(super) fn drain_catch_up(&mut self) -> bool {
+        self.catch_up_note_presence();
         let mut changed = false;
         let open = self.models.conversation.summary.id.clone();
         if self.catch_up.open_conversation.as_ref() != Some(&open)
@@ -722,6 +738,7 @@ impl AppWindow {
     }
 
     fn catch_up_send(&mut self, cx: &mut Context<Self>) {
+        self.catch_up_note_presence();
         let conversation = self.models.conversation.summary.id.clone();
         let before = self.models.settings.catch_up.dont_ask.len();
         let step = self.catch_up.controller.send(
@@ -746,6 +763,7 @@ impl AppWindow {
     }
 
     fn catch_up_try_again(&mut self, cx: &mut Context<Self>) {
+        self.catch_up_note_presence();
         let conversation = self.models.conversation.summary.id.clone();
         self.catch_up.dont_ask_again = false;
         let step = self
@@ -757,6 +775,7 @@ impl AppWindow {
     }
 
     fn catch_up_again(&mut self, cx: &mut Context<Self>) {
+        self.catch_up_note_presence();
         let conversation = self.models.conversation.summary.id.clone();
         self.catch_up.dont_ask_again = false;
         let step = self.catch_up.controller.summarize_again(
@@ -770,6 +789,7 @@ impl AppWindow {
 
     /// A window chosen from the menu, worked out now.
     fn catch_up_choose_window(&mut self, window: CatchUpWindow, cx: &mut Context<Self>) {
+        self.catch_up_note_presence();
         let conversation = self.models.conversation.summary.id.clone();
         self.catch_up.dont_ask_again = false;
         self.catch_up.picker_open = false;

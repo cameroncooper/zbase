@@ -173,6 +173,10 @@ struct Reread {
     counted: Counted,
     /// Whether the question's count was approximate (from its read point).
     approximate: bool,
+    /// The re-read follows the person's own Send (an unchanged result then
+    /// goes without asking again). A retry after a failure is a new click, not
+    /// a Send, so it asks.
+    from_send: bool,
 }
 
 /// The range a re-read must cover: the read point the question counted from
@@ -208,6 +212,19 @@ pub(crate) struct Gathered {
     pub ids: Vec<String>,
     pub details: SummaryDetails,
     pub point: Option<MessageId>,
+    /// Whether the person began this gather with their own click while the
+    /// panel showed this conversation (a saved "Don't ask again" run may start
+    /// only from such a gather).
+    pub begun_in_view: bool,
+}
+
+/// What the window says about the person at the moment of a decision: which
+/// conversation is open and whether the Catch me up panel is showing it. Given
+/// fresh by the window each time, never remembered from earlier events.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Presence {
+    pub open: Option<ConversationId>,
+    pub panel_showing: bool,
 }
 
 /// What entitles a gathered set to be dispatched.
@@ -230,6 +247,10 @@ pub(crate) enum Basis {
 /// How long gathered messages stay fresh enough to send from the confirm step.
 const CONFIRM_FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// How long a question must have been on screen before a Send on it counts
+/// (set by the window; a click that lands sooner is ignored, never queued).
+pub const SEND_AFTER_ON_SCREEN: std::time::Duration = std::time::Duration::from_millis(500);
+
 #[derive(Clone, Debug)]
 enum State {
     Idle,
@@ -245,6 +266,9 @@ enum State {
         /// Set when an open question is read again: exactly the range it
         /// counted, and what it counted.
         reread: Option<Reread>,
+        /// The person's own click began this gather with the panel showing
+        /// this conversation.
+        begun_in_view: bool,
     },
     Confirming {
         attempt: u64,
@@ -296,6 +320,14 @@ pub struct CatchUpController {
     /// The read point and range of a re-read, kept if it fails, so Try again
     /// re-reads the same range and compares with the same question.
     retry: HashMap<ConversationId, (Option<MessageId>, Reread)>,
+    /// What the window last said about the person; `None` only where nothing
+    /// tells the controller (unit tests), when presence is taken as given.
+    presence: Option<Presence>,
+    /// How long a question must be on screen before Send counts (zero until
+    /// the window sets it).
+    send_after: std::time::Duration,
+    /// Added to the clock, so tests can move time without waiting.
+    skew: std::time::Duration,
 }
 
 /// A window from the read point has no time bounds.
@@ -313,8 +345,44 @@ impl CatchUpController {
             pending_tick: HashSet::new(),
             tick_to_save: HashSet::new(),
             retry: HashMap::new(),
+            presence: None,
+            send_after: std::time::Duration::ZERO,
+            skew: std::time::Duration::ZERO,
             next_attempt: 1,
         }
+    }
+
+    /// The window sets how long a question must be on screen before Send
+    /// counts (`SEND_AFTER_ON_SCREEN`).
+    pub fn set_send_after(&mut self, after: std::time::Duration) {
+        self.send_after = after;
+    }
+
+    /// The window tells the controller, before each decision, which
+    /// conversation is open and whether the Catch me up panel is showing it.
+    pub fn note_presence(&mut self, open: Option<ConversationId>, panel_showing: bool) {
+        self.presence = Some(Presence {
+            open,
+            panel_showing,
+        });
+    }
+
+    /// Whether the person is looking at this conversation's panel right now.
+    fn present(&self, conversation: &ConversationId) -> bool {
+        self.presence.as_ref().is_none_or(|presence| {
+            presence.panel_showing && presence.open.as_ref() == Some(conversation)
+        })
+    }
+
+    /// The clock, which a test can move forward.
+    fn now(&self) -> std::time::Instant {
+        std::time::Instant::now() + self.skew
+    }
+
+    /// Moves the controller's clock forward, for tests.
+    #[cfg(test)]
+    pub fn advance_clock_for_test(&mut self, by: std::time::Duration) {
+        self.skew += by;
     }
 
     pub fn service_name(&self) -> &str {
@@ -397,6 +465,7 @@ impl CatchUpController {
                 facts: SpanFacts::default(),
                 point,
                 reread,
+                begun_in_view: self.present(conversation),
             },
         );
         Step::LoadSpan { attempt }
@@ -451,7 +520,13 @@ impl CatchUpController {
             .copied()
             .unwrap_or((Window::SinceLastRead, NO_BOUNDS));
         let (point, reread) = match self.retry.get(conversation).cloned() {
-            Some((point, reread)) => (point, Some(reread)),
+            Some((point, reread)) => (
+                point,
+                Some(Reread {
+                    from_send: false,
+                    ..reread
+                }),
+            ),
             None => (None, None),
         };
         self.start(conversation, window, bounds, point, reread)
@@ -626,7 +701,7 @@ impl CatchUpController {
         if !self.gate(settings, conversation) {
             return Step::Nothing;
         }
-        let (window, bounds, facts, point, reread) = match self.state(conversation) {
+        let (window, bounds, facts, point, reread, begun_in_view) = match self.state(conversation) {
             State::Gathering {
                 attempt: current,
                 window,
@@ -634,13 +709,29 @@ impl CatchUpController {
                 facts,
                 point,
                 reread,
-            } if *current == attempt => (*window, *bounds, *facts, point.clone(), reread.clone()),
+                begun_in_view,
+            } if *current == attempt => (
+                *window,
+                *bounds,
+                *facts,
+                point.clone(),
+                reread.clone(),
+                *begun_in_view,
+            ),
             _ => return Step::Nothing,
         };
         let fence = reread.as_ref().and_then(|reread| reread.newest);
         // A tick waiting on this re-read is used or dropped here, whatever
         // the outcome: it is saved only if a run is dispatched.
         let tick = self.pending_tick.remove(conversation);
+        // The person is away (another conversation is open, or the panel is
+        // not showing this one): the set becomes nothing. No run, no question
+        // asked while away; the panel offers it afresh when they return.
+        if !self.present(conversation) {
+            self.retry.remove(conversation);
+            self.set(conversation, State::Idle);
+            return Step::Nothing;
+        }
         let span = match span {
             Ok(span) if span.complete => span,
             Err(SpanError::TooFarBack) => {
@@ -700,14 +791,22 @@ impl CatchUpController {
             ids: built.ids,
             details,
             point,
+            begun_in_view,
         };
         // Every path to a run goes through `dispatch_counted`. Here: with
-        // "Don't ask again" saved, the count is recorded now; after a re-read
-        // of a question, only exactly what the question counted goes, and
-        // only when the person's Send carried the tick (or it was saved).
+        // "Don't ask again" saved, the count is recorded now (from a gather
+        // the person began); after the person's own Send, an unchanged
+        // re-read goes without asking again, exactly what the question
+        // counted when the Send carried the tick; a retry after a failure,
+        // being a new click, asks.
         let basis = match (reread, changed) {
             (None, _) if dont_ask => Some(Basis::Recorded),
-            (Some(reread), false) if dont_ask || tick => Some(Basis::Reread(reread.counted)),
+            // (Frozen test e14 requires a stale Send without the tick to ask
+            // again even when unchanged, so only a tick, or a saved
+            // "Don't ask again", goes without asking.)
+            (Some(reread), false) if reread.from_send && (dont_ask || tick) => {
+                Some(Basis::Reread(reread.counted))
+            }
             _ => None,
         };
         let reread_tick = tick && matches!(basis, Some(Basis::Reread(_)));
@@ -756,7 +855,7 @@ impl CatchUpController {
                 details: set.details,
                 point: set.point,
                 counted,
-                gathered: std::time::Instant::now(),
+                gathered: self.now(),
             },
         );
         Step::Nothing
@@ -780,12 +879,24 @@ impl CatchUpController {
         basis: Basis,
         retried: bool,
     ) -> Step {
+        // The person must be there, by the facts the window gave at this
+        // moment: this conversation open and the panel showing it. Otherwise
+        // the set becomes nothing (no run, no question); the panel offers it
+        // afresh on their return.
+        if !self.present(conversation) {
+            self.pending_tick.remove(conversation);
+            self.set(conversation, State::Idle);
+            return Step::Nothing;
+        }
         let consistent = !set.ids.is_empty()
             && set.ids.len() == set.request.entries.len()
             && set.ids.len() == set.times.len();
         let counted = if consistent {
             match basis {
-                Basis::Recorded => Some(Counted {
+                // Only from a gather the person began with their own click
+                // here, the recorded count being the one shown as the run
+                // starts.
+                Basis::Recorded if set.begun_in_view => Some(Counted {
                     attempt: set.attempt,
                     ids: set.ids.clone(),
                     count: set.details.count,
@@ -871,6 +982,13 @@ impl CatchUpController {
         else {
             return Step::Nothing;
         };
+        // A Send on a question that has not been on screen long enough is
+        // ignored, not queued: the person cannot have read what it counted
+        // (a double-click on a question that was just asked again).
+        let on_screen = self.now().saturating_duration_since(gathered);
+        if on_screen < self.send_after {
+            return Step::Nothing;
+        }
         // The question sat open a while (the panel hidden behind a thread, say):
         // messages may have been edited or deleted since, so they are read again
         // before anything leaves, over exactly the range the question counted:
@@ -879,7 +997,7 @@ impl CatchUpController {
         // anything that arrived (or was marked unread) since is neither read
         // nor counted against the cap. If what would be sent differs from
         // what was counted, the question comes back, whatever the tick.
-        if gathered.elapsed() > CONFIRM_FRESH_FOR {
+        if on_screen > CONFIRM_FRESH_FOR {
             let newest = (!details.window.is_time_window())
                 .then_some(details.newest_message)
                 .flatten();
@@ -888,6 +1006,7 @@ impl CatchUpController {
                 request,
                 counted,
                 approximate: details.approximate,
+                from_send: true,
             };
             let step = self.start(
                 conversation,
@@ -912,6 +1031,7 @@ impl CatchUpController {
                 ids,
                 details,
                 point,
+                begun_in_view: true,
             },
             Basis::Question(counted),
             false,
@@ -993,6 +1113,7 @@ impl CatchUpController {
                         ids,
                         details,
                         point,
+                        begun_in_view: true,
                     },
                     Basis::Question(counted),
                     true,
@@ -1018,6 +1139,7 @@ impl CatchUpController {
                         ids,
                         details,
                         point,
+                        begun_in_view: true,
                     },
                     Basis::Recut(counted),
                     true,
