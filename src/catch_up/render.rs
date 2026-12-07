@@ -35,7 +35,8 @@ pub fn render_summary(summary: &Summary) -> SummaryView {
                 .or_else(|| line.strip_prefix("• "))
                 .unwrap_or(line)
                 .trim();
-            vec![MessageFragment::Text(line.to_string())]
+            // Markdown code marks mean nothing in the panel's plain text.
+            vec![MessageFragment::Text(line.replace('`', ""))]
         })
         .take(MAX_ROWS)
         .collect();
@@ -102,5 +103,14 @@ mod tests {
     fn a_runaway_answer_draws_at_most_twelve_lines() {
         let text = (0..40).map(|n| format!("- line {n}\n")).collect::<String>();
         assert_eq!(render_summary(&summary(&text)).rows.len(), MAX_ROWS);
+    }
+
+    #[test]
+    fn code_marks_are_not_drawn() {
+        let view = render_summary(&summary("- Priya pushed the `-dark` icons"));
+        assert!(matches!(
+            view.rows[0].as_slice(),
+            [MessageFragment::Text(text)] if text == "Priya pushed the -dark icons"
+        ));
     }
 }

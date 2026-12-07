@@ -34,6 +34,7 @@ Write the summary in the language most of the messages use. \
 Output three to six bullet points, each starting with \"- \", under about 120 words in all. \
 Put anything addressed to the reader first (a mention of their username, a question for them, a \
 request to them), then decisions, open questions and requests, naming who said what. \
+Plain text only: no Markdown, so no backticks, asterisks, headings or links. \
 No greetings, no filler, no preamble, nothing after the bullets. \
 If nothing of substance was said, say so in one bullet.";
 
@@ -152,6 +153,13 @@ fn summary_from_reply(body: &[u8], service_name: &str) -> Result<Summary, Summar
     if text.trim().is_empty() {
         return Err(SummarizeError::Empty);
     }
+    // Token counts only, never text: what each summary costs on the person's
+    // key, readable with ZBASE_LOG_LEVEL=info.
+    tracing::info!(
+        input_tokens = value["usage"]["input_tokens"].as_u64().unwrap_or_default(),
+        output_tokens = value["usage"]["output_tokens"].as_u64().unwrap_or_default(),
+        "catch_up.claude.usage"
+    );
     Ok(Summary {
         text: text.trim().to_string(),
         service_name: service_name.to_string(),
