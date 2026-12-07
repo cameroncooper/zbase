@@ -99,4 +99,4 @@ fn app_menus() -> Vec<Menu> {
 pub const VIEW_MENU: &str = "View";
 pub const SORT_BY_RECENT_ITEM: &str = "Sort by Recent";
 pub const GROUP_BY_TEAM_ITEM: &str = "Group by Team";
-pub const SHOW_UNREAD_ONLY_ITEM: &str = "Show unread only";
+pub const SHOW_UNREAD_ONLY_ITEM: &str = "Show Unread Only";
