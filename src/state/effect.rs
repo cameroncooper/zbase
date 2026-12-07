@@ -40,8 +40,10 @@ pub enum BackendCommand {
         request: u64,
         /// Since last read: stop at (and leave out) this message.
         after: Option<MessageId>,
-        /// A time span: stop at messages older than this.
+        /// A time window: its start. A message older than this is not in it.
         since_ms: Option<i64>,
+        /// A time window: its end. A message at or after this is not in it.
+        until_ms: Option<i64>,
         /// At most this many messages.
         limit: usize,
     },

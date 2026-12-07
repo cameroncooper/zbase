@@ -82,10 +82,10 @@
 //! - `panel(&self, conversation: &ConversationId) -> Panel`
 //! - `enum Step { Nothing, LoadSpan { attempt: u64 }, Dispatch { attempt: u64, request: SummaryRequest } }` (`Debug`)
 //!   `Dispatch` is the only step after which the app may call the summarizer.
-//! - `enum Panel { Hidden, Working, Confirm(Disclosure), Ready(Summary), Failed(SummarizeError), OfferSpans }` (`Clone, Debug`)
+//! - `enum Panel { Hidden, Working, Confirm(Disclosure), Ready(Summary), Failed(SummarizeError), Empty }` (`Clone, Debug`)
 //! - `struct LoadedSpan { viewer_username: String, entries: Vec<SpanEntry>, complete: bool }`
 //! - `struct SpanEntry { record: MessageRecord, author_username: String, exploding: bool }`
-//! - `struct SpanError;`
+//! - `enum SpanError { CouldNotLoad, TooFarBack }`
 //!
 //! Module `crate::catch_up::settings`
 //! - `struct CatchUpSettings { enabled: bool, key_saved: bool, dont_ask: HashSet<String> }`
@@ -1231,7 +1231,7 @@ fn e5_failed_span_load_is_never_sent() {
     let mut controller = controller();
     let mut settings = ready_settings();
     let attempt = expect_load(controller.click(&settings, &conv_a()));
-    let step = controller.span_loaded(&settings, &conv_a(), attempt, Err(SpanError));
+    let step = controller.span_loaded(&settings, &conv_a(), attempt, Err(SpanError::CouldNotLoad));
     assert!(!is_dispatch(&step));
     assert!(matches!(
         controller.panel(&conv_a()),
@@ -1364,7 +1364,7 @@ fn e11_nothing_missed_sends_nothing() {
     let attempt = expect_load(controller.click(&settings, &conv_a()));
     let step = controller.span_loaded(&settings, &conv_a(), attempt, Ok(span(Vec::new())));
     assert!(!is_dispatch(&step), "an empty span is never sent: {step:?}");
-    assert!(matches!(controller.panel(&conv_a()), Panel::OfferSpans));
+    assert!(matches!(controller.panel(&conv_a()), Panel::Empty));
 }
 
 // ===========================================================================

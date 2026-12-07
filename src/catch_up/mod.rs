@@ -12,18 +12,21 @@
 //! (`claude_code`), the swappable summarizer (`summarizer`), `service`, the one
 //! place that names which assistant is in use, the per-conversation state
 //! machine (`controller`) and the text-only rows a summary is drawn as
-//! (`render`).
+//! (`render`), the custom range's typed start and end (`picker`), the window a summary covers and its arithmetic (`window`) and the
+//! words that name it (`words`).
 
 pub mod claude_code;
 pub mod controller;
 #[cfg(any(test, feature = "demo-fixtures"))]
 pub mod fixture;
+pub mod picker;
 pub mod render;
 pub mod runner;
 pub mod service;
 pub mod settings;
 pub mod summarizer;
 pub mod window;
+pub mod words;
 
 // What must be refused and must never happen, written before any of the
 // feature's code existed; later work may add tests here but not weaken these.
@@ -31,3 +34,5 @@ pub mod window;
 mod refusal_tests;
 #[cfg(test)]
 mod refusal_tests_m5;
+#[cfg(test)]
+mod refusal_tests_m6;

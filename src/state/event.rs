@@ -42,7 +42,7 @@ pub struct BootstrapPayload {
     pub account_display_name: Option<String>,
     /// Notification choices Keybase returned for conversations in this inbox.
     pub conversation_notifications: Vec<(ConversationId, ConversationNotificationSettings)>,
-    /// Every inbox conversation's read marker, for "since you last read".
+    /// Every inbox conversation's read marker, for "since your last read".
     /// Memory only: never written to the cache.
     pub read_markers: Vec<(ConversationId, MessageId)>,
 }
@@ -116,7 +116,8 @@ pub enum BackendEvent {
     CatchUpSpan {
         conversation_id: ConversationId,
         request: u64,
-        result: Result<crate::catch_up::controller::SpanPage, String>,
+        result:
+            Result<crate::catch_up::controller::SpanPage, crate::catch_up::controller::SpanError>,
     },
     TeamChannelsLoaded {
         request_id: u64,

@@ -163,6 +163,15 @@ fn all_windows(now: i64) -> Vec<Window> {
     windows
 }
 
+/// A message time that lies inside the window chosen at `NOW` (the custom
+/// window ends an hour before `NOW`, so a fixed recent time would be outside it).
+fn time_inside(window: Window) -> i64 {
+    match window {
+        Window::Custom { start_ms, end_ms } => start_ms + (end_ms - start_ms) / 2,
+        _ => NOW - 10 * MIN,
+    }
+}
+
 fn bounds_of(window: Window, now: i64) -> Bounds {
     resolve(window, now, &SystemZone).expect("a valid window")
 }
@@ -202,7 +211,7 @@ fn record(id: u64, author: &str, time: Option<i64>, text: &str) -> MessageRecord
 }
 
 fn entry(id: u64, time: Option<i64>, text: &str) -> SpanEntry {
-    let author = if id % 2 == 0 { ALICE } else { BOB };
+    let author = if id.is_multiple_of(2) { ALICE } else { BOB };
     SpanEntry {
         record: record(id, author, time, text),
         author_username: author.to_string(),
@@ -643,7 +652,11 @@ fn f3_a_message_with_no_time_never_travels_in_a_time_window() {
 /// its end) is not in it, even when the reader hands it over.
 #[test]
 fn m6_9_messages_arriving_mid_run_are_not_sent() {
-    for window in [Window::LastHour, Window::SinceLastNight, Window::Last24Hours] {
+    for window in [
+        Window::LastHour,
+        Window::SinceLastNight,
+        Window::Last24Hours,
+    ] {
         let mut controller = controller();
         let settings = ready_dont_ask();
         let attempt = start(&mut controller, &settings, window, NOW);
@@ -683,7 +696,11 @@ fn raw_edges(bounds: Bounds) -> Vec<Value> {
         raw_text(201, Some(start - 1), "m6-before-start"),
     ];
     for k in 0..30u64 {
-        items.push(raw_text(200 - k, Some(start - (k as i64 + 2) * MIN), "m6-older"));
+        items.push(raw_text(
+            200 - k,
+            Some(start - (k as i64 + 2) * MIN),
+            "m6-older",
+        ));
     }
     items
 }
@@ -749,7 +766,11 @@ fn f3_reader_never_includes_a_message_without_a_time_in_a_time_window() {
         raw_text(56, None, "m6-no-time-oldest"),
     ];
     for k in 0..25u64 {
-        items.push(raw_text(55 - k, Some(start - (k as i64 + 1) * MIN), "m6-older"));
+        items.push(raw_text(
+            55 - k,
+            Some(start - (k as i64 + 1) * MIN),
+            "m6-older",
+        ));
     }
     let (result, _) = read_with(None, bounds, paged(items));
     let page = result.expect("readable");
@@ -766,11 +787,23 @@ fn m6_17_out_of_order_times_do_not_end_the_read_early_and_nothing_outside_travel
     let start = since(bounds);
     let mut items = vec![raw_text(130, Some(start + 30 * MIN), "m6-in-window-newer")];
     for k in 0..5u64 {
-        items.push(raw_text(129 - k, Some(start - (k as i64 + 1) * MIN), "m6-older-early"));
+        items.push(raw_text(
+            129 - k,
+            Some(start - (k as i64 + 1) * MIN),
+            "m6-older-early",
+        ));
     }
-    items.push(raw_text(124, Some(start + 10 * SECOND), "m6-in-window-after-older"));
+    items.push(raw_text(
+        124,
+        Some(start + 10 * SECOND),
+        "m6-in-window-after-older",
+    ));
     for k in 0..30u64 {
-        items.push(raw_text(123 - k, Some(start - (k as i64 + 10) * MIN), "m6-older"));
+        items.push(raw_text(
+            123 - k,
+            Some(start - (k as i64 + 10) * MIN),
+            "m6-older",
+        ));
     }
     let (result, _) = read_with(None, bounds, paged(items));
     let page = result.expect("readable");
@@ -813,11 +846,19 @@ fn e9_reader_stops_at_1000_sendable_in_a_time_window_and_says_older_left_out() {
     let (start, end) = (since(bounds), until(bounds));
     let mut items = Vec::new();
     for id in (1..=1_500u64).rev() {
-        items.push(raw_text(id + 100, Some(start + 1_000 + id as i64 * 2_000), "m6-busy"));
+        items.push(raw_text(
+            id + 100,
+            Some(start + 1_000 + id as i64 * 2_000),
+            "m6-busy",
+        ));
     }
     assert!(start + 1_000 + 1_500 * 2_000 < end);
     for k in 0..30u64 {
-        items.push(raw_text(100 - k, Some(start - (k as i64 + 1) * MIN), "m6-older"));
+        items.push(raw_text(
+            100 - k,
+            Some(start - (k as i64 + 1) * MIN),
+            "m6-older",
+        ));
     }
     let (result, _) = read_with(None, bounds, paged(items));
     let page = result.expect("readable");
@@ -828,7 +869,10 @@ fn e9_reader_stops_at_1000_sendable_in_a_time_window_and_says_older_left_out() {
         "only the newest are kept: oldest kept {}",
         ids[0]
     );
-    assert!(page.older_left_out, "the panel can say older ones were left out");
+    assert!(
+        page.older_left_out,
+        "the panel can say older ones were left out"
+    );
     assert_all_inside(&page, bounds, "cap");
 }
 
@@ -845,7 +889,13 @@ fn m6_18_out_of_pages_after_finding_some_sends_them_with_older_left_out() {
         let messages: Vec<Value> = if index == 0 {
             // Arrived after the window was chosen.
             (0..PAGE as u64)
-                .map(|k| raw_text(base - k, Some(end + MIN + (PAGE as i64 - k as i64) * SECOND), "m6-after-end"))
+                .map(|k| {
+                    raw_text(
+                        base - k,
+                        Some(end + MIN + (PAGE as i64 - k as i64) * SECOND),
+                        "m6-after-end",
+                    )
+                })
                 .collect()
         } else {
             // Inside the window, but mostly edits: few count against the cap.
@@ -873,7 +923,12 @@ fn m6_18_out_of_pages_after_finding_some_sends_them_with_older_left_out() {
 
     let outcome = chain(window, NOW, None, pages);
     let request = outcome.request.expect("the newest found are sent");
-    assert!(request.entries.iter().all(|entry| entry.text == "m6-in-window"));
+    assert!(
+        request
+            .entries
+            .iter()
+            .all(|entry| entry.text == "m6-in-window")
+    );
     let details = outcome.details.expect("details");
     let words = cap_words(&details).expect("the panel says what it covers");
     assert!(words.contains(OLDER_LEFT_OUT), "{words}");
@@ -893,7 +948,11 @@ fn m6_18_out_of_pages_before_finding_any_says_too_far_back_and_sends_nothing() {
         let messages = (0..PAGE as u64)
             .map(|k| {
                 let id = 50_000_000 - index as u64 * PAGE as u64 - k;
-                raw_text(id, Some(NOW - (index as i64 * PAGE as i64 + k as i64) * MIN), "m6-recent")
+                raw_text(
+                    id,
+                    Some(NOW - (index as i64 * PAGE as i64 + k as i64) * MIN),
+                    "m6-recent",
+                )
             })
             .collect();
         PageAnswer::Page(raw_page(messages, true, index))
@@ -1068,10 +1127,7 @@ fn e15_a_window_with_no_messages_dispatches_nothing() {
             ),
             "nothing in the window",
         );
-        assert!(
-            !is_busy_or_shown(&controller.panel(&conv())),
-            "{window:?}"
-        );
+        assert!(!is_busy_or_shown(&controller.panel(&conv())), "{window:?}");
         assert!(!controller.in_progress(&conv()));
     }
 }
@@ -1199,7 +1255,11 @@ fn e14_a_stale_send_rereads_with_the_same_bounds_and_sends_nothing_newer() {
                 &settings,
                 &conv(),
                 attempt,
-                Ok(span(vec![entry(1, Some(until(original) - MIN), "m6-confirmed")])),
+                Ok(span(vec![entry(
+                    1,
+                    Some(until(original) - MIN),
+                    "m6-confirmed",
+                )])),
             ),
             "the question is asked",
         );
@@ -1216,7 +1276,11 @@ fn e14_a_stale_send_rereads_with_the_same_bounds_and_sends_nothing_newer() {
             again,
             Ok(span(vec![
                 entry(1, Some(until(original) - MIN), "m6-confirmed"),
-                entry(2, Some(until(original) + SECOND), "m6-arrived-after-the-question"),
+                entry(
+                    2,
+                    Some(until(original) + SECOND),
+                    "m6-arrived-after-the-question",
+                ),
                 entry(3, Some(until(original) + 3 * HOUR), "m6-arrived-much-later"),
             ])),
         ));
@@ -1325,12 +1389,8 @@ fn e10_one_kept_summary_with_its_window_and_times() {
     assert_eq!(details.bounds, bounds_of(Window::LastHour, NOW));
 
     let later = NOW + MIN;
-    let again = expect_load(controller.choose_window(
-        &settings,
-        &conv(),
-        Window::Last24Hours,
-        later,
-    ));
+    let again =
+        expect_load(controller.choose_window(&settings, &conv(), Window::Last24Hours, later));
     controller.span_loaded(
         &settings,
         &conv(),
@@ -1400,14 +1460,16 @@ fn e9_since_your_last_read_over_the_cap_says_of_about() {
         },
     );
     let entries = (1..=1_230u64)
-        .map(|id| entry(id, Some(NOW - DAY + id as i64 * MIN), &format!("m6-missed-{id:05}")))
+        .map(|id| {
+            entry(
+                id,
+                Some(NOW - DAY + id as i64 * MIN),
+                &format!("m6-missed-{id:05}"),
+            )
+        })
         .collect();
-    let request = expect_dispatch(controller.span_loaded(
-        &settings,
-        &conv(),
-        attempt,
-        Ok(span(entries)),
-    ));
+    let request =
+        expect_dispatch(controller.span_loaded(&settings, &conv(), attempt, Ok(span(entries))));
     assert_eq!(request.entries.len(), MESSAGE_CAP);
     let details = controller.details(&conv()).unwrap().clone();
     let words = cap_words(&details).expect("the cut is said");
@@ -1457,14 +1519,16 @@ fn e9_a_too_large_retry_words_say_the_real_count() {
         let settings = ready_dont_ask();
         let attempt = start(&mut controller, &settings, window, NOW);
         let entries = (1..=10u64)
-            .map(|id| entry(id, Some(NOW - 30 * MIN + id as i64 * MIN), &format!("m6-line-{id:02}")))
+            .map(|id| {
+                entry(
+                    id,
+                    Some(NOW - 30 * MIN + id as i64 * MIN),
+                    &format!("m6-line-{id:02}"),
+                )
+            })
             .collect();
-        let first = expect_dispatch(controller.span_loaded(
-            &settings,
-            &conv(),
-            attempt,
-            Ok(span(entries)),
-        ));
+        let first =
+            expect_dispatch(controller.span_loaded(&settings, &conv(), attempt, Ok(span(entries))));
         assert_eq!(first.entries.len(), 10);
         let second = expect_dispatch(controller.finished(
             &settings,
@@ -1476,7 +1540,10 @@ fn e9_a_too_large_retry_words_say_the_real_count() {
         let details = controller.details(&conv()).unwrap().clone();
         assert_eq!(details.covered, 5);
         let words = cap_words(&details).expect("the cut is said");
-        assert!(words.contains("Covers the latest 5 "), "{window:?}: {words}");
+        assert!(
+            words.contains("Covers the latest 5 "),
+            "{window:?}: {words}"
+        );
     }
 }
 
@@ -1534,7 +1601,10 @@ fn m6_19_the_menu_while_gathering_confirming_or_loading_changes_nothing() {
             "the menu while gathering",
         );
     }
-    expect_nothing(controller.click(&settings, &conv()), "click while gathering");
+    expect_nothing(
+        controller.click(&settings, &conv()),
+        "click while gathering",
+    );
     assert_eq!(
         controller.span_window(&conv(), attempt),
         Some((Window::LastHour, original))
@@ -1600,9 +1670,13 @@ fn e3_dont_ask_again_applies_to_every_window() {
             &settings,
             &conv(),
             attempt,
-            Ok(span(vec![entry(1, Some(NOW - 10 * MIN), "m6-one")])),
+            Ok(span(vec![entry(1, Some(time_inside(window)), "m6-one")])),
         );
-        assert_eq!(texts(&expect_dispatch(step)), sorted(&["m6-one"]), "{window:?}");
+        assert_eq!(
+            texts(&expect_dispatch(step)),
+            sorted(&["m6-one"]),
+            "{window:?}"
+        );
     }
 }
 
@@ -1619,11 +1693,14 @@ fn f1_without_dont_ask_no_window_dispatches_before_send() {
                 &settings,
                 &conv(),
                 attempt,
-                Ok(span(vec![entry(1, Some(NOW - 10 * MIN), "m6-one")])),
+                Ok(span(vec![entry(1, Some(time_inside(window)), "m6-one")])),
             ),
             "nothing leaves before Send",
         );
-        assert!(matches!(controller.panel(&conv()), Panel::Confirm(_)), "{window:?}");
+        assert!(
+            matches!(controller.panel(&conv()), Panel::Confirm(_)),
+            "{window:?}"
+        );
         controller.cancel(&conv());
         expect_nothing(
             controller.send(&mut settings, &conv(), false),
@@ -1698,7 +1775,10 @@ fn e3_a_custom_window_is_named_by_its_times_with_the_year_when_not_current() {
         words.contains("from Dec 5, 4:10 PM to Dec 6, 9:00 AM"),
         "{words}"
     );
-    assert!(!words.contains("2026"), "the current year is not named: {words}");
+    assert!(
+        !words.contains("2026"),
+        "the current year is not named: {words}"
+    );
 
     let last_year = Window::Custom {
         start_ms: local(2025, 6, 10, 16, 10),
@@ -1707,7 +1787,10 @@ fn e3_a_custom_window_is_named_by_its_times_with_the_year_when_not_current() {
     let bounds = resolve(last_year, now, &SystemZone).unwrap();
     let words = window_words(&last_year, &bounds, now);
     assert!(words.contains("2025"), "another year is named: {words}");
-    assert!(words.contains("Jun 10") && words.contains("Jun 11"), "{words}");
+    assert!(
+        words.contains("Jun 10") && words.contains("Jun 11"),
+        "{words}"
+    );
     assert_eq!(Local.timestamp_millis_opt(now).unwrap().year(), 2026);
 }
 
@@ -1750,8 +1833,15 @@ fn wording_you_last_read_appears_nowhere_in_the_panel_source() {
 #[test]
 fn e11_the_old_span_choices_are_gone() {
     let source = panel_source();
-    for old in ["\"Yesterday and today\"", "\"Last 50 messages\"", "SpanChoice"] {
-        assert!(!source.contains(old), "{old} is still in the panel's source");
+    for old in [
+        "\"Yesterday and today\"",
+        "\"Last 50 messages\"",
+        "SpanChoice",
+    ] {
+        assert!(
+            !source.contains(old),
+            "{old} is still in the panel's source"
+        );
     }
 }
 
@@ -1820,7 +1910,11 @@ fn read_point_the_reader_ignores_times_and_stops_at_the_point() {
     };
     let mut items = Vec::new();
     for id in (490..=520u64).rev() {
-        let age = if id % 3 == 0 { 40 * DAY } else { (520 - id as i64) * HOUR };
+        let age = if id % 3 == 0 {
+            40 * DAY
+        } else {
+            (520 - id as i64) * HOUR
+        };
         items.push(raw_text(id, Some(NOW - age), "m6-thread"));
     }
     let (result, _) = read_with(Some(500), no_bounds, paged(items));

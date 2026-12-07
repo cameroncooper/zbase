@@ -31,7 +31,8 @@ ALL_SCENES=(dm-details bots-dm featured-zoom featured-zoom-review bot-add bot-ad
   quick-switcher-search search search-empty dm members members-filter-empty new-chat offline
   inactive composer-format composer-autocomplete reaction-tooltip reaction-tooltip-long
   catch-up catch-up-confirm catch-up-gathering catch-up-loading catch-up-failed catch-up-not-signed-in
-  catch-up-caught-up catch-up-spanish)
+  catch-up-caught-up catch-up-spanish catch-up-window-hour catch-up-window-night catch-up-window-day
+  catch-up-window-custom catch-up-menu catch-up-picker catch-up-picker-refused catch-up-over-cap)
 THEMES=(light dark)
 OUT="$ROOT/target/ui_preview/shots"
 BUILD=1

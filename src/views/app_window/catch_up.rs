@@ -10,17 +10,25 @@ use std::sync::{
 
 use super::*;
 use crate::catch_up::controller::{
-    CatchUpController, LoadedSpan, MESSAGE_CAP, Panel, SpanChoice, SpanError, SpanFacts, SpanPage,
-    Step, SummaryDetails,
+    CatchUpController, LoadedSpan, MESSAGE_CAP, Panel, SpanError, SpanFacts, SpanPage, Step,
+    SummaryDetails,
 };
+use crate::catch_up::picker::{self, RangeFields};
 use crate::catch_up::render::render_summary;
 use crate::catch_up::service::{AssistantStatus, detect_assistant};
 use crate::catch_up::settings::catch_up_commands_available;
 use crate::catch_up::summarizer::{SummarizeError, Summarizer, Summary, SummaryRequest};
+use crate::catch_up::window::{SystemZone, Window as CatchUpWindow};
+use crate::catch_up::words::{
+    NO_MESSAGES_IN_WINDOW, NOTHING_NEW, cap_words, confirm_words, covered_times_words, current_ms,
+    plural, subtitle_words,
+};
 use crate::domain::message::MessageFragment;
 use crate::state::effect::Effect;
+use crate::views::input::TextField;
+use crate::views::select::{SelectChanged, StyledSelect};
 use crate::views::{danger, primary_button, secondary_button, typography};
-use gpui_kit::{SharedString, prelude::FluentBuilder};
+use gpui_kit::{Entity, SharedString, Subscription, prelude::FluentBuilder};
 
 /// The pause before an automatic resend (spec: "after 2 s").
 const RESEND_DELAY: Duration = Duration::from_secs(2);
@@ -42,6 +50,13 @@ pub(super) struct CatchUpUi {
     approximate: HashMap<u64, bool>,
     /// The confirm step's "Don't ask again for this conversation" check.
     dont_ask_again: bool,
+    /// The window menu, made the first time the panel is drawn.
+    menu: Option<Entity<StyledSelect>>,
+    /// The custom range's date and time fields, made the first time they are
+    /// needed, and what listens to them.
+    picker: Option<RangePicker>,
+    /// The custom range's fields are showing.
+    picker_open: bool,
     /// The conversation open at the last tick, to notice leaving it.
     open_conversation: Option<ConversationId>,
     /// Conversations with a request still on its thread. A new request for the
@@ -90,6 +105,9 @@ impl CatchUpUi {
             resends: Vec::new(),
             approximate: HashMap::new(),
             dont_ask_again: false,
+            menu: None,
+            picker: None,
+            picker_open: false,
             open_conversation: None,
             in_flight: HashSet::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -107,85 +125,41 @@ impl CatchUpUi {
     }
 }
 
-/// Local midnight `days_back` days ago, in milliseconds.
-fn local_midnight_ms(days_back: i64) -> i64 {
-    use chrono::{Local, TimeZone};
-    let date = Local::now().date_naive() - chrono::Duration::days(days_back);
-    // Where the clocks skip midnight, the day starts at the first hour that
-    // exists. Never "the beginning of time": that would read all history.
-    (0..=3)
-        .find_map(|hour| {
-            Local
-                .from_local_datetime(&date.and_hms_opt(hour, 0, 0)?)
-                .earliest()
-        })
-        .map(|time| time.timestamp_millis())
-        .unwrap_or_else(|| Local::now().timestamp_millis())
+/// The custom range's four fields: start date, start time, end date and end
+/// time.
+struct RangePicker {
+    fields: [Entity<TextField>; 4],
+    _subscriptions: Vec<Subscription>,
 }
 
-/// "1,230".
-fn thousands(value: usize) -> String {
-    let digits = value.to_string();
-    let mut out = String::new();
-    for (index, digit) in digits.chars().enumerate() {
-        if index > 0 && (digits.len() - index).is_multiple_of(3) {
-            out.push(',');
+/// The window menu's choices, in order; the last opens the custom range.
+const MENU_CHOICES: [CatchUpWindow; 4] = CatchUpWindow::FIXED;
+const CUSTOM_CHOICE: usize = MENU_CHOICES.len();
+
+fn menu_labels() -> Vec<SharedString> {
+    let mut labels: Vec<SharedString> = MENU_CHOICES
+        .iter()
+        .map(|window| window.label().into())
+        .collect();
+    labels.push(
+        CatchUpWindow::Custom {
+            start_ms: 0,
+            end_ms: 0,
         }
-        out.push(digit);
+        .label()
+        .into(),
+    );
+    labels
+}
+
+fn menu_index(window: CatchUpWindow) -> usize {
+    match window {
+        CatchUpWindow::Custom { .. } => CUSTOM_CHOICE,
+        fixed => MENU_CHOICES
+            .iter()
+            .position(|choice| *choice == fixed)
+            .unwrap_or(0),
     }
-    out
-}
-
-fn plural(count: usize, one: &str, many: &str) -> String {
-    format!(
-        "{} {}",
-        thousands(count),
-        if count == 1 { one } else { many }
-    )
-}
-
-/// The pane header's second line: "42 messages since Dec 5, 4:10 PM".
-pub(crate) fn catch_up_subtitle(details: &SummaryDetails) -> String {
-    let about = if details.approximate { "about " } else { "" };
-    let since = details
-        .since
-        .as_ref()
-        .map(|since| format!(" since {since}"))
-        .unwrap_or_default();
-    format!(
-        "{about}{}{since}",
-        plural(details.covered, "message", "messages")
-    )
-}
-
-/// "Send 42 messages from 5 people (since Dec 5, 4:10 PM) to Claude, through
-/// Claude Code on this computer, under your own Claude account, its terms and
-/// its privacy settings? Only you see the summary."
-pub(crate) fn confirm_words(details: &SummaryDetails, service_name: &str) -> String {
-    let about = if details.approximate { "about " } else { "" };
-    let since = details
-        .since
-        .as_ref()
-        .map(|since| format!(" (since {since})"))
-        .unwrap_or_default();
-    format!(
-        "Send {about}{} from {}{since} to {}, through {service_name} on this computer, under your own {} account, its terms and its privacy settings? Only you see the summary.",
-        plural(details.covered, "message", "messages"),
-        plural(details.people, "person", "people"),
-        crate::catch_up::service::ASSISTANT_NAME,
-        crate::catch_up::service::ASSISTANT_NAME,
-    )
-}
-
-/// "Covers the latest 400 of about 1,230 messages", only when cut.
-pub(crate) fn cap_words(details: &SummaryDetails) -> Option<String> {
-    (details.total_about > details.covered).then(|| {
-        format!(
-            "Covers the latest {} of about {} messages.",
-            thousands(details.covered),
-            thousands(details.total_about)
-        )
-    })
 }
 
 /// The failure sentence.
@@ -291,7 +265,8 @@ impl AppWindow {
     }
 
     fn load_catch_up_span(&mut self, conversation: ConversationId, attempt: u64) {
-        let Some(choice) = self.catch_up.controller.span_choice(&conversation, attempt) else {
+        let Some((window, bounds)) = self.catch_up.controller.span_window(&conversation, attempt)
+        else {
             return;
         };
         let point = self
@@ -301,10 +276,10 @@ impl AppWindow {
             .catch_up_points
             .get(&conversation)
             .cloned();
-        let (after, since_ms, limit) = match choice {
-            SpanChoice::SinceLastRead => match &point {
-                Some(point) => (Some(point.message_id.clone()), None, MESSAGE_CAP),
-                // No point: nothing missed, so the spans are offered.
+        let (after, since_ms, until_ms) = match window {
+            CatchUpWindow::SinceLastRead => match &point {
+                Some(point) => (Some(point.message_id.clone()), None, None),
+                // No point: nothing missed, so nothing is read.
                 None => {
                     self.catch_up_span_arrived(
                         conversation,
@@ -317,12 +292,10 @@ impl AppWindow {
                     return;
                 }
             },
-            SpanChoice::Today => (None, Some(local_midnight_ms(0)), MESSAGE_CAP),
-            SpanChoice::YesterdayAndToday => (None, Some(local_midnight_ms(1)), MESSAGE_CAP),
-            SpanChoice::Last50 => (None, None, 50),
+            _ => (None, bounds.since_ms, bounds.until_ms),
         };
         let approximate =
-            choice == SpanChoice::SinceLastRead && point.is_some_and(|point| point.approximate);
+            window == CatchUpWindow::SinceLastRead && point.is_some_and(|point| point.approximate);
         self.catch_up.approximate.insert(attempt, approximate);
         let events = self.backend_router.apply_effects(&[Effect::Backend(
             BackendCommand::LoadCatchUpSpan {
@@ -330,7 +303,8 @@ impl AppWindow {
                 request: attempt,
                 after,
                 since_ms,
-                limit,
+                until_ms,
+                limit: MESSAGE_CAP,
             },
         )]);
         let rest = self.take_catch_up_events(events);
@@ -353,7 +327,14 @@ impl AppWindow {
                         conversation_id,
                         request,
                         ..
-                    } => self.catch_up_span_arrived(conversation_id, request, Err(error)),
+                    } => {
+                        tracing::debug!(%error, "catch_up.span.command_failed");
+                        self.catch_up_span_arrived(
+                            conversation_id,
+                            request,
+                            Err(SpanError::CouldNotLoad),
+                        )
+                    }
                     command => rest.push(BackendEvent::CommandFailed {
                         command: Box::new(command),
                         error,
@@ -369,7 +350,7 @@ impl AppWindow {
         &mut self,
         conversation: ConversationId,
         attempt: u64,
-        result: Result<SpanPage, String>,
+        result: Result<SpanPage, SpanError>,
     ) {
         let approximate = self.catch_up.approximate.remove(&attempt).unwrap_or(false);
         let span = match result {
@@ -381,6 +362,7 @@ impl AppWindow {
                         approximate,
                         total_about: page.total_about,
                         newest_message: page.newest_message,
+                        older_left_out: page.older_left_out,
                     },
                 );
                 Ok(LoadedSpan {
@@ -390,8 +372,8 @@ impl AppWindow {
                 })
             }
             Err(error) => {
-                tracing::debug!(%error, "catch_up.span.failed");
-                Err(SpanError)
+                tracing::debug!(?error, "catch_up.span.failed");
+                Err(error)
             }
         };
         let step = self.catch_up.controller.span_loaded(
@@ -736,24 +718,129 @@ impl AppWindow {
     fn catch_up_again(&mut self, cx: &mut Context<Self>) {
         let conversation = self.models.conversation.summary.id.clone();
         self.catch_up.dont_ask_again = false;
-        let step = self
-            .catch_up
-            .controller
-            .summarize_again(&self.models.settings.catch_up, &conversation);
+        let step = self.catch_up.controller.summarize_again(
+            &self.models.settings.catch_up,
+            &conversation,
+            current_ms(),
+        );
         self.run_catch_up_step(conversation, step, false);
         self.refresh(cx);
     }
 
-    fn catch_up_choose(&mut self, choice: SpanChoice, cx: &mut Context<Self>) {
+    /// A window chosen from the menu, worked out now.
+    fn catch_up_choose_window(&mut self, window: CatchUpWindow, cx: &mut Context<Self>) {
         let conversation = self.models.conversation.summary.id.clone();
         self.catch_up.dont_ask_again = false;
-        let step = self.catch_up.controller.choose_span(
+        self.catch_up.picker_open = false;
+        let step = self.catch_up.controller.choose_window(
             &self.models.settings.catch_up,
             &conversation,
-            choice,
+            window,
+            current_ms(),
         );
         self.run_catch_up_step(conversation, step, false);
         self.refresh(cx);
+    }
+
+    /// The window menu was used: a fixed window starts at once, "Custom
+    /// range…" opens the start and end fields.
+    fn catch_up_menu_chosen(&mut self, event: &SelectChanged, cx: &mut Context<Self>) {
+        let conversation = self.models.conversation.summary.id.clone();
+        if event.scope != conversation.0 || self.catch_up.controller.busy(&conversation) {
+            return;
+        }
+        match MENU_CHOICES.get(event.index) {
+            Some(window) => self.catch_up_choose_window(*window, cx),
+            None => self.catch_up_open_picker(cx),
+        }
+    }
+
+    /// Makes the menu and the custom range's fields the first time they are
+    /// drawn.
+    fn ensure_catch_up_controls(&mut self, cx: &mut Context<Self>) {
+        if self.catch_up.menu.is_none() {
+            let menu = cx.new(|cx| StyledSelect::new("Time window", menu_labels(), cx));
+            let subscription = cx.subscribe(&menu, |this, _, event: &SelectChanged, cx| {
+                this.catch_up_menu_chosen(event, cx);
+            });
+            self.subscriptions.push(subscription);
+            self.catch_up.menu = Some(menu);
+        }
+        if self.catch_up.picker.is_none() {
+            let labels = [
+                "Start date, like 12/6/2026",
+                "Start time, like 3:30 PM",
+                "End date, like 12/6/2026",
+                "End time, like 3:30 PM",
+            ];
+            let fields = labels
+                .map(|label| cx.new(|cx| TextField::new(cx.focus_handle(), label, String::new())));
+            // Typing is checked as it happens, so the refusal shows at once.
+            let subscriptions = fields
+                .iter()
+                .map(|field| cx.observe(field, |_, _, cx| cx.notify()))
+                .collect();
+            self.catch_up.picker = Some(RangePicker {
+                fields,
+                _subscriptions: subscriptions,
+            });
+        }
+    }
+
+    /// Opens the custom range on the last 24 hours.
+    fn catch_up_open_picker(&mut self, cx: &mut Context<Self>) {
+        self.ensure_catch_up_controls(cx);
+        let defaults = picker::default_fields(current_ms());
+        if let Some(range) = &self.catch_up.picker {
+            let texts = [
+                defaults.start_date,
+                defaults.start_time,
+                defaults.end_date,
+                defaults.end_time,
+            ];
+            for (field, text) in range.fields.iter().zip(texts) {
+                field.update(cx, |field, cx| field.set_text(text, cx));
+            }
+        }
+        self.catch_up.picker_open = true;
+        self.refresh(cx);
+    }
+
+    fn catch_up_close_picker(&mut self, cx: &mut Context<Self>) {
+        self.catch_up.picker_open = false;
+        self.refresh(cx);
+    }
+
+    /// What the custom range's four fields say right now.
+    fn catch_up_range_fields(&self, cx: &App) -> Option<RangeFields> {
+        let range = self.catch_up.picker.as_ref()?;
+        let [start_date, start_time, end_date, end_time] =
+            range.fields.each_ref().map(|field| field.read(cx).text());
+        Some(RangeFields {
+            start_date,
+            start_time,
+            end_date,
+            end_time,
+        })
+    }
+
+    /// Summarize on the custom range: the window is worked out from what is
+    /// typed, at this moment. A range that cannot be used is never started.
+    fn catch_up_apply_custom(&mut self, cx: &mut Context<Self>) {
+        let Some(fields) = self.catch_up_range_fields(cx) else {
+            return;
+        };
+        match picker::parse_range(&fields, current_ms(), &SystemZone) {
+            Ok((window, _)) => self.catch_up_choose_window(window, cx),
+            // The start has not happened yet: nothing is read, and the panel
+            // says there are no messages in the window.
+            Err(error) if !error.blocks_summarize() => {
+                if let Ok(window) = picker::typed_window(&fields, &SystemZone) {
+                    self.catch_up_choose_window(window, cx);
+                }
+            }
+            Err(_) => {}
+        }
     }
 
     /// Messages newer than the ones a kept summary covers.
@@ -775,8 +862,168 @@ impl AppWindow {
             .count()
     }
 
+    /// The window menu: the choices in a list, or, while a summary is being
+    /// gathered, asked about or made, the same box that cannot be used.
+    fn render_catch_up_menu(
+        &mut self,
+        conversation: &ConversationId,
+        shown: CatchUpWindow,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        self.ensure_catch_up_controls(cx);
+        let index = menu_index(shown);
+        if self.catch_up.controller.busy(conversation) {
+            return div()
+                .id("catch-up-window-menu-disabled")
+                .w_full()
+                .min_h(typography::font_px(34.))
+                .px_3()
+                .py_1()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(crate::views::field_border()))
+                .bg(rgb(crate::views::field_bg()))
+                .opacity(0.55)
+                .text_size(typography::body())
+                .text_color(rgb(text_secondary()))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .child(menu_labels()[index].clone()),
+                )
+                .child(crate::views::icon_asset(
+                    "assets/icons/chevron-down.svg",
+                    14.,
+                    text_secondary(),
+                ))
+                .into_any_element();
+        }
+        let Some(menu) = self.catch_up.menu.clone() else {
+            return div().into_any_element();
+        };
+        menu.update(cx, |menu, cx| {
+            menu.set_value(&conversation.0, index, crate::views::current_theme(), cx)
+        });
+        menu.into_any_element()
+    }
+
+    /// The custom range: a start and an end, each a date and a time, checked
+    /// as they are typed. The refusal shows under the fields and Summarize
+    /// stays off until the range can be used.
+    fn render_catch_up_picker(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let fields = self.catch_up_range_fields(cx)?;
+        let range = self.catch_up.picker.as_ref()?;
+        let [start_date, start_time, end_date, end_time] = range.fields.clone();
+        let refusal = picker::parse_range(&fields, current_ms(), &SystemZone).err();
+        let blocked = refusal.is_some_and(|error| error.blocks_summarize());
+        let active = window.is_window_active();
+        let shell = |id: &'static str, field: Entity<TextField>| {
+            let focused = active && field.focus_handle(cx).is_focused(window);
+            let target = field.clone();
+            div()
+                .id(id)
+                .flex_1()
+                .min_w(px(0.))
+                .min_h(typography::font_px(32.))
+                .px(px(10.))
+                .flex()
+                .items_center()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(rgb(if focused {
+                    crate::views::accent()
+                } else {
+                    crate::views::field_border()
+                }))
+                .when(focused, |field| {
+                    field.shadow(vec![crate::views::focus_ring()])
+                })
+                .bg(rgb(crate::views::field_bg()))
+                .cursor(CursorStyle::IBeam)
+                .text_size(typography::label())
+                .text_color(rgb(text_primary()))
+                .on_click(move |_, window, cx| {
+                    window.focus(&Focusable::focus_handle(&target, cx), cx)
+                })
+                .child(field)
+        };
+        let pair = |first: gpui_kit::Stateful<gpui_kit::Div>,
+                    second: gpui_kit::Stateful<gpui_kit::Div>| {
+            div().flex().gap_2().child(first).child(second)
+        };
+        let summarize = if blocked {
+            div()
+                .id("catch-up-custom-summarize-off")
+                .min_h(typography::font_px(28.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .bg(rgb(crate::views::accent_strong()))
+                .opacity(0.4)
+                .text_size(typography::label())
+                .text_color(rgb(0xffffff))
+                .child("Summarize")
+                .into_any_element()
+        } else {
+            primary_button("catch-up-custom-summarize", "Summarize")
+                .on_click(cx.listener(|this, _, _, cx| this.catch_up_apply_custom(cx)))
+                .into_any_element()
+        };
+        Some(
+            div()
+                .id("catch-up-custom-range")
+                .flex()
+                .flex_col()
+                .gap_2()
+                .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                    match event.keystroke.key.as_str() {
+                        "enter" => this.catch_up_apply_custom(cx),
+                        "escape" => this.catch_up_close_picker(cx),
+                        _ => {}
+                    }
+                }))
+                .child(caption("Start"))
+                .child(pair(
+                    shell("catch-up-start-date", start_date),
+                    shell("catch-up-start-time", start_time),
+                ))
+                .child(caption("End"))
+                .child(pair(
+                    shell("catch-up-end-date", end_date),
+                    shell("catch-up-end-time", end_time),
+                ))
+                .when_some(refusal, |picker, error| {
+                    picker.child(
+                        div()
+                            .id("catch-up-custom-refusal")
+                            .text_size(typography::label())
+                            .text_color(rgb(danger()))
+                            .child(error.words()),
+                    )
+                })
+                .child(
+                    div().flex().gap_2().child(summarize).child(
+                        secondary_button("catch-up-custom-cancel", "Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| this.catch_up_close_picker(cx))),
+                    ),
+                )
+                .into_any_element(),
+        )
+    }
+
     pub(in crate::views::app_window) fn render_catch_up_panel(
         &mut self,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let conversation = self.models.conversation.summary.id.clone();
@@ -785,11 +1032,36 @@ impl AppWindow {
         let panel = self.catch_up.controller.panel(&conversation);
         let subtitle = match (&panel, &details) {
             (Panel::Confirm(_) | Panel::Ready(_) | Panel::Working, Some(details)) => {
-                Some(catch_up_subtitle(details))
+                Some(subtitle_words(details))
             }
             _ => None,
         };
-        let mut body = div().flex().flex_col().gap_3().px_4().pt_3().pb_4();
+        // The window the menu shows: the one the panel is about, else the
+        // one last chosen, else the read point.
+        let shown = match &panel {
+            Panel::Hidden => CatchUpWindow::SinceLastRead,
+            _ => details
+                .as_ref()
+                .map(|details| details.window)
+                .or_else(|| self.catch_up.controller.empty_window(&conversation))
+                .or_else(|| self.catch_up.controller.last_window(&conversation))
+                .unwrap_or(CatchUpWindow::SinceLastRead),
+        };
+        let menu = self.render_catch_up_menu(&conversation, shown, cx);
+        let picker = if self.catch_up.picker_open && !self.catch_up.controller.busy(&conversation) {
+            self.render_catch_up_picker(window, cx)
+        } else {
+            None
+        };
+        let mut body = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px_4()
+            .pt_3()
+            .pb_4()
+            .child(menu)
+            .when_some(picker, |body, picker| body.child(picker));
         body = match panel {
             Panel::Hidden => body
                 .child(body_text(
@@ -811,16 +1083,9 @@ impl AppWindow {
             }
             Panel::Working => body.child(body_text(format!("Summarizing with {service}…"))),
             Panel::Confirm(_) => {
-                let details = details.clone().unwrap_or(SummaryDetails {
-                    count: 0,
-                    people: 0,
-                    since: None,
-                    covered: 0,
-                    total_about: 0,
-                    approximate: false,
-                    newest_message: None,
-                    choice: SpanChoice::SinceLastRead,
-                });
+                let Some(details) = details.clone() else {
+                    return div().into_any_element();
+                };
                 let checked = self.catch_up.dont_ask_again;
                 body.child(body_text(confirm_words(&details, &service)))
                     .when_some(cap_words(&details), |body, words| {
@@ -911,7 +1176,11 @@ impl AppWindow {
                     .as_ref()
                     .map(|details| self.catch_up_new_since(&conversation, details))
                     .unwrap_or(0);
-                body.when_some(details.as_ref().and_then(cap_words), |body, words| {
+                body.when_some(
+                    details.as_ref().and_then(covered_times_words),
+                    |body, words| body.child(caption(words)),
+                )
+                .when_some(details.as_ref().and_then(cap_words), |body, words| {
                     body.child(caption(words))
                 })
                 .child(rows)
@@ -923,10 +1192,20 @@ impl AppWindow {
                     )))
                 })
                 .child(
-                    div().flex().child(
-                        secondary_button("catch-up-again", "Summarize again")
-                            .on_click(cx.listener(|this, _, _, cx| this.catch_up_again(cx))),
-                    ),
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            secondary_button("catch-up-again", "Summarize again")
+                                .on_click(cx.listener(|this, _, _, cx| this.catch_up_again(cx))),
+                        )
+                        .when(matches!(shown, CatchUpWindow::Custom { .. }), |row| {
+                            row.child(
+                                secondary_button("catch-up-change-range", "Change range").on_click(
+                                    cx.listener(|this, _, _, cx| this.catch_up_open_picker(cx)),
+                                ),
+                            )
+                        }),
                 )
             }
             Panel::Failed(error) => {
@@ -952,41 +1231,12 @@ impl AppWindow {
                         .on_click(cx.listener(|this, _, _, cx| this.catch_up_try_again(cx)))
                 }))
             }
-            Panel::OfferSpans => {
-                let words = if self
-                    .catch_up
-                    .controller
-                    .chosen_span_was_empty(&conversation)
-                {
-                    "No messages to summarize in that span. Summarize:"
-                } else {
-                    "Nothing new since you last read. Summarize:"
+            Panel::Empty => {
+                let words = match self.catch_up.controller.empty_window(&conversation) {
+                    Some(CatchUpWindow::SinceLastRead) | None => NOTHING_NEW,
+                    Some(_) => NO_MESSAGES_IN_WINDOW,
                 };
-                body.child(body_text(words)).child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_2()
-                        .child(
-                            secondary_button("catch-up-today", "Today").on_click(cx.listener(
-                                |this, _, _, cx| this.catch_up_choose(SpanChoice::Today, cx),
-                            )),
-                        )
-                        .child(
-                            secondary_button("catch-up-yesterday", "Yesterday and today").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.catch_up_choose(SpanChoice::YesterdayAndToday, cx)
-                                }),
-                            ),
-                        )
-                        .child(
-                            secondary_button("catch-up-last-50", "Last 50 messages").on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.catch_up_choose(SpanChoice::Last50, cx)
-                                }),
-                            ),
-                        ),
-                )
+                body.child(body_text(words))
             }
         };
         crate::views::right_pane::pane_with_header(
@@ -1017,7 +1267,7 @@ fn panel_kind(panel: &Panel) -> &'static str {
         Panel::Confirm(_) => "confirm",
         Panel::Ready(_) => "ready",
         Panel::Failed(_) => "failed",
-        Panel::OfferSpans => "offer-spans",
+        Panel::Empty => "empty",
     }
 }
 
@@ -1047,6 +1297,20 @@ impl AppWindow {
             }
         })
         .detach();
+    }
+
+    /// The window menu, for the scene that shows it open.
+    pub(super) fn catch_up_demo_menu(
+        &mut self,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<StyledSelect>> {
+        self.ensure_catch_up_controls(cx);
+        let menu = self.catch_up.menu.clone()?;
+        let conversation = self.models.conversation.summary.id.clone();
+        menu.update(cx, |menu, cx| {
+            menu.set_value(&conversation.0, 0, crate::views::current_theme(), cx)
+        });
+        Some(menu)
     }
 
     /// Fixes what the demo shows of Claude Code, so no look overrides it.
@@ -1121,6 +1385,11 @@ impl AppWindow {
                     | DemoScene::CatchUpLoading
                     | DemoScene::CatchUpFailed
                     | DemoScene::CatchUpNotSignedIn
+                    | DemoScene::CatchUpWindowHour
+                    | DemoScene::CatchUpWindowNight
+                    | DemoScene::CatchUpWindowDay
+                    | DemoScene::CatchUpWindowCustom
+                    | DemoScene::CatchUpOverCap
             )
         {
             settings.dont_ask.insert(conversation.0.clone());
@@ -1131,7 +1400,57 @@ impl AppWindow {
         );
         self.models.set_right_pane(RightPaneMode::CatchUp);
         let settings = self.models.settings.catch_up.clone();
-        let step = self.catch_up.controller.click(&settings, &conversation);
+        let now = current_ms();
+        let hour = 60 * 60 * 1000;
+        // The window a scene is about: chosen the way the menu chooses it.
+        let window = match scene {
+            DemoScene::CatchUpWindowHour => Some(CatchUpWindow::LastHour),
+            DemoScene::CatchUpWindowNight => Some(CatchUpWindow::SinceLastNight),
+            DemoScene::CatchUpWindowDay | DemoScene::CatchUpOverCap => {
+                Some(CatchUpWindow::Last24Hours)
+            }
+            DemoScene::CatchUpWindowCustom => Some(CatchUpWindow::Custom {
+                start_ms: now - 6 * hour,
+                end_ms: now - hour,
+            }),
+            _ => None,
+        };
+        let step = match window {
+            Some(window) => {
+                self.catch_up
+                    .controller
+                    .choose_window(&settings, &conversation, window, now)
+            }
+            None if matches!(
+                scene,
+                DemoScene::CatchUpMenu | DemoScene::CatchUpPicker | DemoScene::CatchUpPickerRefused
+            ) =>
+            {
+                Step::Nothing
+            }
+            None => self.catch_up.controller.click(&settings, &conversation),
+        };
+        if matches!(
+            scene,
+            DemoScene::CatchUpMenu | DemoScene::CatchUpPicker | DemoScene::CatchUpPickerRefused
+        ) {
+            self.ensure_catch_up_controls(cx);
+        }
+        if matches!(
+            scene,
+            DemoScene::CatchUpPicker | DemoScene::CatchUpPickerRefused
+        ) {
+            self.catch_up_open_picker(cx);
+        }
+        if scene == DemoScene::CatchUpPickerRefused
+            && let Some(range) = &self.catch_up.picker
+        {
+            // The end typed on the start's own date, before the start.
+            let start_date = range.fields[0].read(cx).text();
+            range.fields[2].update(cx, |field, cx| field.set_text(start_date, cx));
+            range.fields[1].update(cx, |field, cx| field.set_text("3:00 PM", cx));
+            range.fields[3].update(cx, |field, cx| field.set_text("9:00 AM", cx));
+        }
         match (scene, step) {
             // The span is never read, so "Gathering messages…" stays.
             (DemoScene::CatchUpGathering, _) => {}
@@ -1180,55 +1499,6 @@ pub(crate) fn ready_label(service_name: &str) -> String {
 mod tests {
     use super::*;
 
-    fn details(covered: usize, total: usize, people: usize, approximate: bool) -> SummaryDetails {
-        SummaryDetails {
-            count: total.min(covered),
-            people,
-            since: Some("Dec 5, 4:10 PM".into()),
-            covered,
-            total_about: total,
-            approximate,
-            newest_message: Some(1017),
-            choice: SpanChoice::SinceLastRead,
-        }
-    }
-
-    /// The confirm step says how many, from how many, since when, to
-    /// which service and through what.
-    #[test]
-    fn confirm_words_say_what_leaves() {
-        assert_eq!(
-            confirm_words(&details(42, 42, 5, false), "Claude Code"),
-            "Send 42 messages from 5 people (since Dec 5, 4:10 PM) to Claude, through Claude Code on this computer, under your own Claude account, its terms and its privacy settings? Only you see the summary."
-        );
-        assert_eq!(
-            confirm_words(&details(1, 1, 1, true), "Claude Code"),
-            "Send about 1 message from 1 person (since Dec 5, 4:10 PM) to Claude, through Claude Code on this computer, under your own Claude account, its terms and its privacy settings? Only you see the summary."
-        );
-    }
-
-    /// The cap line, only when the span was cut.
-    #[test]
-    fn cap_words_only_when_cut() {
-        assert_eq!(cap_words(&details(42, 42, 5, false)), None);
-        assert_eq!(
-            cap_words(&details(400, 1230, 9, false)).as_deref(),
-            Some("Covers the latest 400 of about 1,230 messages.")
-        );
-    }
-
-    #[test]
-    fn header_subtitle_counts_and_since() {
-        assert_eq!(
-            catch_up_subtitle(&details(42, 42, 5, false)),
-            "42 messages since Dec 5, 4:10 PM"
-        );
-        assert_eq!(
-            catch_up_subtitle(&details(3, 3, 2, true)),
-            "about 3 messages since Dec 5, 4:10 PM"
-        );
-    }
-
     /// Every failure has words; the install and sign-in failures lead to
     /// Settings, where Look again is.
     #[test]
@@ -1241,6 +1511,10 @@ mod tests {
             failure_words(&SummarizeError::CouldNotAnswer(404), "Claude Code"),
             "Claude Code could not answer (code 404). Try again."
         );
+        assert_eq!(
+            failure_words(&SummarizeError::CouldNotReadThatFarBack, "Claude Code"),
+            "Couldn't read that far back in this conversation."
+        );
         assert!(failure_needs_preferences(&SummarizeError::NotInstalled));
         assert!(failure_needs_preferences(&SummarizeError::NotSignedIn));
         assert!(!failure_needs_preferences(&SummarizeError::UsageLimit));
@@ -1251,10 +1525,33 @@ mod tests {
         );
     }
 
+    /// The menu lists the four windows and then the custom range, and
+    /// every window finds its own place in it.
     #[test]
-    fn thousands_are_grouped() {
-        assert_eq!(thousands(7), "7");
-        assert_eq!(thousands(1230), "1,230");
-        assert_eq!(thousands(1_234_567), "1,234,567");
+    fn the_menu_lists_every_window_in_order() {
+        let labels: Vec<String> = menu_labels()
+            .iter()
+            .map(|label| label.to_string())
+            .collect();
+        assert_eq!(
+            labels,
+            [
+                "Since your last read",
+                "Last hour",
+                "Since last night",
+                "Last 24 hours",
+                "Custom range…"
+            ]
+        );
+        for (index, window) in MENU_CHOICES.iter().enumerate() {
+            assert_eq!(menu_index(*window), index);
+        }
+        assert_eq!(
+            menu_index(CatchUpWindow::Custom {
+                start_ms: 1,
+                end_ms: 2
+            }),
+            CUSTOM_CHOICE
+        );
     }
 }

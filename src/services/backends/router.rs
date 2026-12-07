@@ -182,6 +182,7 @@ impl BackendRouter {
                 request,
                 after,
                 since_ms,
+                until_ms,
                 limit,
             } => {
                 let binding = self
@@ -198,6 +199,7 @@ impl BackendRouter {
                         request,
                         after,
                         since_ms,
+                        until_ms,
                         limit,
                     },
                 )

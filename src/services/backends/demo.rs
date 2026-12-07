@@ -28,38 +28,59 @@ impl DemoBackend {
         }
     }
 
-    /// A catch-up span from the fixtures, with the same stopping rules as the
-    /// Keybase read: after the point, from the time cutoff, newest `limit`.
+    /// A catch-up span from the fixtures. From the read point: the messages
+    /// after it, newest `limit`. For a time window the fixtures have no real
+    /// times to cut by, so fictional messages are made to fall inside the
+    /// window it names (the scene shows how the window reads, not what the
+    /// conversation holds); the over-the-cap scene makes more than `limit`
+    /// so the cut is shown.
     fn catch_up_span(
         conversation_id: &ConversationId,
         after: Option<&MessageId>,
         since_ms: Option<i64>,
+        until_ms: Option<i64>,
         limit: usize,
     ) -> crate::catch_up::controller::SpanPage {
         let number = |id: &MessageId| id.0.parse::<u64>().ok();
         let after = after.and_then(number);
+        let scene = crate::app::demo::DemoScene::from_env();
         let spanish_scene = conversation_id.0 == demo::DEMO_DESIGN_ID
-            && crate::app::demo::DemoScene::from_env()
-                == crate::app::demo::DemoScene::CatchUpSpanish;
+            && scene == crate::app::demo::DemoScene::CatchUpSpanish;
         let source = if spanish_scene {
             demo::demo_spanish_catch_up_messages()
         } else {
             demo::demo_conversation_messages(conversation_id)
         };
-        let mut messages: Vec<_> = source
-            .into_iter()
-            .filter(|message| match (after, number(&message.id)) {
-                (Some(after), Some(id)) => id > after,
-                _ => true,
-            })
-            .filter(|message| match (since_ms, message.timestamp_ms) {
-                (Some(since), Some(time)) => time >= since,
-                _ => true,
-            })
-            .collect();
+        let mut older_left_out = false;
+        let mut messages: Vec<_> = match (since_ms, until_ms) {
+            (Some(since), Some(until)) if until > since && !source.is_empty() => {
+                let wanted = if scene == crate::app::demo::DemoScene::CatchUpOverCap {
+                    limit + 200
+                } else {
+                    source.len().max(12)
+                };
+                let step = ((until - since - 2) / wanted as i64).max(1);
+                (0..wanted)
+                    .map(|index| {
+                        let mut record = source[index % source.len()].clone();
+                        record.id = MessageId::new((9_000 + index).to_string());
+                        record.timestamp_ms = Some(since + 1 + index as i64 * step);
+                        record
+                    })
+                    .collect()
+            }
+            _ => source
+                .into_iter()
+                .filter(|message| match (after, number(&message.id)) {
+                    (Some(after), Some(id)) => id > after,
+                    _ => true,
+                })
+                .collect(),
+        };
         let newest_message = messages.iter().filter_map(|m| number(&m.id)).max();
         if messages.len() > limit {
             messages.drain(..messages.len() - limit);
+            older_left_out = since_ms.is_some();
         }
         crate::catch_up::controller::SpanPage {
             entries: messages
@@ -73,6 +94,7 @@ impl DemoBackend {
             complete: true,
             total_about: None,
             newest_message,
+            older_left_out,
         }
     }
 
@@ -228,6 +250,7 @@ impl ChatBackend for DemoBackend {
                 request,
                 after,
                 since_ms,
+                until_ms,
                 limit,
                 ..
             } => {
@@ -237,6 +260,7 @@ impl ChatBackend for DemoBackend {
                         &conversation_id,
                         after.as_ref(),
                         since_ms,
+                        until_ms,
                         limit,
                     )),
                     conversation_id,

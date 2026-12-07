@@ -3,7 +3,7 @@ use crate::domain::message_formatting::{
 };
 mod attachment_hydration;
 mod bots;
-mod catch_up_span;
+pub(crate) mod catch_up_span;
 mod channel_membership;
 mod outbox;
 mod team_channels;
@@ -1761,6 +1761,7 @@ impl ChatBackend for KeybaseBackend {
                 request,
                 after,
                 since_ms,
+                until_ms,
                 limit,
                 ..
             } => {
@@ -1770,7 +1771,15 @@ impl ChatBackend for KeybaseBackend {
                     // On the task runtime, never the window's thread, so the
                     // "Gathering" state is drawn while it reads.
                     let started = task_runtime::spawn_task(TaskPriority::High, None, move || {
-                        catch_up_span::run(sender, conversation, request, after, since_ms, limit)
+                        catch_up_span::run(
+                            sender,
+                            conversation,
+                            request,
+                            after,
+                            since_ms,
+                            until_ms,
+                            limit,
+                        )
                     });
                     if started {
                         return Ok(Vec::new());
@@ -1779,7 +1788,7 @@ impl ChatBackend for KeybaseBackend {
                 Ok(vec![BackendEvent::CatchUpSpan {
                     conversation_id,
                     request,
-                    result: Err("could not start".to_string()),
+                    result: Err(crate::catch_up::controller::SpanError::CouldNotLoad),
                 }])
             }
             RoutedBackendCommand::Bots {

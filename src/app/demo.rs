@@ -112,14 +112,31 @@ pub enum DemoScene {
     CatchUpFailed,
     /// Catch me up: Claude Code turns out to be signed out.
     CatchUpNotSignedIn,
-    /// Catch me up in the Alice DM after reading: the spans are offered.
+    /// Catch me up in the Alice DM after reading: nothing new, and the window menu.
     CatchUpCaughtUp,
     /// Catch me up on fictional Spanish lines in #design.
     CatchUpSpanish,
+    /// Catch me up: a summary of the last hour.
+    CatchUpWindowHour,
+    /// Catch me up: a summary since last night.
+    CatchUpWindowNight,
+    /// Catch me up: a summary of the last 24 hours.
+    CatchUpWindowDay,
+    /// Catch me up: a summary of a custom range.
+    CatchUpWindowCustom,
+    /// Catch me up: the window menu open.
+    CatchUpMenu,
+    /// Catch me up: the custom range's start and end fields.
+    CatchUpPicker,
+    /// Catch me up: a custom range whose end is before its start.
+    CatchUpPickerRefused,
+    /// Catch me up: a window with more than 1,000 messages, cut to the newest
+    /// 1,000.
+    CatchUpOverCap,
 }
 
 impl DemoScene {
-    pub const ALL: [Self; 61] = [
+    pub const ALL: [Self; 69] = [
         Self::Chat,
         Self::ChatGrouped,
         Self::TeamDetails,
@@ -181,6 +198,14 @@ impl DemoScene {
         Self::CatchUpNotSignedIn,
         Self::CatchUpCaughtUp,
         Self::CatchUpSpanish,
+        Self::CatchUpWindowHour,
+        Self::CatchUpWindowNight,
+        Self::CatchUpWindowDay,
+        Self::CatchUpWindowCustom,
+        Self::CatchUpMenu,
+        Self::CatchUpPicker,
+        Self::CatchUpPickerRefused,
+        Self::CatchUpOverCap,
     ];
 
     pub fn slug(self) -> &'static str {
@@ -246,6 +271,14 @@ impl DemoScene {
             Self::CatchUpNotSignedIn => "catch-up-not-signed-in",
             Self::CatchUpCaughtUp => "catch-up-caught-up",
             Self::CatchUpSpanish => "catch-up-spanish",
+            Self::CatchUpWindowHour => "catch-up-window-hour",
+            Self::CatchUpWindowNight => "catch-up-window-night",
+            Self::CatchUpWindowDay => "catch-up-window-day",
+            Self::CatchUpWindowCustom => "catch-up-window-custom",
+            Self::CatchUpMenu => "catch-up-menu",
+            Self::CatchUpPicker => "catch-up-picker",
+            Self::CatchUpPickerRefused => "catch-up-picker-refused",
+            Self::CatchUpOverCap => "catch-up-over-cap",
         }
     }
 

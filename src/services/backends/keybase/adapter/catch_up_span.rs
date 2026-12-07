@@ -3,16 +3,30 @@
 //! the attachment step that writes files to the cache. Nothing read here is
 //! written anywhere; the answer goes straight to the window.
 use super::*;
-use crate::catch_up::controller::{SpanEntry, SpanPage, would_travel};
+use crate::catch_up::controller::{SpanEntry, SpanError, SpanPage, would_travel};
 
-/// Messages per call; a two-week gap at the cap costs at most two calls.
+/// Messages per call.
 const SPAN_PAGE_SIZE: usize = 200;
-/// Calls per span, so a stuck cursor cannot loop.
-const SPAN_MAX_PAGES: usize = 8;
+/// Calls per span, so a stuck cursor cannot loop: 5,000 messages.
+const SPAN_MAX_PAGES: usize = 25;
+/// A time window's read stops after this many messages in a row older than
+/// its start: message times come from Keybase and need not follow message
+/// numbers, so one older message is not the start.
+const OLDER_RUN_ENDS_READ: usize = 20;
 
 /// The whole read, all pages, gives up after this; the panel then says the
 /// messages could not be loaded rather than waiting forever.
 const SPAN_DEADLINE: Duration = Duration::from_secs(90);
+
+/// One answer to "give me the next page", as the page loop sees it.
+pub(crate) enum PageAnswer {
+    /// Keybase's raw answer to one page.
+    Page(Value),
+    /// The call failed.
+    Failed,
+    /// The read's overall deadline passed.
+    PastDeadline,
+}
 
 pub(super) fn run(
     sender: Sender<BackendEvent>,
@@ -20,15 +34,26 @@ pub(super) fn run(
     request: u64,
     after: Option<MessageId>,
     since_ms: Option<i64>,
+    until_ms: Option<i64>,
     limit: usize,
 ) {
     let conversation_id = canonical_conversation_id_from_provider_ref(&conversation);
     // A panic inside the read still answers, so the panel never stays on
     // "Gathering messages…" with every later click refused.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        read_span(&conversation, &conversation_id, after, since_ms, limit)
+        read_span(
+            &conversation,
+            &conversation_id,
+            after,
+            since_ms,
+            until_ms,
+            limit,
+        )
     }))
-    .unwrap_or_else(|_| Err("span read stopped".to_string()));
+    .unwrap_or_else(|_| {
+        tracing::debug!("catch_up.span.read_stopped");
+        Err(SpanError::CouldNotLoad)
+    });
     let _ = sender.send(BackendEvent::CatchUpSpan {
         conversation_id,
         request,
@@ -41,53 +66,96 @@ fn read_span(
     conversation_id: &ConversationId,
     after: Option<MessageId>,
     since_ms: Option<i64>,
+    until_ms: Option<i64>,
     limit: usize,
-) -> Result<SpanPage, String> {
+) -> Result<SpanPage, SpanError> {
+    let could_not_load = |what: &str| {
+        tracing::debug!(%what, "catch_up.span.could_not_start");
+        SpanError::CouldNotLoad
+    };
     let raw = provider_ref_to_conversation_id_bytes(conversation)
-        .ok_or_else(|| "conversation reference".to_string())?;
-    let path = socket_path().ok_or_else(|| "keybase socket".to_string())?;
+        .ok_or_else(|| could_not_load("conversation reference"))?;
+    let path = socket_path().ok_or_else(|| could_not_load("keybase socket"))?;
     let runtime = Builder::new_current_thread()
         .enable_all()
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| could_not_load(&error.to_string()))?;
+    let deadline = Instant::now() + SPAN_DEADLINE;
+    let time_left = move || {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|left| !left.is_zero())
+    };
+    let connect_within = time_left().ok_or(SpanError::CouldNotLoad)?;
+    let connected = runtime.block_on(tokio::time::timeout(
+        connect_within,
+        FramedMsgpackTransport::connect(&path),
+    ));
+    let transport = match connected {
+        Ok(Ok(transport)) => transport,
+        _ => return Err(could_not_load("connect")),
+    };
+    let mut client = KeybaseRpcClient::new(transport);
+    let mut next_page = |cursor: Option<&[u8]>| {
+        let Some(left) = time_left() else {
+            return PageAnswer::PastDeadline;
+        };
+        match runtime.block_on(tokio::time::timeout(
+            left,
+            fetch_span_page(&mut client, &raw, cursor),
+        )) {
+            Ok(Ok(value)) => PageAnswer::Page(value),
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "catch_up.span.page_failed");
+                PageAnswer::Failed
+            }
+            Err(_) => PageAnswer::PastDeadline,
+        }
+    };
+    read_span_from(
+        conversation_id,
+        after,
+        since_ms,
+        until_ms,
+        limit,
+        &mut next_page,
+    )
+}
+
+/// The page loop: asks for pages, newest first, and gathers the messages of
+/// the window until its start, its read point or the cap. A failed call or the
+/// deadline passing is "could not load"; a time window that runs out of pages
+/// before reaching any of its messages is "too far back"; one that runs out
+/// after finding some sends them with "older ones were left out".
+pub(crate) fn read_span_from(
+    conversation_id: &ConversationId,
+    after: Option<MessageId>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    limit: usize,
+    next_page: &mut dyn FnMut(Option<&[u8]>) -> PageAnswer,
+) -> Result<SpanPage, SpanError> {
     // A point that is not a message number would read as "no point" and send
-    // the latest 400 as if they were what was missed: refuse it instead.
+    // the latest messages as if they were what was missed: refuse it instead.
     let after = match after {
-        Some(id) => Some(
-            id.0.parse::<u64>()
-                .map_err(|_| "catch-up point is not a message number".to_string())?,
-        ),
+        Some(id) => Some(id.0.parse::<u64>().map_err(|_| SpanError::CouldNotLoad)?),
         None => None,
     };
-    runtime.block_on(async move {
-        let read = async {
-            let transport = FramedMsgpackTransport::connect(&path)
-                .await
-                .map_err(|error| error.to_string())?;
-            let mut client = KeybaseRpcClient::new(transport);
-            let mut collector = SpanCollector::new(conversation_id.clone(), after, since_ms, limit);
-            let mut cursor: Option<Vec<u8>> = None;
-            for _ in 0..SPAN_MAX_PAGES {
-                let value = match fetch_span_page(&mut client, &raw, cursor.as_deref()).await {
-                    Ok(value) => value,
-                    Err(error) => {
-                        tracing::debug!(%error, "catch_up.span.page_failed");
-                        return Ok(collector.failed());
-                    }
-                };
-                let page = parse_span_page(&value, conversation_id);
-                match collector.take(page) {
-                    Taken::More(next) => cursor = Some(next),
-                    Taken::Done => return Ok(collector.finish()),
-                }
-            }
-            Ok(collector.out_of_pages())
+    let mut collector =
+        SpanCollector::new(conversation_id.clone(), after, since_ms, until_ms, limit);
+    let mut cursor: Option<Vec<u8>> = None;
+    for _ in 0..SPAN_MAX_PAGES {
+        let value = match next_page(cursor.as_deref()) {
+            PageAnswer::Page(value) => value,
+            PageAnswer::Failed | PageAnswer::PastDeadline => return Err(SpanError::CouldNotLoad),
         };
-        match tokio::time::timeout(SPAN_DEADLINE, read).await {
-            Ok(result) => result,
-            Err(_) => Err("span read took too long".to_string()),
+        let page = parse_span_page(&value, conversation_id);
+        match collector.take(page) {
+            Taken::More(next) => cursor = Some(next),
+            Taken::Done => return Ok(collector.finish()),
         }
-    })
+    }
+    collector.out_of_pages()
 }
 
 /// One page, newest first, never marking anything read.
@@ -323,17 +391,17 @@ enum Taken {
     Done,
 }
 
-/// Gathers pages newest first until the point, the time cutoff or the cap.
+/// Gathers pages newest first until the point, the window's start or the cap.
 struct SpanCollector {
     conversation: ConversationId,
     after: Option<u64>,
     since_ms: Option<i64>,
+    until_ms: Option<i64>,
     limit: usize,
     /// Messages taken that would be sent; only these count against the cap.
     sendable: usize,
-    /// A time span past the cap keeps reading (without keeping messages) to
-    /// the start of the period, so it can say "of about N".
-    beyond_cap: usize,
+    /// Messages in a row, so far, older than the window's start.
+    older_run: usize,
     seen: HashSet<String>,
     page: SpanPage,
 }
@@ -343,21 +411,29 @@ impl SpanCollector {
         conversation: ConversationId,
         after: Option<u64>,
         since_ms: Option<i64>,
+        until_ms: Option<i64>,
         limit: usize,
     ) -> Self {
         Self {
             conversation,
             after,
             since_ms,
+            until_ms,
             limit,
             sendable: 0,
-            beyond_cap: 0,
+            older_run: 0,
             seen: HashSet::new(),
             page: SpanPage {
                 complete: true,
                 ..SpanPage::default()
             },
         }
+    }
+
+    /// A time window has a start or an end; a window from the read point has
+    /// neither and its times are never looked at.
+    fn is_time_window(&self) -> bool {
+        self.since_ms.is_some() || self.until_ms.is_some()
     }
 
     /// Takes one page; says whether to read the next one.
@@ -375,15 +451,38 @@ impl SpanCollector {
             if self.after.is_some_and(|after| item.server_id <= after) {
                 return Taken::Done;
             }
-            if let (Some(since), Some(time)) = (self.since_ms, item.timestamp_ms)
-                && time < since
+            if self.is_time_window()
+                && let Some(time) = item.timestamp_ms
             {
-                self.note_time_span_total();
-                return Taken::Done;
+                if self.since_ms.is_some_and(|since| time < since) {
+                    // Older than the window: never taken, and a long enough
+                    // run of them is its start.
+                    self.older_run += 1;
+                    if self.older_run >= OLDER_RUN_ENDS_READ {
+                        return Taken::Done;
+                    }
+                    continue;
+                }
+                self.older_run = 0;
+                // Arrived after the window was chosen: not in it, not counted.
+                if self.until_ms.is_some_and(|until| time >= until) {
+                    continue;
+                }
             }
             let Some(record) = item.record else {
                 continue;
             };
+            if self.is_time_window() {
+                // A message whose time cannot be read is never taken into a
+                // time window.
+                let inside = record.timestamp_ms.is_some_and(|time| {
+                    self.since_ms.is_none_or(|since| time >= since)
+                        && self.until_ms.is_none_or(|until| time < until)
+                });
+                if !inside {
+                    continue;
+                }
+            }
             if !self.seen.insert(record.id.0.clone()) {
                 continue;
             }
@@ -394,12 +493,13 @@ impl SpanCollector {
             };
             let sendable = would_travel(&self.conversation, &entry);
             if sendable && self.sendable >= self.limit {
-                if self.since_ms.is_some() {
-                    self.beyond_cap += 1;
-                    continue;
+                if self.is_time_window() {
+                    // Full: the newest are kept and the older ones left unread.
+                    self.page.older_left_out = true;
+                } else {
+                    // The cap stopped the read: say how big the gap is.
+                    self.note_gap();
                 }
-                // The cap stopped the read: say how big the gap is.
-                self.note_gap();
                 return Taken::Done;
             }
             if sendable {
@@ -409,16 +509,7 @@ impl SpanCollector {
         }
         match read.next_cursor {
             Some(next) if !read.last => Taken::More(next),
-            _ => {
-                self.note_time_span_total();
-                Taken::Done
-            }
-        }
-    }
-
-    fn note_time_span_total(&mut self) {
-        if self.beyond_cap > 0 {
-            self.page.total_about = Some(self.sendable + self.beyond_cap);
+            _ => Taken::Done,
         }
     }
 
@@ -428,23 +519,20 @@ impl SpanCollector {
         }
     }
 
-    /// A page could not be read: nothing is sent from a partial span.
-    fn failed(mut self) -> SpanPage {
-        self.page.complete = false;
-        self.finish()
-    }
-
-    /// The page limit stopped the read before the span's start. From the
-    /// point, the newest messages go with "of about N"; a time span cannot
-    /// say how much it left out, so it is not sent as if whole; "Last 50"
-    /// is the newest ones found, which is what it promises.
-    fn out_of_pages(mut self) -> SpanPage {
+    /// The page limit stopped the read before the window's start. From the
+    /// point, the newest messages go with "of about N". A time window that
+    /// found some of its messages sends them as the newest, with "older ones
+    /// were left out"; one that found none cannot say what is in it.
+    fn out_of_pages(mut self) -> Result<SpanPage, SpanError> {
         if self.after.is_some() {
             self.note_gap();
-        } else if self.since_ms.is_some() {
-            self.page.complete = false;
+        } else if self.is_time_window() {
+            if self.sendable == 0 {
+                return Err(SpanError::TooFarBack);
+            }
+            self.page.older_left_out = true;
         }
-        self.finish()
+        Ok(self.finish())
     }
 
     /// Oldest first, as the controller reads it.
@@ -504,7 +592,7 @@ mod tests {
     }
 
     fn collector(after: Option<u64>, since: Option<i64>, limit: usize) -> SpanCollector {
-        SpanCollector::new(conv(), after, since, limit)
+        SpanCollector::new(conv(), after, since, None, limit)
     }
 
     fn done(taken: Taken) -> bool {
@@ -580,13 +668,52 @@ mod tests {
         assert_eq!(ids(&page), ["2", "3", "4", "5", "6"]);
     }
 
+    /// A window's read ends after a run of messages older than its start,
+    /// never at the first one: a few older messages among newer ones are
+    /// skipped and the newer ones after them still count.
     #[test]
-    fn a_time_span_stops_at_the_cutoff() {
+    fn a_time_window_ends_after_a_run_of_older_messages() {
         let mut collector = collector(None, Some(50), 400);
+        let mut items = vec![item(100, 60)];
+        items.extend((0..5).map(|k| item(99 - k, 40)));
+        items.push(item(90, 55));
+        assert!(!done(collector.take(page(items, true))));
+        let older: Vec<SpanItem> = (0..OLDER_RUN_ENDS_READ as u64)
+            .map(|k| item(80 - k, 10))
+            .collect();
+        assert!(done(collector.take(page(older, true))));
+        assert_eq!(ids(&collector.finish()), ["90", "100"]);
+    }
+
+    /// A message with no readable time is never taken into a time window.
+    #[test]
+    fn a_time_window_never_takes_a_message_without_a_time() {
+        let mut collector = collector(None, Some(50), 400);
+        let mut untimed = item(3, 0);
+        untimed.timestamp_ms = None;
+        untimed.record.as_mut().unwrap().timestamp_ms = None;
         assert!(done(
-            collector.take(page(vec![item(3, 60), item(2, 55), item(1, 40)], true))
+            collector.take(page(vec![untimed, item(2, 60)], false))
         ));
-        assert_eq!(ids(&collector.finish()), ["2", "3"]);
+        assert_eq!(ids(&collector.finish()), ["2"]);
+    }
+
+    /// The end is exclusive, and messages at or after it are skipped without
+    /// counting against the cap.
+    #[test]
+    fn a_time_window_leaves_out_messages_at_or_after_its_end() {
+        let mut collector = SpanCollector::new(conv(), None, Some(50), Some(70), 2);
+        let items = vec![
+            item(5, 90),
+            item(4, 70),
+            item(3, 69),
+            item(2, 60),
+            item(1, 40),
+        ];
+        assert!(done(collector.take(page(items, false))));
+        let page = collector.finish();
+        assert_eq!(ids(&page), ["2", "3"]);
+        assert!(!page.older_left_out);
     }
 
     /// The review's case: message 100 explodes, someone edits it at 420, and
@@ -857,37 +984,42 @@ mod tests {
         assert!(!parse_span_page(&page_with(error(true)), &conv()).unclear);
     }
 
-    /// A busy "Today" past the cap keeps the newest and says how many there
-    /// were, instead of passing a part off as the whole day.
+    /// A busy window past the cap keeps the newest and says older ones were
+    /// left out.
     #[test]
-    fn a_time_span_past_the_cap_says_how_many_there_were() {
+    fn a_time_window_past_the_cap_says_older_ones_were_left_out() {
         let mut collector = collector(None, Some(10), 3);
-        collector.take(page(
+        assert!(done(collector.take(page(
             (1..=8).rev().map(|id| item(id + 10, 20)).collect(),
             true,
-        ));
-        assert!(done(collector.take(page(vec![item(5, 5)], false))));
+        ))));
         let page = collector.finish();
         assert_eq!(ids(&page), ["16", "17", "18"]);
         assert!(page.complete);
-        assert_eq!(page.total_about, Some(8));
+        assert!(page.older_left_out);
+        assert_eq!(page.total_about, None);
     }
 
     #[test]
     fn running_out_of_pages_is_said() {
         let mut from_point = collector(Some(100), None, 400);
         from_point.take(page((900..=1000).map(|id| item(id, 0)).collect(), true));
-        let page = from_point.out_of_pages();
+        let page = from_point.out_of_pages().expect("from the point");
         assert!(page.complete);
         assert_eq!(page.total_about, Some(900));
 
-        let mut today = collector(None, Some(0), 400);
-        today.take(page_of(10));
-        assert!(!today.out_of_pages().complete);
+        let mut found_some = collector(None, Some(0), 400);
+        found_some.take(page_of(10));
+        let page = found_some.out_of_pages().expect("some were found");
+        assert!(page.complete);
+        assert!(page.older_left_out);
 
-        let mut last_50 = collector(None, None, 50);
-        last_50.take(page_of(10));
-        assert!(last_50.out_of_pages().complete);
+        let mut found_none = collector(None, Some(100), 400);
+        found_none.take(page_of(10));
+        assert_eq!(
+            found_none.out_of_pages().map(|page| page.entries.len()),
+            Err(SpanError::TooFarBack)
+        );
     }
 
     fn page_of(count: u64) -> SpanPageRead {

@@ -15,11 +15,12 @@ use crate::domain::message_preview::message_text;
 
 use super::settings::CatchUpSettings;
 use super::summarizer::{SummarizeError, Summary, SummaryRequest, TranscriptEntry};
+use super::window::{Bounds, SystemZone, Window, WindowError, resolve};
 
 /// The newest messages one summary carries.
-pub const MESSAGE_CAP: usize = 400;
+pub const MESSAGE_CAP: usize = 1_000;
 /// About this many characters of text, whichever cap comes first.
-pub const CHARACTER_CAP: usize = 100_000;
+pub const CHARACTER_CAP: usize = 250_000;
 
 /// The messages read from Keybase for one summary, oldest first. `Debug`
 /// prints counts only.
@@ -64,10 +65,14 @@ pub struct SpanPage {
     pub entries: Vec<SpanEntry>,
     /// False when any call failed; such a span is never sent.
     pub complete: bool,
-    /// The gap's size in message numbers when the cap stopped the read.
+    /// The gap's size in message numbers when the cap stopped a read from the
+    /// read point.
     pub total_about: Option<usize>,
     /// The newest message number read.
     pub newest_message: Option<u64>,
+    /// A time window the read stopped short of its start (the cap, or the
+    /// page limit): older messages in it were not read.
+    pub older_left_out: bool,
 }
 
 impl std::fmt::Debug for SpanPage {
@@ -76,32 +81,31 @@ impl std::fmt::Debug for SpanPage {
             .field("entries", &self.entries.len())
             .field("complete", &self.complete)
             .field("total_about", &self.total_about)
+            .field("older_left_out", &self.older_left_out)
             .finish()
     }
 }
 
-/// The span could not be read at all.
+/// Why the span could not be read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SpanError;
-
-/// Which messages a summary covers: since last read, or one of the spans
-/// offered for a conversation with nothing missed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SpanChoice {
-    SinceLastRead,
-    Today,
-    YesterdayAndToday,
-    Last50,
+pub enum SpanError {
+    /// A page failed or the read ran out of time.
+    CouldNotLoad,
+    /// A time window whose read ran out of pages before reaching any of its
+    /// messages.
+    TooFarBack,
 }
 
 /// What the window knows about a span when it arrives: whether the point was
 /// approximate, how many messages the gap holds when the load stopped at the
-/// cap, and the newest message number covered (for "N new since").
+/// cap, the newest message number covered (for "N new since"), and whether
+/// older messages of a time window were left unread.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpanFacts {
     pub approximate: bool,
     pub total_about: Option<usize>,
     pub newest_message: Option<u64>,
+    pub older_left_out: bool,
 }
 
 #[derive(Debug)]
@@ -123,7 +127,6 @@ pub enum Step {
 pub struct Disclosure {
     pub count: usize,
     pub people: usize,
-    pub since: Option<String>,
     pub approximate: bool,
 }
 
@@ -135,7 +138,8 @@ pub enum Panel {
     Confirm(Disclosure),
     Ready(Summary),
     Failed(SummarizeError),
-    OfferSpans,
+    /// The window held nothing to summarize.
+    Empty,
 }
 
 /// The facts the panel draws beside a summary or a confirm step.
@@ -143,13 +147,20 @@ pub enum Panel {
 pub struct SummaryDetails {
     pub count: usize,
     pub people: usize,
-    pub since: Option<String>,
-    /// How many of the gap's messages travel (the cap).
+    /// How many of the window's messages travel (the caps).
     pub covered: usize,
     pub total_about: usize,
     pub approximate: bool,
     pub newest_message: Option<u64>,
-    pub choice: SpanChoice,
+    /// The window chosen, and the start and end worked out when it was
+    /// chosen.
+    pub window: Window,
+    pub bounds: Bounds,
+    /// A time window whose older messages were not read.
+    pub older_left_out: bool,
+    /// The times of the oldest and newest message that travel.
+    pub first_ms: Option<i64>,
+    pub last_ms: Option<i64>,
 }
 
 /// How long gathered messages stay fresh enough to send from the confirm step.
@@ -160,12 +171,15 @@ enum State {
     Idle,
     Gathering {
         attempt: u64,
-        choice: SpanChoice,
+        window: Window,
+        bounds: Bounds,
         facts: SpanFacts,
     },
     Confirming {
         attempt: u64,
         request: SummaryRequest,
+        /// The time of each message of the request, in the same order.
+        times: Vec<Option<i64>>,
         details: SummaryDetails,
         /// When the messages were gathered; a Send long after reads them again.
         gathered: std::time::Instant,
@@ -173,6 +187,7 @@ enum State {
     Loading {
         attempt: u64,
         request: SummaryRequest,
+        times: Vec<Option<i64>>,
         details: SummaryDetails,
         retried: bool,
     },
@@ -181,27 +196,34 @@ enum State {
         details: SummaryDetails,
     },
     Failed(SummarizeError),
-    OfferSpans,
+    /// The window held nothing to summarize.
+    Empty {
+        window: Window,
+    },
 }
 
 pub struct CatchUpController {
     service_name: String,
     states: HashMap<ConversationId, State>,
     next_attempt: u64,
-    /// The span each conversation last asked for, so "Try again" repeats it.
-    last_choice: HashMap<ConversationId, SpanChoice>,
-    /// Conversations whose chosen span (Today, Yesterday and today, Last 50)
-    /// held nothing to send, so the offer can say so.
-    empty_choice: HashSet<ConversationId>,
+    /// The window each conversation last asked for, with the start and end
+    /// worked out when it was chosen, so "Try again" and a re-read after a
+    /// long wait cover exactly the same messages.
+    last_window: HashMap<ConversationId, (Window, Bounds)>,
 }
+
+/// A window from the read point has no time bounds.
+const NO_BOUNDS: Bounds = Bounds {
+    since_ms: None,
+    until_ms: None,
+};
 
 impl CatchUpController {
     pub fn new(service_name: &str) -> Self {
         Self {
             service_name: service_name.to_string(),
             states: HashMap::new(),
-            last_choice: HashMap::new(),
-            empty_choice: HashSet::new(),
+            last_window: HashMap::new(),
             next_attempt: 1,
         }
     }
@@ -224,6 +246,13 @@ impl CatchUpController {
         attempt
     }
 
+    fn is_busy(&self, conversation: &ConversationId) -> bool {
+        matches!(
+            self.state(conversation),
+            State::Gathering { .. } | State::Loading { .. } | State::Confirming { .. }
+        )
+    }
+
     /// Feature off: nothing is kept, nothing shows. Claude Code not found
     /// signed in: nothing starts (the control is hidden then, so this is only
     /// a click that was already on its way). Returns true when the caller may
@@ -240,22 +269,41 @@ impl CatchUpController {
         true
     }
 
-    fn start(&mut self, conversation: &ConversationId, choice: SpanChoice) -> Step {
+    /// Starts reading the messages of a window whose start and end are
+    /// already fixed.
+    fn start(&mut self, conversation: &ConversationId, window: Window, bounds: Bounds) -> Step {
         let attempt = self.take_attempt();
-        self.last_choice.insert(conversation.clone(), choice);
-        self.empty_choice.remove(conversation);
+        self.last_window
+            .insert(conversation.clone(), (window, bounds));
         self.set(
             conversation,
             State::Gathering {
                 attempt,
-                choice,
+                window,
+                bounds,
                 facts: SpanFacts::default(),
             },
         );
         Step::LoadSpan { attempt }
     }
 
-    /// The Catch me up control, keystroke or palette entry.
+    /// Works a window out at `now_ms` and starts it. A custom end at or
+    /// before its start changes nothing (the picker says why); a start that
+    /// has not happened yet has no messages, so the panel says so and nothing
+    /// is read.
+    fn begin(&mut self, conversation: &ConversationId, window: Window, now_ms: i64) -> Step {
+        match resolve(window, now_ms, &SystemZone) {
+            Ok(bounds) => self.start(conversation, window, bounds),
+            Err(WindowError::StartInFuture) => {
+                self.set(conversation, State::Empty { window });
+                Step::Nothing
+            }
+            Err(WindowError::EndNotAfterStart) => Step::Nothing,
+        }
+    }
+
+    /// The Catch me up control, keystroke or palette entry: the messages since
+    /// the person last read.
     pub fn click(&mut self, settings: &CatchUpSettings, conversation: &ConversationId) -> Step {
         if !self.gate(settings, conversation) {
             return Step::Nothing;
@@ -267,78 +315,102 @@ impl CatchUpController {
             | State::Loading { .. }
             | State::Confirming { .. }
             | State::Ready { .. }
-            | State::OfferSpans => Step::Nothing,
-            State::Idle | State::Failed(_) => self.start(conversation, SpanChoice::SinceLastRead),
+            | State::Empty { .. } => Step::Nothing,
+            State::Idle | State::Failed(_) => {
+                self.start(conversation, Window::SinceLastRead, NO_BOUNDS)
+            }
         }
     }
 
-    /// "Try again" after a failure: the same span the failed attempt read.
+    /// "Try again" after a failure: the same window, with the same start and
+    /// end, the failed attempt read.
     pub fn try_again(&mut self, settings: &CatchUpSettings, conversation: &ConversationId) -> Step {
         if !self.gate(settings, conversation) {
             return Step::Nothing;
         }
         match self.state(conversation) {
             State::Failed(_) => {
-                let choice = self
-                    .last_choice
+                let (window, bounds) = self
+                    .last_window
                     .get(conversation)
                     .copied()
-                    .unwrap_or(SpanChoice::SinceLastRead);
-                self.start(conversation, choice)
+                    .unwrap_or((Window::SinceLastRead, NO_BOUNDS));
+                self.start(conversation, window, bounds)
             }
             _ => self.click(settings, conversation),
         }
     }
 
-    /// Whether the span offer follows a chosen span that held nothing.
-    pub fn chosen_span_was_empty(&self, conversation: &ConversationId) -> bool {
-        self.empty_choice.contains(conversation)
+    /// The window a conversation's panel last found empty, so the panel can
+    /// say why.
+    pub fn empty_window(&self, conversation: &ConversationId) -> Option<Window> {
+        match self.state(conversation) {
+            State::Empty { window } => Some(*window),
+            _ => None,
+        }
     }
 
-    /// "Summarize again" on a kept summary.
+    /// The window last chosen for a conversation, if any.
+    pub fn last_window(&self, conversation: &ConversationId) -> Option<Window> {
+        self.last_window
+            .get(conversation)
+            .map(|(window, _)| *window)
+    }
+
+    /// "Summarize again" on a kept summary: the same window, worked out afresh
+    /// at `now_ms`.
     pub fn summarize_again(
         &mut self,
         settings: &CatchUpSettings,
         conversation: &ConversationId,
+        now_ms: i64,
     ) -> Step {
         if !self.gate(settings, conversation) {
             return Step::Nothing;
         }
-        match self.state(conversation) {
-            State::Gathering { .. } | State::Loading { .. } | State::Confirming { .. } => {
-                Step::Nothing
-            }
-            _ => self.start(conversation, SpanChoice::SinceLastRead),
+        if self.is_busy(conversation) {
+            return Step::Nothing;
         }
+        let window = self
+            .last_window
+            .get(conversation)
+            .map(|(window, _)| *window)
+            .unwrap_or(Window::SinceLastRead);
+        self.begin(conversation, window, now_ms)
     }
 
-    /// One of the spans offered when nothing was missed.
-    pub fn choose_span(
+    /// A window chosen from the menu, worked out now. Nothing happens while a
+    /// summary is being gathered, asked about or made.
+    pub fn choose_window(
         &mut self,
         settings: &CatchUpSettings,
         conversation: &ConversationId,
-        choice: SpanChoice,
+        window: Window,
+        now_ms: i64,
     ) -> Step {
         if !self.gate(settings, conversation) {
             return Step::Nothing;
         }
-        match self.state(conversation) {
-            State::Gathering { .. } | State::Loading { .. } | State::Confirming { .. } => {
-                Step::Nothing
-            }
-            _ => self.start(conversation, choice),
+        if self.is_busy(conversation) {
+            return Step::Nothing;
         }
+        self.begin(conversation, window, now_ms)
     }
 
-    /// Which span the attempt being gathered asks for, so the window can form
-    /// the load command.
-    pub fn span_choice(&self, conversation: &ConversationId, attempt: u64) -> Option<SpanChoice> {
+    /// Which window, and which start and end, the attempt being gathered
+    /// covers, so the window can form the load command.
+    pub fn span_window(
+        &self,
+        conversation: &ConversationId,
+        attempt: u64,
+    ) -> Option<(Window, Bounds)> {
         match self.state(conversation) {
             State::Gathering {
                 attempt: current,
-                choice,
+                window,
+                bounds,
                 ..
-            } if *current == attempt => Some(*choice),
+            } if *current == attempt => Some((*window, *bounds)),
             _ => None,
         }
     }
@@ -373,16 +445,24 @@ impl CatchUpController {
         if !self.gate(settings, conversation) {
             return Step::Nothing;
         }
-        let (choice, facts) = match self.state(conversation) {
+        let (window, bounds, facts) = match self.state(conversation) {
             State::Gathering {
                 attempt: current,
-                choice,
+                window,
+                bounds,
                 facts,
-            } if *current == attempt => (*choice, *facts),
+            } if *current == attempt => (*window, *bounds, *facts),
             _ => return Step::Nothing,
         };
         let span = match span {
             Ok(span) if span.complete => span,
+            Err(SpanError::TooFarBack) => {
+                self.set(
+                    conversation,
+                    State::Failed(SummarizeError::CouldNotReadThatFarBack),
+                );
+                return Step::Nothing;
+            }
             _ => {
                 self.set(
                     conversation,
@@ -391,23 +471,23 @@ impl CatchUpController {
                 return Step::Nothing;
             }
         };
-        let built = build_request(conversation, &span);
+        let built = build_request(conversation, &span, &window, &bounds);
         if built.request.entries.is_empty() {
-            if choice != SpanChoice::SinceLastRead {
-                self.empty_choice.insert(conversation.clone());
-            }
-            self.set(conversation, State::OfferSpans);
+            self.set(conversation, State::Empty { window });
             return Step::Nothing;
         }
         let details = SummaryDetails {
             count: built.count,
             people: built.people,
-            since: built.since,
             covered: built.request.entries.len(),
             total_about: facts.total_about.unwrap_or(built.count).max(built.count),
             approximate: facts.approximate,
             newest_message: facts.newest_message,
-            choice,
+            window,
+            bounds,
+            older_left_out: facts.older_left_out,
+            first_ms: built.times.iter().flatten().copied().min(),
+            last_ms: built.times.iter().flatten().copied().max(),
         };
         if settings.dont_ask.contains(&conversation.0) {
             let request = built.request;
@@ -416,6 +496,7 @@ impl CatchUpController {
                 State::Loading {
                     attempt,
                     request: request.clone(),
+                    times: built.times,
                     details,
                     retried: false,
                 },
@@ -427,6 +508,7 @@ impl CatchUpController {
                 State::Confirming {
                     attempt,
                     request: built.request,
+                    times: built.times,
                     details,
                     gathered: std::time::Instant::now(),
                 },
@@ -448,6 +530,7 @@ impl CatchUpController {
         let State::Confirming {
             attempt,
             request,
+            times,
             details,
             gathered,
         } = self.state(conversation).clone()
@@ -459,21 +542,32 @@ impl CatchUpController {
         }
         // The question sat open a while (the panel hidden behind a thread, say):
         // messages may have been edited or deleted since, so they are read again
-        // before anything leaves; without "don't ask again" the question comes
-        // back with the fresh count.
+        // before anything leaves, over the same start and end so nothing newer
+        // than the question is added; without "don't ask again" the question
+        // comes back with the fresh count.
         if gathered.elapsed() > CONFIRM_FRESH_FOR {
-            return self.start(conversation, details.choice);
+            return self.start(conversation, details.window, details.bounds);
         }
         self.set(
             conversation,
             State::Loading {
                 attempt,
                 request: request.clone(),
+                times,
                 details,
                 retried: false,
             },
         );
         Step::Dispatch { attempt, request }
+    }
+
+    /// Makes the open Send question older than its freshness limit, so the
+    /// next Send reads the messages again.
+    #[cfg(test)]
+    pub fn expire_question_for_test(&mut self, conversation: &ConversationId) {
+        if let Some(State::Confirming { gathered, .. }) = self.states.get_mut(conversation) {
+            *gathered -= CONFIRM_FRESH_FOR + std::time::Duration::from_secs(1);
+        }
     }
 
     /// Cancel on the confirm step, or while gathering: nothing is sent.
@@ -504,6 +598,7 @@ impl CatchUpController {
         let State::Loading {
             attempt: current,
             request,
+            times,
             details,
             retried,
         } = self.state(conversation).clone()
@@ -526,6 +621,7 @@ impl CatchUpController {
                     State::Loading {
                         attempt,
                         request: request.clone(),
+                        times,
                         details,
                         retried: true,
                     },
@@ -535,14 +631,11 @@ impl CatchUpController {
             // Too large: the newest half of what the person confirmed, so
             // nothing new leaves; the panel then says what it covers.
             Err(SummarizeError::TooLarge) if !retried && request.entries.len() > 1 => {
-                let request = newest_half(request);
+                let (request, dropped) = newest_half(request);
+                let times: Vec<Option<i64>> = times.into_iter().skip(dropped).collect();
                 let details = SummaryDetails {
                     covered: request.entries.len(),
-                    since: request
-                        .entries
-                        .first()
-                        .map(|entry| entry.time.clone())
-                        .filter(|time| !time.is_empty()),
+                    first_ms: times.iter().flatten().copied().min(),
                     ..details
                 };
                 self.set(
@@ -550,6 +643,7 @@ impl CatchUpController {
                     State::Loading {
                         attempt,
                         request: request.clone(),
+                        times,
                         details,
                         retried: true,
                     },
@@ -584,7 +678,7 @@ impl CatchUpController {
             State::Gathering { .. }
                 | State::Confirming { .. }
                 | State::Failed(_)
-                | State::OfferSpans
+                | State::Empty { .. }
         ) {
             self.set(conversation, State::Idle);
         }
@@ -597,12 +691,11 @@ impl CatchUpController {
             State::Confirming { details, .. } => Panel::Confirm(Disclosure {
                 count: details.count,
                 people: details.people,
-                since: details.since.clone(),
                 approximate: details.approximate,
             }),
             State::Ready { summary, .. } => Panel::Ready(summary.clone()),
             State::Failed(error) => Panel::Failed(error.clone()),
-            State::OfferSpans => Panel::OfferSpans,
+            State::Empty { .. } => Panel::Empty,
         }
     }
 
@@ -631,6 +724,12 @@ impl CatchUpController {
         )
     }
 
+    /// True while a summary is being gathered, asked about or made: the
+    /// window menu cannot be used then.
+    pub fn busy(&self, conversation: &ConversationId) -> bool {
+        self.is_busy(conversation)
+    }
+
     pub fn details(&self, conversation: &ConversationId) -> Option<&SummaryDetails> {
         match self.state(conversation) {
             State::Confirming { details, .. }
@@ -643,24 +742,28 @@ impl CatchUpController {
 
 struct BuiltRequest {
     request: SummaryRequest,
-    /// Messages in the span that may travel, before the cap.
+    /// The time of each message of the request, in the same order.
+    times: Vec<Option<i64>>,
+    /// Messages in the window that may travel, before the caps.
     count: usize,
     people: usize,
-    since: Option<String>,
 }
 
 /// The newest half of a request's messages and of its characters, whichever is
-/// smaller: always a subset of what was confirmed.
-fn newest_half(mut request: SummaryRequest) -> SummaryRequest {
-    let keep = (request.entries.len() / 2).max(1);
-    request.entries.drain(..request.entries.len() - keep);
+/// smaller: always a subset of what was confirmed. Also says how many of the
+/// oldest were dropped.
+fn newest_half(mut request: SummaryRequest) -> (SummaryRequest, usize) {
+    let before = request.entries.len();
+    let keep = (before / 2).max(1);
+    request.entries.drain(..before - keep);
     let limit = CHARACTER_CAP / 2;
     let mut text_len: usize = request.entries.iter().map(entry_characters).sum();
     while text_len > limit && request.entries.len() > 1 {
         text_len -= entry_characters(&request.entries[0]);
         request.entries.remove(0);
     }
-    request
+    let dropped = before - request.entries.len();
+    (request, dropped)
 }
 
 /// The person's local time, as the summary should name it.
@@ -673,7 +776,7 @@ pub fn local_time_words(timestamp_ms: i64) -> String {
 }
 
 /// Whether this message would be sent if it falls inside the span: the span
-/// reader counts only these against the cap, so "Last 50" means 50 sent.
+/// reader counts only these against the cap.
 pub fn would_travel(conversation: &ConversationId, entry: &SpanEntry) -> bool {
     may_travel(conversation, entry) && transcript_entry(entry).is_some()
 }
@@ -688,6 +791,18 @@ fn may_travel(conversation: &ConversationId, entry: &SpanEntry) -> bool {
         && record.event.is_none()
         && record.conversation_id == *conversation
         && record.send_state == MessageSendState::Sent
+}
+
+/// Whether a message is inside the window it was read for. A window from the
+/// read point has no times; a time window never takes a message whose time is
+/// unknown, one before its start, or one at or after its end. The reader
+/// applies the same rule first; this is the second fence.
+fn inside_window(window: &Window, bounds: &Bounds, entry: &SpanEntry) -> bool {
+    !window.is_time_window()
+        || entry
+            .record
+            .timestamp_ms
+            .is_some_and(|time| bounds.contains(time))
 }
 
 fn transcript_entry(entry: &SpanEntry) -> Option<TranscriptEntry> {
@@ -719,8 +834,6 @@ fn transcript_entry(entry: &SpanEntry) -> Option<TranscriptEntry> {
     })
 }
 
-/// Builds what travels from a loaded span: the allowed messages, oldest first,
-/// cut to the newest `MESSAGE_CAP` and about `CHARACTER_CAP` characters.
 /// Characters (not bytes) of one entry: its text and attachment names.
 fn entry_characters(entry: &TranscriptEntry) -> usize {
     entry.text.chars().count()
@@ -739,37 +852,43 @@ fn people_in(entries: &[TranscriptEntry]) -> usize {
         .len()
 }
 
-fn build_request(conversation: &ConversationId, span: &LoadedSpan) -> BuiltRequest {
-    let mut entries: Vec<TranscriptEntry> = span
+/// Builds what travels from a loaded span: the allowed messages inside the
+/// window, oldest first, cut to the newest `MESSAGE_CAP` and about
+/// `CHARACTER_CAP` characters.
+fn build_request(
+    conversation: &ConversationId,
+    span: &LoadedSpan,
+    window: &Window,
+    bounds: &Bounds,
+) -> BuiltRequest {
+    let mut kept: Vec<(Option<i64>, TranscriptEntry)> = span
         .entries
         .iter()
+        .filter(|entry| inside_window(window, bounds, entry))
         .filter(|entry| may_travel(conversation, entry))
-        .filter_map(transcript_entry)
+        .filter_map(|entry| transcript_entry(entry).map(|item| (entry.record.timestamp_ms, item)))
         .collect();
-    let count = entries.len();
-    if entries.len() > MESSAGE_CAP {
-        entries.drain(..entries.len() - MESSAGE_CAP);
+    let count = kept.len();
+    if kept.len() > MESSAGE_CAP {
+        kept.drain(..kept.len() - MESSAGE_CAP);
     }
-    let mut text_len: usize = entries.iter().map(entry_characters).sum();
-    while text_len > CHARACTER_CAP && entries.len() > 1 {
-        text_len -= entry_characters(&entries[0]);
-        entries.remove(0);
+    let mut text_len: usize = kept.iter().map(|(_, entry)| entry_characters(entry)).sum();
+    while text_len > CHARACTER_CAP && kept.len() > 1 {
+        text_len -= entry_characters(&kept[0].1);
+        kept.remove(0);
     }
+    let (times, entries): (Vec<_>, Vec<_>) = kept.into_iter().unzip();
     // Counted over what leaves, after the cuts, so the confirm step's
     // "from P people" names only people whose messages are sent.
     let people = people_in(&entries);
-    let since = entries
-        .first()
-        .map(|entry| entry.time.clone())
-        .filter(|time| !time.is_empty());
     BuiltRequest {
         request: SummaryRequest {
             viewer_username: span.viewer_username.clone(),
             entries,
         },
+        times,
         count,
         people,
-        since,
     }
 }
 
@@ -949,33 +1068,38 @@ mod tests {
         assert!(matches!(controller.panel(&conv()), Panel::Hidden));
     }
 
-    /// "Try again" repeats the span that failed, and a chosen span with
-    /// nothing in it says so.
+    /// "Try again" repeats the window that failed, with its start and end,
+    /// and a window with nothing in it says so.
     #[test]
-    fn try_again_repeats_the_chosen_span_and_empty_spans_are_said() {
+    fn try_again_repeats_the_chosen_window_and_empty_windows_are_said() {
         let mut controller = CatchUpController::new("Claude");
         let settings = ready_dont_ask();
         let Step::LoadSpan { attempt } = controller.click(&settings, &conv()) else {
             panic!("expected a load");
         };
         controller.span_loaded(&settings, &conv(), attempt, Ok(span(Vec::new())));
-        assert!(matches!(controller.panel(&conv()), Panel::OfferSpans));
-        assert!(!controller.chosen_span_was_empty(&conv()));
+        assert!(matches!(controller.panel(&conv()), Panel::Empty));
+        assert_eq!(
+            controller.empty_window(&conv()),
+            Some(Window::SinceLastRead)
+        );
 
+        let now = 1_765_000_000_000;
         let Step::LoadSpan { attempt } =
-            controller.choose_span(&settings, &conv(), SpanChoice::Today)
+            controller.choose_window(&settings, &conv(), Window::LastHour, now)
         else {
             panic!("expected a load");
         };
         controller.span_loaded(&settings, &conv(), attempt, Ok(span(Vec::new())));
-        assert!(controller.chosen_span_was_empty(&conv()));
+        assert_eq!(controller.empty_window(&conv()), Some(Window::LastHour));
 
         let Step::LoadSpan { attempt } =
-            controller.choose_span(&settings, &conv(), SpanChoice::Last50)
+            controller.choose_window(&settings, &conv(), Window::Last24Hours, now)
         else {
             panic!("expected a load");
         };
-        assert!(!controller.chosen_span_was_empty(&conv()));
+        assert_eq!(controller.empty_window(&conv()), None);
+        let chosen = controller.span_window(&conv(), attempt).unwrap();
         controller.span_loaded(
             &settings,
             &conv(),
@@ -989,10 +1113,7 @@ mod tests {
         let Step::LoadSpan { attempt } = controller.try_again(&settings, &conv()) else {
             panic!("expected a load");
         };
-        assert_eq!(
-            controller.span_choice(&conv(), attempt),
-            Some(SpanChoice::Last50)
-        );
+        assert_eq!(controller.span_window(&conv(), attempt), Some(chosen));
     }
 
     /// "from P people" counts only people whose messages are sent.
@@ -1005,7 +1126,7 @@ mod tests {
             (6..=6 + MESSAGE_CAP as u64)
                 .map(|id| entry(id, if id % 2 == 0 { "alice" } else { "bob" }, "new")),
         );
-        let built = build_request(&conv(), &span(entries));
+        let built = build_request(&conv(), &span(entries), &Window::SinceLastRead, &NO_BOUNDS);
         assert_eq!(built.request.entries.len(), MESSAGE_CAP);
         assert_eq!(built.people, 2);
     }
@@ -1102,7 +1223,8 @@ mod tests {
                 })
                 .collect(),
         };
-        let cut = newest_half(request);
+        let (cut, dropped) = newest_half(request);
+        assert_eq!(dropped, 3);
         assert!(cut.text_len() <= CHARACTER_CAP / 2);
         assert!(cut.entries.last().unwrap().text.starts_with('3'));
     }
@@ -1119,7 +1241,7 @@ mod tests {
         assert_eq!(details.people, 2);
         assert_eq!(details.covered, 2);
         assert_eq!(details.total_about, 2);
-        assert_eq!(details.choice, SpanChoice::SinceLastRead);
+        assert_eq!(details.window, Window::SinceLastRead);
         // Another click only shows what is kept.
         assert!(matches!(
             controller.click(&settings, &conv()),
@@ -1129,33 +1251,33 @@ mod tests {
         // Leaving and coming back keeps it; Summarize again starts over.
         controller.left(&conv());
         assert!(matches!(controller.panel(&conv()), Panel::Ready(_)));
-        let step = controller.summarize_again(&settings, &conv());
+        let step = controller.summarize_again(&settings, &conv(), 1_765_000_000_000);
         assert!(matches!(step, Step::LoadSpan { attempt: a } if a > attempt));
         assert!(controller.is_gathering(&conv()));
     }
 
     #[test]
-    fn choosing_a_span_records_the_choice_and_facts() {
+    fn choosing_a_window_records_the_window_its_bounds_and_facts() {
         let mut controller = CatchUpController::new("Claude");
         let settings = ready_dont_ask();
         let Step::LoadSpan { attempt } = controller.click(&settings, &conv()) else {
             panic!()
         };
         assert_eq!(
-            controller.span_choice(&conv(), attempt),
-            Some(SpanChoice::SinceLastRead)
+            controller.span_window(&conv(), attempt),
+            Some((Window::SinceLastRead, NO_BOUNDS))
         );
         controller.span_loaded(&settings, &conv(), attempt, Ok(span(Vec::new())));
-        assert!(matches!(controller.panel(&conv()), Panel::OfferSpans));
+        assert!(matches!(controller.panel(&conv()), Panel::Empty));
+        let now = 1_765_000_000_000 + 10 * 60_000;
         let Step::LoadSpan { attempt } =
-            controller.choose_span(&settings, &conv(), SpanChoice::YesterdayAndToday)
+            controller.choose_window(&settings, &conv(), Window::Last24Hours, now)
         else {
             panic!()
         };
-        assert_eq!(
-            controller.span_choice(&conv(), attempt),
-            Some(SpanChoice::YesterdayAndToday)
-        );
+        let (window, bounds) = controller.span_window(&conv(), attempt).unwrap();
+        assert_eq!(window, Window::Last24Hours);
+        assert_eq!(bounds.until_ms, Some(now));
         controller.note_span_facts(
             &conv(),
             attempt,
@@ -1163,6 +1285,7 @@ mod tests {
                 approximate: true,
                 total_about: Some(1_230),
                 newest_message: Some(5_000),
+                older_left_out: true,
             },
         );
         let step = controller.span_loaded(
@@ -1174,16 +1297,19 @@ mod tests {
         assert!(matches!(step, Step::Dispatch { .. }));
         let details = controller.details(&conv()).unwrap();
         assert!(details.approximate);
+        assert!(details.older_left_out);
         assert_eq!(details.total_about, 1_230);
         assert_eq!(details.newest_message, Some(5_000));
-        assert_eq!(details.choice, SpanChoice::YesterdayAndToday);
+        assert_eq!(details.window, Window::Last24Hours);
+        assert_eq!(details.bounds, bounds);
+        assert_eq!(details.first_ms, Some(1_765_000_000_000 + 60_000));
         assert!(!controller.is_gathering(&conv()));
         assert!(controller.in_progress(&conv()));
     }
 
     #[test]
     fn the_cap_keeps_the_newest_messages() {
-        let entries: Vec<SpanEntry> = (1..=450)
+        let entries: Vec<SpanEntry> = (1..=1_100)
             .map(|id| {
                 entry(
                     id,
@@ -1192,18 +1318,18 @@ mod tests {
                 )
             })
             .collect();
-        let built = build_request(&conv(), &span(entries));
-        assert_eq!(built.count, 450);
+        let built = build_request(&conv(), &span(entries), &Window::SinceLastRead, &NO_BOUNDS);
+        assert_eq!(built.count, 1_100);
         assert_eq!(built.people, 2);
         assert_eq!(built.request.entries.len(), MESSAGE_CAP);
-        assert_eq!(built.request.entries[0].text, "m51");
-        assert_eq!(built.request.entries.last().unwrap().text, "m450");
+        assert_eq!(built.request.entries[0].text, "m101");
+        assert_eq!(built.request.entries.last().unwrap().text, "m1100");
 
         let long: Vec<SpanEntry> = (1..=30)
-            .map(|id| entry(id, "alice", &"x".repeat(5_000)))
+            .map(|id| entry(id, "alice", &"x".repeat(25_000)))
             .collect();
-        let built = build_request(&conv(), &span(long));
-        assert_eq!(built.request.entries.len(), 20);
+        let built = build_request(&conv(), &span(long), &Window::SinceLastRead, &NO_BOUNDS);
+        assert_eq!(built.request.entries.len(), 10);
         assert!(built.request.text_len() <= CHARACTER_CAP);
     }
 
@@ -1233,6 +1359,8 @@ mod tests {
                 deleted,
                 reply,
             ]),
+            &Window::SinceLastRead,
+            &NO_BOUNDS,
         );
         let texts: Vec<&str> = built
             .request
@@ -1244,7 +1372,7 @@ mod tests {
         assert!(built.request.entries[1].reply);
         assert!(!built.request.entries[0].reply);
         assert_eq!(built.people, 2);
-        assert!(built.since.is_some());
+        assert!(built.times.iter().all(Option::is_some));
     }
 
     #[test]

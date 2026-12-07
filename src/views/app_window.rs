@@ -3409,7 +3409,26 @@ impl AppWindow {
             | DemoScene::CatchUpFailed
             | DemoScene::CatchUpNotSignedIn
             | DemoScene::CatchUpCaughtUp
-            | DemoScene::CatchUpSpanish => self.show_demo_catch_up(scene, cx),
+            | DemoScene::CatchUpSpanish
+            | DemoScene::CatchUpWindowHour
+            | DemoScene::CatchUpWindowNight
+            | DemoScene::CatchUpWindowDay
+            | DemoScene::CatchUpWindowCustom
+            | DemoScene::CatchUpMenu
+            | DemoScene::CatchUpPicker
+            | DemoScene::CatchUpPickerRefused
+            | DemoScene::CatchUpOverCap => {
+                self.show_demo_catch_up(scene, cx);
+                if scene == DemoScene::CatchUpMenu {
+                    // The popup opens after the menu has its first value, as
+                    // a rebinding closes it.
+                    if let Some(menu) = self.catch_up_demo_menu(cx) {
+                        window.defer(cx, move |window, cx| {
+                            menu.update(cx, |menu, cx| menu.set_open(true, window, cx))
+                        });
+                    }
+                }
+            }
             DemoScene::FilesMedia | DemoScene::FilesDocuments | DemoScene::FilesEmpty => {
                 self.open_files_pane(cx);
                 if scene == DemoScene::FilesDocuments {
@@ -10782,7 +10801,7 @@ impl Render for AppWindow {
                 let right_pane = shell_layout.show_right_pane.then(|| {
                     let bot_panel = match self.models.navigation.right_pane {
                         RightPaneMode::Bots => Some(self.render_bots_panel(cx)),
-                        RightPaneMode::CatchUp => Some(self.render_catch_up_panel(cx)),
+                        RightPaneMode::CatchUp => Some(self.render_catch_up_panel(window, cx)),
                         _ => None,
                     };
                     let (navigation, thread, conversation, profile) = match &self.closing_pane {

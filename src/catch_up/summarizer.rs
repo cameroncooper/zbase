@@ -100,6 +100,8 @@ pub enum SummarizeError {
     /// Any other refusal, with the code people can quote (403, 404, a 400).
     CouldNotAnswer(u16),
     CouldNotLoadMessages,
+    /// A time window whose messages lie further back than the read can reach.
+    CouldNotReadThatFarBack,
 }
 
 /// What the panel and Settings say when Claude Code is signed in in a way
@@ -138,6 +140,9 @@ impl SummarizeError {
             Self::CouldNotLoadMessages => {
                 "Couldn't load the messages to summarize. Try again.".to_string()
             }
+            Self::CouldNotReadThatFarBack => {
+                "Couldn't read that far back in this conversation.".to_string()
+            }
         }
     }
 
@@ -158,6 +163,7 @@ impl SummarizeError {
             Self::TooLarge => "too_large",
             Self::CouldNotAnswer(_) => "could_not_answer",
             Self::CouldNotLoadMessages => "could_not_load_messages",
+            Self::CouldNotReadThatFarBack => "could_not_read_that_far_back",
         }
     }
 }
@@ -179,6 +185,7 @@ impl fmt::Display for SummarizeError {
             Self::TooLarge => "was sent too many messages at once",
             Self::CouldNotAnswer(_) => "refused the request",
             Self::CouldNotLoadMessages => "couldn't load the messages to summarize",
+            Self::CouldNotReadThatFarBack => "couldn't read that far back in this conversation",
         })
     }
 }
@@ -204,6 +211,7 @@ mod tests {
             SummarizeError::TooLarge,
             SummarizeError::CouldNotAnswer(403),
             SummarizeError::CouldNotLoadMessages,
+            SummarizeError::CouldNotReadThatFarBack,
         ] {
             assert!(!error.to_string().trim().is_empty());
             let words = error.words("Claude");

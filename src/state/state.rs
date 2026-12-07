@@ -214,7 +214,7 @@ pub struct ConfirmedReadPosition {
     pub latest_visible: u64,
 }
 
-/// Where "since you last read" starts for a conversation the person has just
+/// Where "since your last read" starts for a conversation the person has just
 /// arrived in: the last message they had read. `approximate` when the read
 /// position was unknown and the point was counted back from the unread count.
 #[derive(Clone, Debug, PartialEq, Eq)]
