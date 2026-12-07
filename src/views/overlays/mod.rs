@@ -1159,7 +1159,7 @@ impl OverlayHost {
                         "mark-all-read",
                         cx,
                     ))
-                    // Only while "Summarize what I missed" is on (E6).
+                    // Only while "Summarize what I missed" is on.
                     .when(catch_up, |rows| {
                         rows.child(Self::command_palette_row(
                             "overlay-command-catch-up",

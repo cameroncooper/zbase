@@ -476,7 +476,7 @@ fn header_actions(
         active: *right_pane == RightPaneMode::Details,
         pane: Some(RightPaneMode::Details),
     });
-    // Only while "Summarize what I missed" is on (E6).
+    // Only while "Summarize what I missed" is on.
     if catch_up_available {
         actions.push(HeaderAction {
             id: "conversation-header-catch-up",
@@ -918,7 +918,7 @@ mod tests {
         }
     }
 
-    /// E6 / S2: the Catch me up control exists only while the feature is on,
+    /// The Catch me up control exists only while the feature is on,
     /// in every kind of conversation, and shows pressed while its pane is open.
     #[test]
     fn catch_up_control_only_while_on() {

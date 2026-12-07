@@ -206,11 +206,18 @@ mod windows_store {
                 Ok(()) => {
                     let key = unsafe {
                         let credential = &*found;
-                        let bytes = std::slice::from_raw_parts(
-                            credential.CredentialBlob,
-                            credential.CredentialBlobSize as usize,
-                        );
-                        let key = String::from_utf8(bytes.to_vec()).ok().map(ApiKey::new);
+                        // An empty item may carry no blob at all.
+                        let key = if credential.CredentialBlob.is_null()
+                            || credential.CredentialBlobSize == 0
+                        {
+                            None
+                        } else {
+                            let bytes = std::slice::from_raw_parts(
+                                credential.CredentialBlob,
+                                credential.CredentialBlobSize as usize,
+                            );
+                            String::from_utf8(bytes.to_vec()).ok().map(ApiKey::new)
+                        };
                         CredFree(found as *const _);
                         key
                     };

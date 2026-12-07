@@ -158,7 +158,7 @@ fn reduce_ui_action(state: &mut UiState, action: UiAction) -> ReducerOutput {
 
             let Some(conversation_id) = conversation_id_from_route(&route) else {
                 // Leaving for Activity, Search or a home page leaves the
-                // conversation too (E2).
+                // conversation too.
                 state.backend.catch_up_points.clear();
                 state.backend.catch_up_arrival_newest.clear();
                 return ReducerOutput::default();
@@ -1005,7 +1005,7 @@ fn reduce_backend_event(state: &mut UiState, event: BackendEvent) -> ReducerOutp
                 state.timeline.unread_marker = payload.unread_marker;
             }
             // The conversation open at launch is an arrival once the service's
-            // read positions are known (S4); a cache bootstrap has none.
+            // read positions are known; a cache bootstrap has none.
             if service_markers
                 && let Some(conversation_id) = state.timeline.conversation_id.clone()
                 && state
@@ -2173,7 +2173,7 @@ fn note_catch_up_arrival(state: &mut UiState, conversation: &ConversationId) {
 /// than the line marks as new: with no point, or a point later than the line,
 /// the point becomes the line. A point earlier than the line stays; a line
 /// only above messages that arrived while the person watched changes nothing
-/// (S19c, E11); a marker at or past the newest message draws no line.
+///; a marker at or past the newest message draws no line.
 fn follow_unread_line(state: &mut UiState) {
     let Some(conversation) = state.timeline.conversation_id.clone() else {
         return;
@@ -4243,7 +4243,7 @@ mod tests {
             .map(|point| (point.message_id.0.clone(), point.approximate))
     }
 
-    /// S4: the bootstrap's read marker, then arrival, then Keybase's own
+    /// The bootstrap's read marker, then arrival, then Keybase's own
     /// read-marker events after the mark-read: the point stays where the
     /// person left off.
     #[test]
@@ -4297,7 +4297,7 @@ mod tests {
         assert_eq!(point_of(&state, &id), Some(("1014".into(), false)));
     }
 
-    /// S19c: a message arriving while the person watches, and its mark-read,
+    /// A message arriving while the person watches, and its mark-read,
     /// never move the point.
     #[test]
     fn a_live_message_does_not_shrink_the_point() {
@@ -4363,7 +4363,7 @@ mod tests {
         assert_eq!(point_of(&state, &id), Some(("1010".into(), false)));
     }
 
-    /// E2: with the read position unknown, about `unread_count` back, marked
+    /// With the read position unknown, about `unread_count` back, marked
     /// approximate.
     #[test]
     fn unknown_read_position_gives_an_approximate_point() {
@@ -4454,7 +4454,7 @@ mod tests {
         assert_eq!(point_of(&state, &id), Some(("1012".into(), false)));
 
         // Caught up on arrival, then a message arrives while the person
-        // watches: the line above it is not a missed span (S19c, E11).
+        // watches: the line above it is not a missed span.
         let other = ConversationId::new("kb_conv:random");
         let mut summary = channel_summary(&other.0, "random");
         summary.last_message = MessagePreview::from_message(&message(&other, "2005", 100));
@@ -4523,7 +4523,7 @@ mod tests {
         assert_eq!(point_of(&state, &id), Some(("1015".into(), false)));
     }
 
-    /// S4, the launch conversation: once the service's read positions arrive,
+    /// The launch conversation: once the service's read positions arrive,
     /// the conversation open at launch gets its point, before the launch's
     /// own mark-read moves the marker.
     #[test]

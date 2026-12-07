@@ -1,4 +1,4 @@
-//! The one swappable piece that writes a summary (E8): a name, `summarize` and
+//! The one swappable piece that writes a summary: a name, `summarize` and
 //! `check_key`. Claude is the first implementation (`claude`); the fixture
 //! piece answers tests and demo runs without the network.
 use std::fmt;
@@ -14,7 +14,7 @@ pub trait Summarizer: Send + Sync {
     fn check_key(&self, key: &ApiKey) -> Result<(), SummarizeError>;
 }
 
-/// One message as it travels (F3): who, when, the text, attachment names and
+/// One message as it travels: who, when, the text, attachment names and
 /// whether it was a reply. Nothing else.
 #[derive(Clone, PartialEq, Eq)]
 pub struct TranscriptEntry {
@@ -27,7 +27,7 @@ pub struct TranscriptEntry {
 
 /// What is sent for one summary: the span's entries and who "you" is. Built
 /// only by the controller from a loaded span. `Debug` prints counts, never
-/// text (F5).
+/// text.
 #[derive(Clone, PartialEq, Eq)]
 pub struct SummaryRequest {
     pub viewer_username: String,
@@ -54,7 +54,7 @@ impl fmt::Debug for SummaryRequest {
 }
 
 /// A finished summary and the name of the service that wrote it. Its Debug
-/// never shows the text, so no `{:?}` can put a summary in a log (F5).
+/// never shows the text, so no `{:?}` can put a summary in a log.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Summary {
     pub text: String,
@@ -70,7 +70,7 @@ impl fmt::Debug for Summary {
     }
 }
 
-/// Why a summary could not be made (E5). The words people read are composed
+/// Why a summary could not be made. The words people read are composed
 /// by the panel with the service's name; `Display` gives the plain reason.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SummarizeError {
@@ -95,7 +95,7 @@ pub enum SummarizeError {
     CouldNotAnswer(u16),
     CouldNotLoadMessages,
     /// The key store (the Keychain, Credential Manager) could not be read
-    /// just now; the key may well be there (S20e). Holds the store's label.
+    /// just now; the key may well be there. Holds the store's label.
     KeyStoreUnavailable(String),
 }
 

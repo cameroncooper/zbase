@@ -1,7 +1,7 @@
 //! Reads the messages a Catch me up summary covers from the Keybase service on
 //! this computer: newest first, in pages, with `markAsRead` false and without
 //! the attachment step that writes files to the cache. Nothing read here is
-//! written anywhere; the answer goes straight to the window (F2, F5, S16).
+//! written anywhere; the answer goes straight to the window.
 use super::*;
 use crate::catch_up::controller::{SpanEntry, SpanPage, would_travel};
 
@@ -24,7 +24,7 @@ pub(super) fn run(
 ) {
     let conversation_id = canonical_conversation_id_from_provider_ref(&conversation);
     // A panic inside the read still answers, so the panel never stays on
-    // "Gathering messages…" with every later click refused (F8).
+    // "Gathering messages…" with every later click refused.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         read_span(&conversation, &conversation_id, after, since_ms, limit)
     }))
@@ -146,7 +146,7 @@ struct SpanPageRead {
     next_cursor: Option<Vec<u8>>,
     last: bool,
     /// The service answered offline, without a thread, or with something the
-    /// read cannot vouch for: the span is not complete (E5).
+    /// read cannot vouch for: the span is not complete.
     unclear: bool,
 }
 
@@ -162,6 +162,10 @@ fn never_summarized(message_type: Option<i64>) -> bool {
                 | MESSAGE_TYPE_DELETE
                 | MESSAGE_TYPE_DELETE_HISTORY
                 | MESSAGE_TYPE_UNFURL
+                | MESSAGE_TYPE_SEND_PAYMENT
+                | MESSAGE_TYPE_REQUEST_PAYMENT
+                | MESSAGE_TYPE_FLIP
+                | MESSAGE_TYPE_PIN
         )
     )
 }
@@ -224,7 +228,7 @@ fn parse_span_page(value: &Value, conversation_id: &ConversationId) -> SpanPageR
         let Some(valid) = extract_valid_message(item) else {
             // Only a message that is gone for good (exploded, expired, hidden)
             // is left out; one still being fetched or that failed to decrypt
-            // for now means the span is not complete (E5).
+            // for now means the span is not complete.
             if !matches!(
                 history_envelope_disposition(item),
                 EnvelopeDisposition::PermanentlyUnavailable(_)
@@ -264,7 +268,7 @@ fn parse_span_page(value: &Value, conversation_id: &ConversationId) -> SpanPageR
 /// header, body and sender only. Everything else the service attaches (the
 /// quoted message of a reply, link cards, reactions, metadata) is never seen
 /// by the parser, so its last-resort search for text in the message cannot
-/// pick up another message's words (F3; second review, redone analysis). A
+/// pick up another message's words. A
 /// restricted bot's message is marked from the client header too, and a
 /// message with nothing readable is not sent.
 fn span_record(
@@ -298,7 +302,9 @@ fn span_record(
     record.reply_to = reply_to;
     if record.bot_username.is_none()
         && map_get_any(valid, &["clientHeader", "c"])
-            .and_then(|header| map_get_any(header, &["botUID", "botUid"]))
+            // Keybase's protocol names the restricted bot's id `b` in the
+            // client header (chat1.MessageClientHeader.BotUID).
+            .and_then(|header| map_get_any(header, &["b", "botUID", "botUid"]))
             .is_some_and(|uid| {
                 !matches!(uid, Value::Nil) && as_binary(uid).is_none_or(|bytes| !bytes.is_empty())
             })
@@ -326,7 +332,7 @@ struct SpanCollector {
     /// Messages taken that would be sent; only these count against the cap.
     sendable: usize,
     /// A time span past the cap keeps reading (without keeping messages) to
-    /// the start of the period, so it can say "of about N" (E9).
+    /// the start of the period, so it can say "of about N".
     beyond_cap: usize,
     seen: HashSet<String>,
     page: SpanPage,
@@ -586,7 +592,7 @@ mod tests {
     /// The review's case: message 100 explodes, someone edits it at 420, and
     /// the edit lands on an earlier page than the original. The edit is never
     /// summarized and the original keeps its own exploding flag, so the new
-    /// words never travel (F3).
+    /// words never travel.
     #[test]
     fn an_edited_exploding_message_never_travels_across_pages() {
         let raw_page = |messages: Vec<Value>, more: bool| {
@@ -675,9 +681,82 @@ mod tests {
         assert_eq!(flags, [(1, false), (2, true)]);
     }
 
+    /// Keybase's own names (chat1.MessageClientHeader): a restricted bot's id
+    /// is `b` in the client header, so such a message is marked and never
+    /// sent; payments, payment requests, coin flips and pins carry no
+    /// message text and are never summarized.
+    #[test]
+    fn restricted_bots_payments_and_flips_never_travel() {
+        let with_bot = |id: i64| {
+            let Value::Map(mut outer) = raw_message(id, 1, "bot-only words", false, None) else {
+                unreachable!()
+            };
+            if let Value::Map(valid) = &mut outer[0].1 {
+                for (key, value) in valid.iter_mut() {
+                    if key.as_str() == Some("clientHeader") {
+                        *value = Value::Map(vec![(Value::from("b"), Value::Binary(vec![7, 7, 7]))]);
+                    }
+                }
+            }
+            Value::Map(outer)
+        };
+        let of_kind = |id: i64, kind: i64| {
+            Value::Map(vec![(
+                Value::from("valid"),
+                Value::Map(vec![
+                    (
+                        Value::from("serverHeader"),
+                        Value::Map(vec![
+                            (Value::from("messageID"), Value::from(id)),
+                            (Value::from("messageType"), Value::from(kind)),
+                        ]),
+                    ),
+                    (Value::from("clientHeader"), Value::Map(vec![])),
+                    (
+                        Value::from("messageBody"),
+                        Value::Map(vec![(Value::from("messageType"), Value::from(kind))]),
+                    ),
+                    (Value::from("senderUsername"), Value::from("alice")),
+                ]),
+            )])
+        };
+        let raw = Value::Map(vec![(
+            Value::from("thread"),
+            Value::Map(vec![(
+                Value::from("messages"),
+                Value::Array(vec![
+                    with_bot(1),
+                    of_kind(2, 14),
+                    of_kind(3, 15),
+                    of_kind(4, 17),
+                    of_kind(5, 18),
+                    raw_message(6, 1, "plain", false, None),
+                ]),
+            )]),
+        )]);
+        let read = parse_span_page(&raw, &conv());
+        assert!(!read.unclear);
+        let bot = read.items.iter().find(|item| item.server_id == 1).unwrap();
+        assert!(
+            bot.record
+                .as_ref()
+                .is_none_or(|record| record.bot_username.is_some()),
+            "a restricted bot's message is marked"
+        );
+        for id in 2..=5 {
+            let item = read.items.iter().find(|item| item.server_id == id);
+            assert!(
+                item.is_none_or(|item| item.record.is_none()),
+                "type of message {id} is never summarized"
+            );
+        }
+        let plain = read.items.iter().find(|item| item.server_id == 6).unwrap();
+        assert!(plain.record.is_some());
+    }
+
     /// Offline, no thread, a page with no messages but more to come, or a
     /// message still being fetched: the span is not complete, so the panel
-    /// says it could not load instead of "nothing missed" (E5).
+    /// says it could not load instead of "nothing missed".
     #[test]
     fn an_unclear_answer_is_never_a_complete_span() {
         let cases = [
@@ -711,7 +790,7 @@ mod tests {
         }
     }
 
-    /// The second review's case: an image sent as a reply, with no caption,
+    /// An image sent as a reply, with no caption,
     /// carries the quoted message inside it. The quoted words never become
     /// the image's text; the reply is still marked as a reply.
     #[test]

@@ -86,7 +86,7 @@ impl CatchUpSettings {
 }
 
 /// The one gate the Catch me up control, its keystroke and its command-palette
-/// entry all use (E6): the feature is on. Without a key the control still shows
+/// entry all use: the feature is on. Without a key the control still shows
 /// and the panel says no key is saved.
 pub fn catch_up_commands_available(settings: &CatchUpSettings) -> bool {
     settings.enabled

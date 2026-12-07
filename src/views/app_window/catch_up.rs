@@ -40,7 +40,7 @@ pub(super) struct CatchUpUi {
     /// The conversation open at the last tick, to notice leaving it.
     open_conversation: Option<ConversationId>,
     /// Conversations with a request still on its thread. A request cannot be
-    /// called back, so a new one waits until the old answer is in (F8).
+    /// called back, so a new one waits until the old answer is in.
     in_flight: HashSet<ConversationId>,
     /// Demo scenes that show "Summarizing…" or a failure hold every send, so
     /// the state stays on screen and nothing is asked of any summarizer.
@@ -80,11 +80,16 @@ impl CatchUpUi {
 fn local_midnight_ms(days_back: i64) -> i64 {
     use chrono::{Local, TimeZone};
     let date = Local::now().date_naive() - chrono::Duration::days(days_back);
-    Local
-        .from_local_datetime(&date.and_hms_opt(0, 0, 0).unwrap_or_default())
-        .earliest()
+    // Where the clocks skip midnight, the day starts at the first hour that
+    // exists. Never "the beginning of time": that would read all history.
+    (0..=3)
+        .find_map(|hour| {
+            Local
+                .from_local_datetime(&date.and_hms_opt(hour, 0, 0)?)
+                .earliest()
+        })
         .map(|time| time.timestamp_millis())
-        .unwrap_or_default()
+        .unwrap_or_else(|| Local::now().timestamp_millis())
 }
 
 /// "1,230".
@@ -122,7 +127,7 @@ pub(crate) fn catch_up_subtitle(details: &SummaryDetails) -> String {
     )
 }
 
-/// E3: "Send 42 messages from 5 people (since Dec 5, 4:10 PM) to Claude? Only
+/// "Send 42 messages from 5 people (since Dec 5, 4:10 PM) to Claude? Only
 /// you see the summary."
 pub(crate) fn confirm_words(details: &SummaryDetails, service_name: &str) -> String {
     let about = if details.approximate { "about " } else { "" };
@@ -138,7 +143,7 @@ pub(crate) fn confirm_words(details: &SummaryDetails, service_name: &str) -> Str
     )
 }
 
-/// E9: "Covers the latest 400 of about 1,230 messages", only when cut.
+/// "Covers the latest 400 of about 1,230 messages", only when cut.
 pub(crate) fn cap_words(details: &SummaryDetails) -> Option<String> {
     (details.total_about > details.covered).then(|| {
         format!(
@@ -149,7 +154,7 @@ pub(crate) fn cap_words(details: &SummaryDetails) -> Option<String> {
     })
 }
 
-/// E5: the failure sentence; the account's issuer is named for credit.
+/// The failure sentence; the account's issuer is named for credit.
 pub(crate) fn failure_words(error: &SummarizeError, service_name: &str) -> String {
     match error {
         SummarizeError::OutOfCredit => format!("Your {VENDOR_NAME} account is out of credit."),
@@ -230,7 +235,7 @@ impl AppWindow {
     /// With no key on record, reads the store before saying "No key saved": a
     /// key kept when the settings file was reset is found and the record
     /// corrected, so the panel and Settings agree. The store is read at most
-    /// once until the next Paste, Check, Remove or switch-on (S20e), so a
+    /// once until the next Paste, Check, Remove or switch-on, so a
     /// refused Keychain prompt never comes back on each click. With a key on
     /// record nothing is read here; the request reads it.
     fn sync_catch_up_key_record(&mut self) {
@@ -285,7 +290,7 @@ impl AppWindow {
         let (after, since_ms, limit) = match choice {
             SpanChoice::SinceLastRead => match &point {
                 Some(point) => (Some(point.message_id.clone()), None, MESSAGE_CAP),
-                // No point: nothing missed, so the spans are offered (E11).
+                // No point: nothing missed, so the spans are offered.
                 None => {
                     self.catch_up_span_arrived(
                         conversation,
@@ -456,7 +461,7 @@ impl AppWindow {
             .name("catch-up-summary".into())
             .spawn(move || {
                 // A panic still answers, so the panel never stays on
-                // "Summarizing…" with every later click refused (F8).
+                // "Summarizing…" with every later click refused.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     summarizer.summarize(&request, &key)
                 }))
@@ -523,7 +528,7 @@ impl AppWindow {
 
     /// The feature turned off or the key removed: everything in progress
     /// stops, pending resends are dropped, late results are discarded by the
-    /// controller (F1), and the panel closes.
+    /// controller, and the panel closes.
     pub(super) fn catch_up_settings_changed(&mut self, cx: &mut Context<Self>) {
         let settings = &self.models.settings.catch_up;
         let CatchUpUi {
@@ -537,7 +542,7 @@ impl AppWindow {
         if !settings.enabled {
             approximate.clear();
         }
-        // Off or key removed: the panel is gone (S20c). A kept summary stays
+        // Off or key removed: the panel is gone. A kept summary stays
         // in memory and shows again if the person opens the panel.
         if (!settings.enabled || !settings.key_saved)
             && self.models.navigation.right_pane == RightPaneMode::CatchUp
@@ -605,7 +610,7 @@ impl AppWindow {
         self.refresh(cx);
     }
 
-    /// Messages newer than the ones a kept summary covers (S20b).
+    /// Messages newer than the ones a kept summary covers.
     fn catch_up_new_since(&self, conversation: &ConversationId, details: &SummaryDetails) -> usize {
         let Some(newest) = details.newest_message else {
             return 0;
@@ -857,7 +862,7 @@ impl AppWindow {
     }
 }
 
-/// The panel state's name for the demo log: never its text (F5).
+/// The panel state's name for the demo log: never its text.
 #[cfg(any(test, feature = "demo-fixtures"))]
 fn panel_kind(panel: &Panel) -> &'static str {
     match panel {
@@ -953,7 +958,7 @@ impl AppWindow {
         let settings = &mut self.models.settings.catch_up;
         // Skipping the confirm step stands for a choice the person made, so
         // the scene makes it only with a key saved: never in a live run,
-        // where the key is pasted later and the first send must ask (S27d).
+        // where the key is pasted later and the first send must ask.
         if settings.key_saved
             && matches!(
                 scene,
@@ -1019,7 +1024,7 @@ mod tests {
         }
     }
 
-    /// E3 / S4: the confirm step says how many, from how many, since when, to
+    /// The confirm step says how many, from how many, since when, to
     /// which service.
     #[test]
     fn confirm_words_say_what_leaves() {
@@ -1033,7 +1038,7 @@ mod tests {
         );
     }
 
-    /// E9: the cap line, only when the span was cut.
+    /// The cap line, only when the span was cut.
     #[test]
     fn cap_words_only_when_cut() {
         assert_eq!(cap_words(&details(42, 42, 5, false)), None);
@@ -1055,7 +1060,7 @@ mod tests {
         );
     }
 
-    /// E5: every failure has words; credit names the account's issuer; the
+    /// Every failure has words; credit names the account's issuer; the
     /// key and credit failures lead to Preferences.
     #[test]
     fn failures_have_words_and_the_right_way_out() {

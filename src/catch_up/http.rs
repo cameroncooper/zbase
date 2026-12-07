@@ -61,6 +61,9 @@ pub trait HttpTransport: Send + Sync {
     fn send(&self, request: HttpRequest) -> Result<HttpResponse, TransportError>;
 }
 
+/// The most of an answer that is read.
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
 pub struct ReqwestTransport {
     timeout: Duration,
 }
@@ -111,11 +114,18 @@ async fn send_async(
         .map_err(|e| classify(&e))?;
     let status = response.status().as_u16();
     tracing::debug!(status, "catch_up.http.response");
-    let body = response.bytes().await.map_err(|e| classify(&e))?;
-    Ok(HttpResponse {
-        status,
-        body: body.to_vec(),
-    })
+    // A summary answer is a few kilobytes; anything past the limit is not
+    // read, and the cut answer then reads as incomplete.
+    let mut response = response;
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| classify(&e))? {
+        let room = MAX_RESPONSE_BYTES.saturating_sub(body.len());
+        body.extend_from_slice(&chunk[..chunk.len().min(room)]);
+        if body.len() >= MAX_RESPONSE_BYTES {
+            break;
+        }
+    }
+    Ok(HttpResponse { status, body })
 }
 
 impl HttpTransport for ReqwestTransport {
@@ -223,7 +233,7 @@ mod tests {
         }
     }
 
-    /// S26c: a redirect is never followed; the 302 comes back as the answer
+    /// A redirect is never followed; the 302 comes back as the answer
     /// (a failure for the summarizer) after exactly one request.
     #[test]
     fn a_redirect_is_never_followed() {
@@ -238,7 +248,7 @@ mod tests {
         assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
-    /// S11: a service that never answers ends as "took too long", not a hang.
+    /// A service that never answers ends as "took too long", not a hang.
     #[test]
     fn a_silent_service_times_out() {
         let (url, _) = local_server(None);

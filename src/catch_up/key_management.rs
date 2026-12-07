@@ -182,7 +182,7 @@ impl KeyManagement {
     /// The saved key, read from the store now, for one summary request; the
     /// caller drops it when the request is made. `Ok(None)` only when the
     /// store truly holds none; a store that cannot be read just now (a locked
-    /// Keychain, a refused prompt) is its own failure, never "no key" (S20e).
+    /// Keychain, a refused prompt) is its own failure, never "no key".
     pub fn load_key(
         &self,
     ) -> Result<Option<super::key::ApiKey>, super::summarizer::SummarizeError> {

@@ -2,7 +2,7 @@
 //! with no I/O: the window feeds it clicks, loaded spans and finished
 //! summaries, and it answers with the one next step the window may take.
 //! `Step::Dispatch` is the only step after which anything may leave the
-//! computer (F1); every other guard (feature off, no key, a second click, a
+//! computer; every other guard (feature off, no key, a second click, a
 //! stale result) ends in `Step::Nothing`.
 use std::collections::{HashMap, HashSet};
 
@@ -15,18 +15,18 @@ use crate::domain::message_preview::message_text;
 use super::settings::CatchUpSettings;
 use super::summarizer::{SummarizeError, Summary, SummaryRequest, TranscriptEntry};
 
-/// The newest messages one summary carries (E9).
+/// The newest messages one summary carries.
 pub const MESSAGE_CAP: usize = 400;
-/// About this many characters of text, whichever cap comes first (E9).
+/// About this many characters of text, whichever cap comes first.
 pub const CHARACTER_CAP: usize = 100_000;
 
 /// The messages read from Keybase for one summary, oldest first. `Debug`
-/// prints counts only (F5).
+/// prints counts only.
 #[derive(Clone)]
 pub struct LoadedSpan {
     pub viewer_username: String,
     pub entries: Vec<SpanEntry>,
-    /// False when any page could not be read; such a span is never sent (E5).
+    /// False when any page could not be read; such a span is never sent.
     pub complete: bool,
 }
 
@@ -39,12 +39,12 @@ impl std::fmt::Debug for LoadedSpan {
     }
 }
 
-/// `Debug` prints the message number only, never its text (F5).
+/// `Debug` prints the message number only, never its text.
 #[derive(Clone)]
 pub struct SpanEntry {
     pub record: MessageRecord,
     pub author_username: String,
-    /// Keybase's `isEphemeral`: left out of every summary (F3).
+    /// Keybase's `isEphemeral`: left out of every summary.
     pub exploding: bool,
 }
 
@@ -57,11 +57,11 @@ impl std::fmt::Debug for SpanEntry {
 }
 
 /// What a backend read for one span, newest first as read; the window turns it
-/// into a `LoadedSpan`. `Debug` prints counts only (F5).
+/// into a `LoadedSpan`. `Debug` prints counts only.
 #[derive(Clone, Default)]
 pub struct SpanPage {
     pub entries: Vec<SpanEntry>,
-    /// False when any call failed; such a span is never sent (E5).
+    /// False when any call failed; such a span is never sent.
     pub complete: bool,
     /// The gap's size in message numbers when the cap stopped the read.
     pub total_about: Option<usize>,
@@ -84,7 +84,7 @@ impl std::fmt::Debug for SpanPage {
 pub struct SpanError;
 
 /// Which messages a summary covers: since last read, or one of the spans
-/// offered for a conversation with nothing missed (E11).
+/// offered for a conversation with nothing missed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SpanChoice {
     SinceLastRead,
@@ -117,7 +117,7 @@ pub enum Step {
     },
 }
 
-/// What the confirm step says before anything is sent (E3).
+/// What the confirm step says before anything is sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Disclosure {
     pub count: usize,
@@ -143,13 +143,16 @@ pub struct SummaryDetails {
     pub count: usize,
     pub people: usize,
     pub since: Option<String>,
-    /// How many of the gap's messages travel (the cap, E9).
+    /// How many of the gap's messages travel (the cap).
     pub covered: usize,
     pub total_about: usize,
     pub approximate: bool,
     pub newest_message: Option<u64>,
     pub choice: SpanChoice,
 }
+
+/// How long gathered messages stay fresh enough to send from the confirm step.
+const CONFIRM_FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 
 #[derive(Clone, Debug)]
 enum State {
@@ -163,6 +166,8 @@ enum State {
         attempt: u64,
         request: SummaryRequest,
         details: SummaryDetails,
+        /// When the messages were gathered; a Send long after reads them again.
+        gathered: std::time::Instant,
     },
     Loading {
         attempt: u64,
@@ -253,8 +258,8 @@ impl CatchUpController {
             return Step::Nothing;
         }
         match self.state(conversation) {
-            // Something is on its way (F8), a question is open, or a summary is
-            // kept (E10): the panel shows it; nothing new starts.
+            // Something is on its way, a question is open, or a summary is
+            // kept: the panel shows it; nothing new starts.
             State::Gathering { .. }
             | State::Loading { .. }
             | State::Confirming { .. }
@@ -304,7 +309,7 @@ impl CatchUpController {
         }
     }
 
-    /// One of the spans offered when nothing was missed (E11).
+    /// One of the spans offered when nothing was missed.
     pub fn choose_span(
         &mut self,
         settings: &CatchUpSettings,
@@ -420,6 +425,7 @@ impl CatchUpController {
                     attempt,
                     request: built.request,
                     details,
+                    gathered: std::time::Instant::now(),
                 },
             );
             Step::Nothing
@@ -440,12 +446,20 @@ impl CatchUpController {
             attempt,
             request,
             details,
+            gathered,
         } = self.state(conversation).clone()
         else {
             return Step::Nothing;
         };
         if dont_ask_again {
             settings.dont_ask.insert(conversation.0.clone());
+        }
+        // The question sat open a while (the panel hidden behind a thread, say):
+        // messages may have been edited or deleted since, so they are read again
+        // before anything leaves; without "don't ask again" the question comes
+        // back with the fresh count.
+        if gathered.elapsed() > CONFIRM_FRESH_FOR {
+            return self.start(conversation, details.choice);
         }
         self.set(
             conversation,
@@ -472,7 +486,7 @@ impl CatchUpController {
     /// The summarizer answered for an attempt. A connection failure is tried
     /// once more automatically (the window waits two seconds before sending the
     /// returned step); every other failure is shown. A result for an attempt no
-    /// longer in flight is discarded (F1).
+    /// longer in flight is discarded.
     pub fn finished(
         &mut self,
         settings: &CatchUpSettings,
@@ -545,7 +559,7 @@ impl CatchUpController {
     }
 
     /// The settings changed: off, or the key removed, stops everything in
-    /// progress (F1). Off also forgets kept summaries.
+    /// progress. Off also forgets kept summaries.
     pub fn settings_changed(&mut self, settings: &CatchUpSettings) {
         if !settings.enabled {
             self.states.clear();
@@ -558,7 +572,7 @@ impl CatchUpController {
     }
 
     /// Leaving a conversation drops a question or an answer not yet given; a
-    /// kept summary stays (E10).
+    /// kept summary stays.
     pub fn left(&mut self, conversation: &ConversationId) {
         // Gathering is dropped too, so a span that arrives after leaving finds
         // no attempt waiting and never becomes a question asked while away.
@@ -597,7 +611,7 @@ impl CatchUpController {
 
     /// True while this attempt is the one being summarized: the window checks
     /// it right before sending, so a delayed resend never goes out after the
-    /// feature was turned off, the key removed or the attempt replaced (F1).
+    /// feature was turned off, the key removed or the attempt replaced.
     pub fn is_loading(&self, conversation: &ConversationId, attempt: u64) -> bool {
         matches!(
             self.state(conversation),
@@ -660,7 +674,7 @@ pub fn would_travel(conversation: &ConversationId, entry: &SpanEntry) -> bool {
     may_travel(conversation, entry) && transcript_entry(entry).is_some()
 }
 
-/// Whether a message of the span may travel at all (F3): not exploding, not
+/// Whether a message of the span may travel at all: not exploding, not
 /// for a restricted bot, not a system event, not another conversation's, not a
 /// send that never completed, and not empty (a deletion or a reaction).
 fn may_travel(conversation: &ConversationId, entry: &SpanEntry) -> bool {
@@ -702,7 +716,7 @@ fn transcript_entry(entry: &SpanEntry) -> Option<TranscriptEntry> {
 }
 
 /// Builds what travels from a loaded span: the allowed messages, oldest first,
-/// cut to the newest `MESSAGE_CAP` and about `CHARACTER_CAP` characters (E9).
+/// cut to the newest `MESSAGE_CAP` and about `CHARACTER_CAP` characters.
 /// Characters (not bytes) of one entry: its text and attachment names.
 fn entry_characters(entry: &TranscriptEntry) -> usize {
     entry.text.chars().count()
@@ -738,7 +752,7 @@ fn build_request(conversation: &ConversationId, span: &LoadedSpan) -> BuiltReque
         entries.remove(0);
     }
     // Counted over what leaves, after the cuts, so the confirm step's
-    // "from P people" names only people whose messages are sent (E3).
+    // "from P people" names only people whose messages are sent.
     let people = people_in(&entries);
     let since = entries
         .first()
@@ -886,7 +900,7 @@ mod tests {
         }
     }
 
-    /// S18: leaving while the summary is being written keeps it; the result
+    /// Leaving while the summary is being written keeps it; the result
     /// is filed with its conversation and the next click shows it with no
     /// new request.
     #[test]
@@ -976,7 +990,7 @@ mod tests {
         );
     }
 
-    /// E3: "from P people" counts only people whose messages are sent.
+    /// "from P people" counts only people whose messages are sent.
     #[test]
     fn people_are_counted_over_what_is_sent() {
         let mut entries: Vec<SpanEntry> = (1..=5)
@@ -1003,7 +1017,7 @@ mod tests {
         assert!(!controller.is_loading(&conv(), attempt));
     }
 
-    /// S14: a service fault is sent once more, then shown.
+    /// A service fault is sent once more, then shown.
     #[test]
     fn a_service_fault_is_retried_once_then_shown() {
         let mut controller = CatchUpController::new("Claude");
@@ -1029,7 +1043,7 @@ mod tests {
         ));
     }
 
-    /// S9c: too large is re-cut to the newest half of what was confirmed, sent
+    /// Too large is re-cut to the newest half of what was confirmed, sent
     /// once more, and the details say what the summary covers.
     #[test]
     fn too_large_is_recut_to_the_newest_half_once() {
@@ -1276,5 +1290,28 @@ mod tests {
         assert!(words.contains(':'));
         assert!(words.len() < 24, "{words}");
         assert_eq!(local_time_words(i64::MAX), "");
+    }
+
+    #[test]
+    fn a_send_long_after_the_question_reads_the_messages_again() {
+        let mut controller = CatchUpController::new("Claude");
+        let mut settings = ready_dont_ask();
+        settings.dont_ask.clear();
+        let Step::LoadSpan { attempt } = controller.click(&settings, &conv()) else {
+            panic!()
+        };
+        controller.span_loaded(
+            &settings,
+            &conv(),
+            attempt,
+            Ok(span(vec![entry(1, "alice", "hi"), entry(2, "bob", "yo")])),
+        );
+        assert!(matches!(controller.panel(&conv()), Panel::Confirm(_)));
+        if let Some(State::Confirming { gathered, .. }) = controller.states.get_mut(&conv()) {
+            *gathered -= CONFIRM_FRESH_FOR + std::time::Duration::from_secs(1);
+        }
+        let step = controller.send(&mut settings, &conv(), false);
+        assert!(matches!(step, Step::LoadSpan { .. }), "gathered again");
+        assert!(matches!(controller.panel(&conv()), Panel::Working));
     }
 }

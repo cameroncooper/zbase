@@ -7430,9 +7430,7 @@ impl AppWindow {
 
     /// Settings › Check key: tries the saved key on a free call, off the UI thread.
     pub(crate) fn check_catch_up_key(&mut self, cx: &mut Context<Self>) {
-        let transport = Arc::new(crate::catch_up::http::ReqwestTransport::new(
-            Duration::from_secs(20),
-        ));
+        let transport = crate::catch_up::service::key_check_transport();
         let settings = &mut self.models.settings.catch_up;
         let was_saved = settings.key_saved;
         self.catch_up_keys.start_check(settings, transport);

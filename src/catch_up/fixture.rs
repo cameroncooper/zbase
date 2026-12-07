@@ -1,6 +1,6 @@
 //! A summarizer that never touches the network: it answers tests and the demo
 //! app with a canned summary, or with a chosen failure, so screenshots and
-//! tests never send anything anywhere (F7, M6). Chosen only when the demo
+//! tests never send anything anywhere. Chosen only when the demo
 //! backend is in use (see `service::summarizer_for_this_run`).
 use std::time::Duration;
 

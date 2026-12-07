@@ -1,4 +1,4 @@
-//! The summary as rows of plain text (F6): one row per bullet, nothing in it
+//! The summary as rows of plain text: one row per bullet, nothing in it
 //! clickable, always under the label that says who wrote it and that it may be
 //! wrong. Zbase has no screen tests, so this pure function is what the tests
 //! hold to; the panel draws exactly these rows.
@@ -18,6 +18,10 @@ pub fn summary_label(service_name: &str) -> String {
     format!("Summary by {service_name}. It may be wrong.")
 }
 
+/// The most lines the panel draws: the summary asks for three to six, so a
+/// runaway or steered answer cannot fill the panel.
+const MAX_ROWS: usize = 12;
+
 pub fn render_summary(summary: &Summary) -> SummaryView {
     let rows = summary
         .text
@@ -33,6 +37,7 @@ pub fn render_summary(summary: &Summary) -> SummaryView {
                 .trim();
             vec![MessageFragment::Text(line.to_string())]
         })
+        .take(MAX_ROWS)
         .collect();
     SummaryView {
         label: summary_label(&summary.service_name),
@@ -91,5 +96,11 @@ mod tests {
         let text = row_texts(&view);
         assert!(text[0].contains("https://example.test/pay"));
         assert!(text[1].contains("@alice"));
+    }
+
+    #[test]
+    fn a_runaway_answer_draws_at_most_twelve_lines() {
+        let text = (0..40).map(|n| format!("- line {n}\n")).collect::<String>();
+        assert_eq!(render_summary(&summary(&text)).rows.len(), MAX_ROWS);
     }
 }

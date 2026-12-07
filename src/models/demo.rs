@@ -1009,7 +1009,7 @@ fn design_messages() -> Vec<MessageRecord> {
 /// The catch-up point the Spanish scene uses: every Spanish line is after it.
 pub(crate) const DEMO_SPANISH_POINT: &str = "3100";
 
-/// Fictional Spanish lines for the `catch-up-spanish` scene (S22). Read only
+/// Fictional Spanish lines for the `catch-up-spanish` scene. Read only
 /// by the demo's catch-up span in that scene, never shown in the timeline.
 pub(crate) fn demo_spanish_catch_up_messages() -> Vec<MessageRecord> {
     use Part::*;

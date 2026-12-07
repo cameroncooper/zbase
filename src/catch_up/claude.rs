@@ -18,7 +18,7 @@ const ANTHROPIC_VERSION: &str = "2026-10-21";
 const MODEL: &str = "claude-opus-5-5";
 /// Thinking and the answer share this cap on this model (thinking cannot be
 /// turned off), so it leaves room for both. The request carries only the
-/// fields the refusal tests allow (F3), so effort stays at its default.
+/// fields the refusal tests allow, so effort stays at its default.
 const MAX_TOKENS: u32 = 16_000;
 
 /// The instructions travel as the system prompt; the user turn holds nothing
@@ -129,9 +129,9 @@ fn error_from_status(status: u16, body: &[u8]) -> SummarizeError {
 }
 
 /// Reads a 200 reply. Anything but a finished, non-empty text answer is a
-/// failure, never shown as a summary (E5).
+/// failure, never shown as a summary.
 fn summary_from_reply(body: &[u8], service_name: &str) -> Result<Summary, SummarizeError> {
-    // A reply that does not read as a finished answer is "incomplete" (S6b).
+    // A reply that does not read as a finished answer is "incomplete".
     let value: Value = serde_json::from_slice(body).map_err(|_| SummarizeError::CutShort)?;
     match value["stop_reason"].as_str().unwrap_or_default() {
         "refusal" => return Err(SummarizeError::Declined),

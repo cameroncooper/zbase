@@ -26,11 +26,47 @@ pub fn check_key(transport: Arc<dyn HttpTransport>, key: &ApiKey) -> Result<(), 
     summarizer(transport).check_key(key)
 }
 
+/// The connection Check key uses. A demo run on the fictional workspace (not
+/// switched to `live`) and a test build never reach the network: the
+/// fictional key is "accepted" offline.
+pub fn key_check_transport() -> Arc<dyn HttpTransport> {
+    #[cfg(test)]
+    return Arc::new(OfflineKeyCheck);
+    #[cfg(not(test))]
+    {
+        #[cfg(feature = "demo-fixtures")]
+        if demo_backend_in_use() && !demo_live() {
+            return Arc::new(OfflineKeyCheck);
+        }
+        Arc::new(ReqwestTransport::new(KEY_CHECK_TIMEOUT))
+    }
+}
+
+#[cfg(not(test))]
+const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Answers every request with an empty success, without any network.
+#[cfg(any(test, feature = "demo-fixtures"))]
+struct OfflineKeyCheck;
+
+#[cfg(any(test, feature = "demo-fixtures"))]
+impl HttpTransport for OfflineKeyCheck {
+    fn send(
+        &self,
+        _request: super::http::HttpRequest,
+    ) -> Result<super::http::HttpResponse, super::http::TransportError> {
+        Ok(super::http::HttpResponse {
+            status: 200,
+            body: b"{}".to_vec(),
+        })
+    }
+}
+
 /// The summarizer this run of the app uses. Only a run against the demo
 /// backend (both demo switches set, the same test the router uses) gets the
 /// fixture, and only there does `ZBASE_DEMO_CATCH_UP=live` reach the real
 /// service; a demo build run against real Keybase always gets the real one
-/// (F7, challenge finding 4).
+///.
 pub fn summarizer_for_this_run() -> Box<dyn Summarizer> {
     // A test build never reaches the real service, whatever key a test saves.
     #[cfg(test)]

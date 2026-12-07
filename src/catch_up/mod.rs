@@ -21,7 +21,7 @@ pub mod service;
 pub mod settings;
 pub mod summarizer;
 
-// Written from the contract before any code existed (the `red-team-review`
-// and `spec-and-tickets` rules); the builder may add tests but not weaken these.
+// What must be refused and must never happen, written before any of the
+// feature's code existed; later work may add tests here but not weaken these.
 #[cfg(test)]
 mod refusal_tests;
