@@ -16,3 +16,12 @@ All captures use this branch with a temporary data directory and the backend ski
 | `settings-no-key-light.jpg` | Open Preferences from the no-key panel, light | Settings opened at the Catch-up summaries section, no key saved |
 
 `real-summary-light.jpg` was taken before the summary was asked for in plain text, which is why `-dark` still shows its code marks there.
+
+## This version (Claude Code on your computer)
+
+Taken 7 December 2026 on the same fictional messages, with `ZBASE_DEMO_CATCH_UP=live` and the person's own Claude Code 2.1.337, signed in with a Claude plan. No key was used. The pictures above that mention a key show the earlier version.
+
+| File | Scene | What it shows |
+|---|---|---|
+| `m5-confirm-light.jpg` | `catch-up-confirm`, light, live | The question before the first send: how many messages from how many people since when, sent to Claude through Claude Code on this computer, under your own Claude account, its terms and its privacy settings |
+| `m5-real-summary-light.jpg` | `catch-up`, light, live | The three missed messages summarized by the person's own Claude Code, plain text, the request addressed to the reader first, labelled "Summary by Claude Code. It may be wrong." |
