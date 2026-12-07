@@ -1,6 +1,7 @@
 //! Exercise the migrated platform, Kit Root, wheel dispatch and our custom input
 //! against both selectable GPUI engines. No backend service or user data is used.
 use super::input::TextField;
+use crate::app::shortcuts::command_keys;
 use gpui_kit::test::{TestSupportExt, TestWindowExt};
 use gpui_kit::{
     AppContext, Context, Entity, Focusable, InputEvent, InteractiveElement, IntoElement,
@@ -901,7 +902,7 @@ fn text_context_menu_preserves_selection_and_reuses_clipboard_edits(cx: &mut Tes
     cx.update_window(window, |_, window, cx| {
         use gpui_kit::test::ClickOptions;
         window.render_frame(cx);
-        window.press("cmd-a", cx);
+        window.press(&command_keys("cmd-a"), cx);
         let input = view.read(cx).0.clone();
         let selected = input.read(cx).selected_range();
         let press = ClickOptions::new()
@@ -953,7 +954,7 @@ fn text_context_menu_preserves_selection_and_reuses_clipboard_edits(cx: &mut Tes
     cx.update_window(window, |_, window, cx| {
         let input = view.read(cx).0.clone();
         assert_eq!(input.read(cx).text(), "hello 🦀界");
-        window.press("cmd-z", cx);
+        window.press(&command_keys("cmd-z"), cx);
         assert_eq!(input.read(cx).text(), "");
     })
     .unwrap();
@@ -1022,7 +1023,7 @@ fn message_context_menu_keeps_selection_through_focus_and_copies_links(cx: &mut 
             .with_button(gpui_kit::MouseButton::Right)
             .with_offset(point(px(4.), px(4.)));
         window.render_frame(cx);
-        window.press("cmd-a", cx);
+        window.press(&command_keys("cmd-a"), cx);
         window.click_with_options("selectable-text", press, cx);
         assert!(
             !view.read(cx).0.focus_handle(cx).is_focused(window),
