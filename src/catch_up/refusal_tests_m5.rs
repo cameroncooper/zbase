@@ -3769,8 +3769,9 @@ fn m5_20_quit_ends_every_running_group_at_once_and_empties_the_folder() {
     crate::catch_up::runner::end_runs_under(&tmp);
     assert!(process_gone(&pid), "the program survived");
     assert!(process_gone(&child), "its child survived");
-    assert!(folder_is_empty_or_absent(folder.path()));
+    // The folder is emptied once the program has been reaped.
     let _ = runner.join().unwrap();
+    assert!(folder_is_empty_or_absent(folder.path()));
 }
 
 #[cfg(unix)]
@@ -3900,6 +3901,14 @@ fn m5_24_the_run_folder_is_under_the_persons_own_temporary_folder() {
     assert!(own.is_absolute());
     assert_ne!(own, PathBuf::from("/tmp"));
     assert_ne!(own, PathBuf::from("/private/tmp"));
+    // The system's own per-user folder: a real folder of the person's, that
+    // nobody else can write to, under the per-user area.
+    assert!(crate::catch_up::runner::is_own_real_folder(&own));
+    let text = own.to_string_lossy().into_owned();
+    assert!(
+        text.starts_with("/var/folders/") || text.starts_with("/private/var/folders/"),
+        "{text}"
+    );
 }
 
 #[test]
@@ -4030,6 +4039,11 @@ fn m5_11b_the_other_cloud_and_foundry_sign_in_names_count_too() {
         "CLAUDE_CODE_USE_MANTLE",
         "ANTHROPIC_FOUNDRY_API_KEY",
         "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+        "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+        "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+        "ANTHROPIC_AWS_API_KEY",
+        "AWS_BEARER_TOKEN_BEDROCK",
+        "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
     ] {
         let base = scratch("m5-11b");
         let runner = FakeRunner::new();
@@ -4078,4 +4092,77 @@ fn m5_31_a_base_that_is_a_link_is_refused() {
     std::os::unix::fs::symlink(&real, &link).unwrap();
     assert!(acquire_run_folder(&link, &not_cancelled(), far()).is_err());
     assert!(acquire_run_folder(&real, &not_cancelled(), far()).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn m5_32_a_link_with_a_trailing_slash_is_still_a_link() {
+    use crate::catch_up::runner::is_own_real_folder;
+    let base = scratch("m5-32");
+    let real = base.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let with_slash = PathBuf::from(format!("{}/", link.display()));
+    assert!(!is_own_real_folder(&with_slash));
+    assert!(acquire_run_folder(&with_slash, &not_cancelled(), far()).is_err());
+    // The real folder with a trailing slash is fine.
+    let real_slash = PathBuf::from(format!("{}/", real.display()));
+    assert!(is_own_real_folder(&real_slash));
+}
+
+#[cfg(unix)]
+#[test]
+fn m5_32_a_base_others_can_write_to_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+    let base = scratch("m5-32-perm");
+    let open = base.join("open");
+    std::fs::create_dir_all(&open).unwrap();
+    for mode in [0o777, 0o772, 0o727] {
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(mode)).unwrap();
+        assert!(
+            acquire_run_folder(&open, &not_cancelled(), far()).is_err(),
+            "{mode:o}"
+        );
+    }
+    std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(acquire_run_folder(&open, &not_cancelled(), far()).is_ok());
+}
+
+#[test]
+fn m5_33_two_thousand_characters_are_shown_and_two_thousand_and_one_are_refused() {
+    for (length, shown) in [(2000usize, true), (2001, false)] {
+        let base = scratch("m5-33");
+        let text = format!("- {}", "x".repeat(length - 2));
+        assert_eq!(text.chars().count(), length);
+        let runner = FakeRunner::with_summary(cc_result(&text));
+        let result = summarizer_with(&runner, &base)
+            .summarize(&request_for(simple_span()), &not_cancelled());
+        assert_eq!(result.is_ok(), shown, "{length} characters");
+    }
+}
+
+#[test]
+fn m5_34_a_failed_run_with_a_sign_in_zbase_cannot_use_says_so_in_its_own_words() {
+    let base = scratch("m5-34");
+    let runner = FakeRunner::with_summary(cc_json(
+        Some(1),
+        json!({"type": "result", "subtype": "error_during_execution", "is_error": true}),
+    ));
+    runner.set_auth(signed_out_reply());
+    let as_runner: Arc<dyn ProcessRunner> = runner.clone();
+    let summarizer =
+        ClaudeCodeSummarizer::new(fake_program(&base), as_runner, planted_surroundings(&base));
+    let result = summarizer.summarize(&request_for(simple_span()), &not_cancelled());
+    assert_eq!(result.unwrap_err(), SummarizeError::NotSignedIn);
+    assert_eq!(
+        summarizer.last_sign_in_finding(),
+        Some(AssistantStatus::UnsupportedSignIn)
+    );
+    let words = crate::catch_up::summarizer::unsupported_sign_in_words("Claude Code");
+    assert_eq!(
+        words,
+        "Claude Code is signed in a way Zbase can't use yet. In Terminal, type claude and use /login with your Claude plan or API key so Zbase can use it."
+    );
+    assert!(!words.contains("isn't signed in"));
 }

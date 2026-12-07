@@ -361,7 +361,7 @@ pub(crate) fn assistant_status_words(status: Option<AssistantStatus>) -> String 
             format!("{SERVICE_NAME} needs updating. Update it, then click Look again.")
         }
         Some(AssistantStatus::UnsupportedSignIn) => {
-            format!("{SERVICE_NAME} is signed in a way Zbase can't use yet")
+            crate::catch_up::service::unsupported_sign_in_words(SERVICE_NAME)
         }
         Some(AssistantStatus::CouldNotCheck) => format!("Couldn't check {SERVICE_NAME}"),
     }
@@ -380,7 +380,7 @@ fn catch_up_rows(
     let mut rows = vec![setting_row(
         "Summarize what I missed",
         format!(
-            "Adds a Catch me up button to conversations. When you ask, the messages you missed are sent to {ASSISTANT_NAME}, through {SERVICE_NAME} on this computer, under your own {ASSISTANT_NAME} account, its terms and its privacy settings. Off, nothing is run or sent."
+            "Adds a Catch me up button to conversations. When you ask, the messages you missed are sent to {ASSISTANT_NAME}, through {SERVICE_NAME} on this computer, under your own {ASSISTANT_NAME} account, its terms and its privacy settings. If {SERVICE_NAME} is signed in with an API key, each summary is billed to that account (at most $1 a run). Off, nothing is run or sent."
         ),
         toggle("preferences-catch-up", enabled, app, move |this, cx| {
             this.set_catch_up_enabled(!enabled, cx);

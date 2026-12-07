@@ -102,6 +102,14 @@ pub enum SummarizeError {
     CouldNotLoadMessages,
 }
 
+/// What the panel and Settings say when Claude Code is signed in in a way
+/// Zbase cannot use (a sign-in variable named in Zbase's own environment).
+pub fn unsupported_sign_in_words(service_name: &str) -> String {
+    format!(
+        "{service_name} is signed in a way Zbase can't use yet. In Terminal, type claude and use /login with your Claude plan or API key so Zbase can use it."
+    )
+}
+
 impl SummarizeError {
     /// The sentence the panel shows, with the service's name where it belongs.
     pub fn words(&self, service_name: &str) -> String {

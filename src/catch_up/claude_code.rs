@@ -124,7 +124,7 @@ const PROXY_NAMES: [&str; 6] = [
 /// Sign-in settings that, when set in Zbase's own environment, mean the person
 /// signs in a way Zbase does not pass on. Only the names are looked at; the
 /// values are never read.
-const SIGN_IN_VARIABLES: [&str; 9] = [
+const SIGN_IN_VARIABLES: [&str; 14] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -134,6 +134,11 @@ const SIGN_IN_VARIABLES: [&str; 9] = [
     "CLAUDE_CODE_USE_MANTLE",
     "ANTHROPIC_FOUNDRY_API_KEY",
     "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+    "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+    "ANTHROPIC_AWS_API_KEY",
+    "AWS_BEARER_TOKEN_BEDROCK",
+    "CLAUDE_CODE_OAUTH_REFRESH_TOKEN",
 ];
 
 /// What Zbase itself sees, injected so tests can plant values.
@@ -720,6 +725,8 @@ pub struct ClaudeCodeSummarizer {
     runner: Arc<dyn ProcessRunner>,
     surroundings: Surroundings,
     lock: RunLock,
+    /// What the last sign-in check after a failed run found.
+    finding: Mutex<Option<AssistantStatus>>,
 }
 
 impl ClaudeCodeSummarizer {
@@ -744,7 +751,16 @@ impl ClaudeCodeSummarizer {
             runner,
             surroundings,
             lock,
+            finding: Mutex::new(None),
         }
+    }
+
+    /// What the sign-in check after the last failed run found, if one ran.
+    pub fn last_sign_in_finding(&self) -> Option<AssistantStatus> {
+        *self
+            .finding
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// The run itself, with the turn held and the folder prepared.
@@ -789,6 +805,10 @@ impl ClaudeCodeSummarizer {
             deadline,
         );
         empty_run_folder(run_dir);
+        *self
+            .finding
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(status);
         if matches!(
             status,
             AssistantStatus::NotSignedIn | AssistantStatus::UnsupportedSignIn

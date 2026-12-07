@@ -567,6 +567,17 @@ impl AppWindow {
         crate::catch_up::runner::end_all_runs();
     }
 
+    /// The panel's words for a failure. A sign-in Zbase can't use is never
+    /// described as "not signed in".
+    fn catch_up_failure_words(&self, error: &SummarizeError, service: &str) -> String {
+        if matches!(error, SummarizeError::NotSignedIn)
+            && self.catch_up.assistant == Some(AssistantStatus::UnsupportedSignIn)
+        {
+            return crate::catch_up::service::unsupported_sign_in_words(service);
+        }
+        failure_words(error, service)
+    }
+
     /// The app is closing: a Claude Code run or look in progress is ended.
     pub(crate) fn catch_up_stop_for_quit(&self) {
         self.catch_up.cancel.store(true, Ordering::SeqCst);
@@ -613,9 +624,15 @@ impl AppWindow {
                 self.models.settings.catch_up.set_assistant_ready(false);
                 self.catch_up.assistant = None;
                 self.catch_up_stop_work();
-                // Not signed in, or signed in a way Zbase can't use: a fresh
-                // look says which, in Settings.
-                self.catch_up_detect();
+                // The check after the failed run said which it is: not
+                // signed in, or signed in a way Zbase can't use. Without that,
+                // a fresh look says.
+                match crate::catch_up::service::take_sign_in_finding() {
+                    Some(status @ AssistantStatus::UnsupportedSignIn) => {
+                        self.catch_up.assistant = Some(status);
+                    }
+                    _ => self.catch_up_detect(),
+                }
             }
             self.run_catch_up_step(conversation, step, true);
             changed = true;
@@ -918,7 +935,7 @@ impl AppWindow {
                     div()
                         .text_size(typography::label())
                         .text_color(rgb(danger()))
-                        .child(failure_words(&error, &service)),
+                        .child(self.catch_up_failure_words(&error, &service)),
                 )
                 .child(div().flex().child(if preferences {
                     secondary_button("catch-up-preferences", "Open Preferences").on_click(

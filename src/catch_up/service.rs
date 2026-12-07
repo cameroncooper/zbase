@@ -4,6 +4,16 @@
 use super::summarizer::Summarizer;
 
 pub use super::claude_code::{ASSISTANT_NAME, AssistantStatus, SERVICE_NAME};
+pub use super::summarizer::unsupported_sign_in_words;
+
+/// What the sign-in check after the last failed run found, taken once. None in
+/// a test build.
+pub fn take_sign_in_finding() -> Option<AssistantStatus> {
+    #[cfg(test)]
+    return None;
+    #[cfg(not(test))]
+    real::take_finding()
+}
 
 /// Where to get the assistant, for Settings when it is not installed.
 pub const INSTALL_URL: &str = "https://code.claude.com/docs/en/setup";
@@ -27,6 +37,15 @@ mod real {
     /// The program that passed the last check. A summary runs exactly this
     /// path, never a fresh lookup, so what was checked is what runs.
     static CHECKED_PROGRAM: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    static LAST_FINDING: Mutex<Option<AssistantStatus>> = Mutex::new(None);
+
+    pub fn take_finding() -> Option<AssistantStatus> {
+        LAST_FINDING
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take()
+    }
 
     fn set_checked_program(program: Option<PathBuf>) {
         *CHECKED_PROGRAM
@@ -79,13 +98,19 @@ mod real {
             let Some(program) = checked_program() else {
                 return Err(SummarizeError::NotInstalled);
             };
-            ClaudeCodeSummarizer::with_lock(
+            let summarizer = ClaudeCodeSummarizer::with_lock(
                 program,
                 Arc::clone(&self.runner),
                 Surroundings::current(),
                 process_run_lock(),
-            )
-            .summarize(request, cancel)
+            );
+            let result = summarizer.summarize(request, cancel);
+            if let Some(finding) = summarizer.last_sign_in_finding() {
+                *LAST_FINDING
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(finding);
+            }
+            result
         }
     }
 

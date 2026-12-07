@@ -92,9 +92,24 @@ pub fn end_all_runs_for_quit() {
     // As above: a test build never closes the whole process's register.
     #[cfg(not(test))]
     {
-        let mut register = register();
-        register.closing = true;
-        end_groups(&mut register, None);
+        {
+            let mut register = register();
+            register.closing = true;
+            end_groups(&mut register, None);
+        }
+        // A short, bounded wait for the ended programs to be reaped, so their
+        // folders are emptied before the app goes.
+        let give_up = Instant::now() + Duration::from_secs(1);
+        loop {
+            let mut register = register();
+            reap_ended(&mut register);
+            let left = register.groups.iter().any(|group| group.ended_by_zbase);
+            drop(register);
+            if !left || Instant::now() >= give_up {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 }
 
@@ -121,7 +136,21 @@ fn end_groups(register: &mut Register, only_under: Option<&Path>) {
         if only_under.is_none_or(|base| group.folder.starts_with(base)) {
             group.ended_by_zbase = true;
             signal_end(group.pid, &mut group.child);
+        }
+    }
+}
+
+/// Reaps every program that was ended by Zbase and has now exited, emptying
+/// its folder only after the reap, so nothing it wrote in between stays.
+fn reap_ended(register: &mut Register) {
+    let mut at = 0;
+    while at < register.groups.len() {
+        let group = &mut register.groups[at];
+        if group.ended_by_zbase && matches!(group.child.try_wait(), Ok(Some(_))) {
+            let group = register.groups.remove(at);
             empty_run_folder(&group.folder);
+        } else {
+            at += 1;
         }
     }
 }
@@ -138,8 +167,7 @@ enum Polled {
     Running,
     /// Reaped (and removed): its exit code and whether Zbase ended it.
     Exited(Option<i32>, bool),
-    /// Could not be asked (and removed, the program signalled on its own
-    /// only, never by group).
+    /// Could not be asked: left registered, never signalled.
     Failed,
 }
 
@@ -151,12 +179,19 @@ fn poll(pid: u32) -> Polled {
     match register.groups[at].child.try_wait() {
         Ok(Some(status)) => {
             let group = register.groups.remove(at);
+            if group.ended_by_zbase {
+                // Only now, with the program reaped, is its folder emptied.
+                empty_run_folder(&group.folder);
+            }
             Polled::Exited(status.code(), group.ended_by_zbase)
         }
         Ok(None) => Polled::Running,
         Err(_) => {
-            let mut group = register.groups.remove(at);
-            let _ = group.child.kill();
+            // Unknown whether it was reaped: nothing is signalled, and the
+            // entry (and the child) stay, so quit can still end it and the
+            // next start can try to reap it. Only the outcome is logged.
+            register.groups[at].abandoned = true;
+            tracing::info!(outcome = "try_wait_error", "catch_up.runner.poll");
             Polled::Failed
         }
     }
@@ -273,20 +308,30 @@ impl ProcessRunner for SystemRunner {
             // No console window.
             command.creation_flags(0x0800_0000);
         }
-        // Registered before anything else can end it, and refused if the app
-        // is already closing. Programs that have exited unnoticed are reaped.
-        let (pid, stdin, stdout) = {
+        // Refused if the app is already closing; started outside the lock and
+        // registered at once, and ended again if the app began closing in
+        // between. Programs left unreaped by an earlier run are reaped here.
+        {
             let mut register = register();
             if register.closing {
                 return Err(RunError::Cancelled);
             }
-            register
-                .groups
-                .retain_mut(|group| !group.abandoned || matches!(group.child.try_wait(), Ok(None)));
-            let mut child = command.spawn().map_err(|_| RunError::CouldNotStart)?;
-            let pid = child.id();
-            let stdin = child.stdin.take();
-            let stdout = child.stdout.take();
+            register.groups.retain_mut(|group| {
+                !group.abandoned || !matches!(group.child.try_wait(), Ok(Some(_)))
+            });
+        }
+        let mut child = command.spawn().map_err(|_| RunError::CouldNotStart)?;
+        let pid = child.id();
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take();
+        {
+            let mut register = register();
+            if register.closing {
+                signal_end(pid, &mut child);
+                drop(register);
+                let _ = child.wait();
+                return Err(RunError::Cancelled);
+            }
             register.groups.push(Registered {
                 pid,
                 folder: request.cwd.clone(),
@@ -294,8 +339,7 @@ impl ProcessRunner for SystemRunner {
                 ended_by_zbase: false,
                 abandoned: false,
             });
-            (pid, stdin, stdout)
-        };
+        }
 
         // The input is written on its own thread so a program that does not
         // read cannot hold this one up; a closed pipe is not an error here.
@@ -464,10 +508,34 @@ fn prepare_named_folder(base: &Path, name: &str) -> io::Result<PathBuf> {
 }
 
 /// Whether `path` is a real folder (not a link) that belongs to the person
-/// running Zbase.
+/// running Zbase and, on Unix, that no one else can write to. Trailing separators are
+/// dropped first: with one, the system follows a link.
 pub fn is_own_real_folder(path: &Path) -> bool {
-    fs::symlink_metadata(path)
-        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink() && is_ours(&meta))
+    let path = without_trailing_separators(path);
+    fs::symlink_metadata(&path).is_ok_and(|meta| {
+        meta.is_dir()
+            && !meta.file_type().is_symlink()
+            && is_ours(&meta)
+            && !others_can_write(&meta)
+    })
+}
+
+/// The same path with no trailing separator (`a/b/` becomes `a/b`).
+fn without_trailing_separators(path: &Path) -> PathBuf {
+    path.components().collect()
+}
+
+fn others_can_write(meta: &fs::Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o022 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 /// Whether the person running Zbase owns this (always true off Unix).
