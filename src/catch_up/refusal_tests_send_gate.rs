@@ -692,6 +692,54 @@ fn leaving_while_it_gathers_starts_nothing_even_with_dont_ask_saved() {
     assert_eq!(controller.counted_ids(&conv()).unwrap(), ids(&["11", "12"]));
 }
 
+/// Fail closed: as in a real build, a controller the window never told who is
+/// present, or told about another conversation, starts nothing and asks
+/// nothing, even with "Don't ask again" saved.
+#[test]
+fn presence_never_noted_or_for_another_conversation_is_refused() {
+    let settings = settings(true);
+    for noted in [None, Some(other())] {
+        let mut controller = CatchUpController::new("Claude");
+        controller.fail_closed_for_test();
+        if let Some(open) = &noted {
+            controller.note_presence(Some(open.clone()), true);
+        }
+        let Step::LoadSpan { attempt } = controller.click(&settings, &conv()) else {
+            panic!()
+        };
+        let step = controller.span_loaded(&settings, &conv(), attempt, Ok(span(two())));
+        assert!(matches!(step, Step::Nothing), "{noted:?}: {step:?}");
+        assert!(controller.counted_ids(&conv()).is_none());
+        assert!(matches!(controller.panel(&conv()), Panel::Hidden));
+        // The gate itself refuses too, whatever the caller built.
+        let mut controller = CatchUpController::new("Claude");
+        controller.fail_closed_for_test();
+        let set = Gathered {
+            attempt: 1,
+            request: SummaryRequest {
+                viewer_username: "robin".into(),
+                entries: vec![crate::catch_up::summarizer::TranscriptEntry {
+                    from: "alice".into(),
+                    time: String::new(),
+                    text: "hi".into(),
+                    attachments: Vec::new(),
+                    reply: false,
+                }],
+            },
+            times: vec![None],
+            ids: ids(&["11"]),
+            details: question(&self::settings(false))
+                .details(&conv())
+                .unwrap()
+                .clone(),
+            point: None,
+            begun_in_view: true,
+        };
+        let step = controller.dispatch_counted(&conv(), set, Basis::Recorded, false);
+        assert!(matches!(step, Step::Nothing), "{step:?}");
+    }
+}
+
 /// Gap 2: a double-click on a stale Send must not send the re-asked count
 /// before the person has seen it: a Send on a question on screen for less
 /// than half a second is ignored, not queued.

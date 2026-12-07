@@ -208,9 +208,6 @@ impl AppWindow {
             .then(|| self.models.conversation.summary.id.clone());
         let showing = self.models.navigation.right_pane == RightPaneMode::CatchUp;
         self.catch_up.controller.note_presence(open, showing);
-        self.catch_up
-            .controller
-            .set_send_after(crate::catch_up::controller::SEND_AFTER_ON_SCREEN);
     }
 
     fn catch_up_viewer(&self) -> String {

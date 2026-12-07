@@ -248,8 +248,19 @@ pub(crate) enum Basis {
 const CONFIRM_FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// How long a question must have been on screen before a Send on it counts
-/// (set by the window; a click that lands sooner is ignored, never queued).
+/// (a click that lands sooner is ignored, never queued).
 pub const SEND_AFTER_ON_SCREEN: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The wait a new controller starts with: the full half second in every real
+/// build; test builds start at none (older unit tests click at once) and opt
+/// in with `set_send_after`.
+fn initial_send_after(testing: bool) -> std::time::Duration {
+    if testing {
+        std::time::Duration::ZERO
+    } else {
+        SEND_AFTER_ON_SCREEN
+    }
+}
 
 #[derive(Clone, Debug)]
 enum State {
@@ -320,11 +331,13 @@ pub struct CatchUpController {
     /// The read point and range of a re-read, kept if it fails, so Try again
     /// re-reads the same range and compares with the same question.
     retry: HashMap<ConversationId, (Option<MessageId>, Reread)>,
-    /// What the window last said about the person; `None` only where nothing
-    /// tells the controller (unit tests), when presence is taken as given.
+    /// What the window last said about the person. Never noted means nobody
+    /// has said the person is there: the gate refuses (fail closed), except in
+    /// test builds, where the older unit tests drive the controller alone.
     presence: Option<Presence>,
-    /// How long a question must be on screen before Send counts (zero until
-    /// the window sets it).
+    /// Whether a never-noted presence counts as given (test builds only).
+    unnoted_is_present: bool,
+    /// How long a question must be on screen before Send counts.
     send_after: std::time::Duration,
     /// Added to the clock, so tests can move time without waiting.
     skew: std::time::Duration,
@@ -346,16 +359,24 @@ impl CatchUpController {
             tick_to_save: HashSet::new(),
             retry: HashMap::new(),
             presence: None,
-            send_after: std::time::Duration::ZERO,
+            unnoted_is_present: cfg!(test),
+            send_after: initial_send_after(cfg!(test)),
             skew: std::time::Duration::ZERO,
             next_attempt: 1,
         }
     }
 
-    /// The window sets how long a question must be on screen before Send
-    /// counts (`SEND_AFTER_ON_SCREEN`).
+    /// Tests that drive the controller alone opt down to no wait, or back up.
+    #[cfg(test)]
     pub fn set_send_after(&mut self, after: std::time::Duration) {
         self.send_after = after;
+    }
+
+    /// Makes a test controller behave as a real build does: presence that was
+    /// never noted is refused.
+    #[cfg(test)]
+    pub fn fail_closed_for_test(&mut self) {
+        self.unnoted_is_present = false;
     }
 
     /// The window tells the controller, before each decision, which
@@ -369,9 +390,12 @@ impl CatchUpController {
 
     /// Whether the person is looking at this conversation's panel right now.
     fn present(&self, conversation: &ConversationId) -> bool {
-        self.presence.as_ref().is_none_or(|presence| {
-            presence.panel_showing && presence.open.as_ref() == Some(conversation)
-        })
+        match &self.presence {
+            Some(presence) => {
+                presence.panel_showing && presence.open.as_ref() == Some(conversation)
+            }
+            None => self.unnoted_is_present,
+        }
     }
 
     /// The clock, which a test can move forward.
@@ -2066,6 +2090,15 @@ mod tests {
                 .collect();
             assert_eq!(texts, ["hi", "yo"], "{noted:?}");
         }
+    }
+
+    /// A real build waits half a second before a Send counts, with no setup
+    /// by the window; only test builds start at none.
+    #[test]
+    fn a_real_build_starts_with_the_half_second_wait() {
+        assert_eq!(initial_send_after(false), SEND_AFTER_ON_SCREEN);
+        assert_eq!(SEND_AFTER_ON_SCREEN, std::time::Duration::from_millis(500));
+        assert_eq!(initial_send_after(true), std::time::Duration::ZERO);
     }
 
     fn ask_since_last_read(
