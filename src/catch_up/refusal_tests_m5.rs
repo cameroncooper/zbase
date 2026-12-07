@@ -76,12 +76,15 @@ use crate::catch_up::{
     controller::{CatchUpController, LoadedSpan, Panel, SpanEntry, Step},
     render::{render_summary, summary_label},
     runner::{
-        MAX_OUTPUT_BYTES, ProcessRunner, RunError, RunOutput, RunRequest, SystemRunner,
-        acquire_run_folder, empty_run_folder, prepare_run_folder,
+        ProcessRunner, RunError, RunOutput, RunRequest, SystemRunner, empty_run_folder,
+        prepare_run_folder,
     },
     settings::{CatchUpSettings, catch_up_commands_available},
     summarizer::{SummarizeError, Summarizer, Summary, SummaryRequest, TranscriptEntry},
 };
+// Used only by the Unix-only process tests below.
+#[cfg(unix)]
+use crate::catch_up::runner::{MAX_OUTPUT_BYTES, acquire_run_folder};
 use crate::domain::{
     attachment::{AttachmentPreview, AttachmentSource, AttachmentSummary},
     ids::{ConversationId, MessageId, UserId},
