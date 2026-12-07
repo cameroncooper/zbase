@@ -103,6 +103,7 @@ const RUN_FOLDER_NAME: &str = "zbase-catch-up-run";
 
 /// E12: the environment settings that lock Claude Code down, with their values.
 const LOCKDOWN_ENV: &[(&str, &str)] = &[
+    ("CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS", "1"),
     ("CLAUDE_CODE_RESTRICTED", "1"),
     ("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1"),
     ("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1"),
@@ -1660,13 +1661,15 @@ fn e12_lockdown_flags_all_present() {
     )
     .expect("the setting is inline JSON");
     assert_eq!(settings["disableAllHooks"], Value::Bool(true), "hooks off");
-    for widening in [
-        "apiKeyHelper",
-        "env",
-        "hooks",
-        "permissions",
-        "enabledPlugins",
-    ] {
+    // A plugin list may appear only to turn plugins off: every entry false.
+    if let Some(plugins) = settings.get("enabledPlugins") {
+        let plugins = plugins.as_object().expect("a plugin list is an object");
+        assert!(
+            plugins.values().all(|on| *on == Value::Bool(false)),
+            "Zbase's setting may only turn plugins off: {plugins:?}"
+        );
+    }
+    for widening in ["apiKeyHelper", "env", "hooks", "permissions"] {
         assert!(
             settings.get(widening).is_none(),
             "Zbase's setting must not carry {widening}"
@@ -3288,7 +3291,14 @@ fn m5_12c_real_start_of_run_reports_no_tools_servers_commands_or_plugins() {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find(|event| event["type"] == "system" && event["subtype"] == "init")
         .expect("a system/init event at the start of the run");
-    for field in ["tools", "mcp_servers", "slash_commands", "plugins"] {
+    for field in [
+        "tools",
+        "mcp_servers",
+        "slash_commands",
+        "plugins",
+        "skills",
+        "agents",
+    ] {
         match init.get(field) {
             Some(Value::Array(items)) => {
                 assert!(items.is_empty(), "the run starts with {field}: {items:?}")

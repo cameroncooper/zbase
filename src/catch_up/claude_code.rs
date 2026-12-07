@@ -61,9 +61,18 @@ Plain text only: no Markdown, so no backticks, asterisks, headings or links. \
 No greetings, no filler, no preamble, nothing after the bullets. \
 If nothing of substance was said, say so in one bullet.";
 
+/// Zbase's own setting for every run: hooks off, and the plugins that ship
+/// inside Claude Code itself turned off, so a run starts with no plugins.
+const RUN_SETTINGS: &str = "{\"disableAllHooks\":true,\"enabledPlugins\":{\
+\"cc-plugin-agents-md@builtin\":false,\
+\"cc-plugin-privacy@builtin\":false,\
+\"cc-plugin-plugin-authoring@builtin\":false,\
+\"cc-plugin-verbs@builtin\":false}}";
+
 /// Environment settings that lock Claude Code down for every run.
-const LOCKDOWN_ENV: [(&str, &str); 11] = [
+const LOCKDOWN_ENV: [(&str, &str); 12] = [
     ("CLAUDE_CODE_RESTRICTED", "1"),
+    ("CLAUDE_AGENT_SDK_DISABLE_BUILTIN_AGENTS", "1"),
     ("CLAUDE_CODE_DISABLE_ATTACHMENTS", "1"),
     ("CLAUDE_CODE_DISABLE_FILE_MENTIONS", "1"),
     ("CLAUDE_CODE_SAFE_MODE", "1"),
@@ -585,7 +594,7 @@ pub fn summarize_command(program: &Path, s: &Surroundings, run_dir: &Path) -> Ru
             "--disable-slash-commands",
             "--no-session-persistence",
             "--settings",
-            "{\"disableAllHooks\":true}",
+            RUN_SETTINGS,
             "--system-prompt",
             INSTRUCTIONS,
         ]),
