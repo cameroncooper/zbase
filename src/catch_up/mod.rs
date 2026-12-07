@@ -23,6 +23,7 @@ pub mod runner;
 pub mod service;
 pub mod settings;
 pub mod summarizer;
+pub mod window;
 
 // What must be refused and must never happen, written before any of the
 // feature's code existed; later work may add tests here but not weaken these.
