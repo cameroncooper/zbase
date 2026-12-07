@@ -71,6 +71,10 @@ pub enum DemoScene {
     Profile,
     Preferences,
     PreferencesCatchUp,
+    /// Settings with Catch me up on and Claude Code not installed.
+    PreferencesCatchUpNotInstalled,
+    /// Settings with Catch me up on and Claude Code installed, not signed in.
+    PreferencesCatchUpNotSignedIn,
     QuickSwitcher,
     QuickSwitcherSearch,
     Search,
@@ -106,8 +110,8 @@ pub enum DemoScene {
     CatchUpLoading,
     /// Catch me up: the service could not be reached.
     CatchUpFailed,
-    /// Catch me up: on, but no key saved.
-    CatchUpNoKey,
+    /// Catch me up: Claude Code turns out to be signed out.
+    CatchUpNotSignedIn,
     /// Catch me up in the Alice DM after reading: the spans are offered.
     CatchUpCaughtUp,
     /// Catch me up on fictional Spanish lines in #design.
@@ -115,7 +119,7 @@ pub enum DemoScene {
 }
 
 impl DemoScene {
-    pub const ALL: [Self; 59] = [
+    pub const ALL: [Self; 61] = [
         Self::Chat,
         Self::ChatGrouped,
         Self::TeamDetails,
@@ -148,6 +152,8 @@ impl DemoScene {
         Self::Profile,
         Self::Preferences,
         Self::PreferencesCatchUp,
+        Self::PreferencesCatchUpNotInstalled,
+        Self::PreferencesCatchUpNotSignedIn,
         Self::QuickSwitcher,
         Self::QuickSwitcherSearch,
         Self::Search,
@@ -172,7 +178,7 @@ impl DemoScene {
         Self::CatchUpGathering,
         Self::CatchUpLoading,
         Self::CatchUpFailed,
-        Self::CatchUpNoKey,
+        Self::CatchUpNotSignedIn,
         Self::CatchUpCaughtUp,
         Self::CatchUpSpanish,
     ];
@@ -211,6 +217,8 @@ impl DemoScene {
             Self::Profile => "profile",
             Self::Preferences => "preferences",
             Self::PreferencesCatchUp => "preferences-catch-up",
+            Self::PreferencesCatchUpNotInstalled => "preferences-catch-up-not-installed",
+            Self::PreferencesCatchUpNotSignedIn => "preferences-catch-up-not-signed-in",
             Self::QuickSwitcher => "quick-switcher",
             Self::QuickSwitcherSearch => "quick-switcher-search",
             Self::Search => "search",
@@ -235,7 +243,7 @@ impl DemoScene {
             Self::CatchUpGathering => "catch-up-gathering",
             Self::CatchUpLoading => "catch-up-loading",
             Self::CatchUpFailed => "catch-up-failed",
-            Self::CatchUpNoKey => "catch-up-no-key",
+            Self::CatchUpNotSignedIn => "catch-up-not-signed-in",
             Self::CatchUpCaughtUp => "catch-up-caught-up",
             Self::CatchUpSpanish => "catch-up-spanish",
         }

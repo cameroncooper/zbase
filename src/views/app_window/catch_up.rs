@@ -3,7 +3,10 @@
 //! step asks before anything leaves; the summary is written on a background
 //! thread and drawn as plain text rows. The state machine itself is
 //! `catch_up::controller`; this file only feeds it and draws what it says.
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver, Sender},
+};
 
 use super::*;
 use crate::catch_up::controller::{
@@ -11,7 +14,7 @@ use crate::catch_up::controller::{
     Step, SummaryDetails,
 };
 use crate::catch_up::render::render_summary;
-use crate::catch_up::service::VENDOR_NAME;
+use crate::catch_up::service::{AssistantStatus, detect_assistant};
 use crate::catch_up::settings::catch_up_commands_available;
 use crate::catch_up::summarizer::{SummarizeError, Summarizer, Summary, SummaryRequest};
 use crate::domain::message::MessageFragment;
@@ -23,6 +26,8 @@ use gpui_kit::{SharedString, prelude::FluentBuilder};
 const RESEND_DELAY: Duration = Duration::from_secs(2);
 /// How often a request waiting on an earlier one checks again.
 const IN_FLIGHT_WAIT: Duration = Duration::from_secs(1);
+/// The window coming forward looks for Claude Code again at most this often.
+const DETECT_ON_ACTIVATION_EVERY: Duration = Duration::from_secs(30);
 
 type Finished = (ConversationId, u64, Result<Summary, SummarizeError>);
 
@@ -39,9 +44,24 @@ pub(super) struct CatchUpUi {
     dont_ask_again: bool,
     /// The conversation open at the last tick, to notice leaving it.
     open_conversation: Option<ConversationId>,
-    /// Conversations with a request still on its thread. A request cannot be
-    /// called back, so a new one waits until the old answer is in.
+    /// Conversations with a request still on its thread. A new request for the
+    /// same conversation waits until the old answer is in.
     in_flight: HashSet<ConversationId>,
+    /// Set when the feature is turned off, so a run in progress is ended.
+    /// Replaced by a fresh flag then, so later runs are not born cancelled.
+    cancel: Arc<AtomicBool>,
+    /// What the latest look for Claude Code found; `None` before the first.
+    pub(super) assistant: Option<AssistantStatus>,
+    /// A look for Claude Code is running (off the window's thread).
+    detecting: bool,
+    /// Look again was asked for while a look was running.
+    detect_again: bool,
+    last_detect: Option<Instant>,
+    detect_tx: Sender<AssistantStatus>,
+    detect_rx: Receiver<AssistantStatus>,
+    /// Demo scenes fix the assistant's state, so no look overrides it.
+    #[cfg(any(test, feature = "demo-fixtures"))]
+    demo_pinned: bool,
     /// Demo scenes that show "Summarizing…" or a failure hold every send, so
     /// the state stays on screen and nothing is asked of any summarizer.
     #[cfg(any(test, feature = "demo-fixtures"))]
@@ -60,6 +80,7 @@ impl CatchUpUi {
         let summarizer: Arc<dyn Summarizer> =
             Arc::from(crate::catch_up::service::summarizer_for_this_run());
         let (finished_tx, finished_rx) = mpsc::channel();
+        let (detect_tx, detect_rx) = mpsc::channel();
         Self {
             controller: CatchUpController::new(summarizer.service_name()),
             summarizer,
@@ -70,6 +91,15 @@ impl CatchUpUi {
             dont_ask_again: false,
             open_conversation: None,
             in_flight: HashSet::new(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            assistant: None,
+            detecting: false,
+            detect_again: false,
+            last_detect: None,
+            detect_tx,
+            detect_rx,
+            #[cfg(any(test, feature = "demo-fixtures"))]
+            demo_pinned: false,
             #[cfg(any(test, feature = "demo-fixtures"))]
             demo_hold_sends: false,
         }
@@ -127,8 +157,8 @@ pub(crate) fn catch_up_subtitle(details: &SummaryDetails) -> String {
     )
 }
 
-/// "Send 42 messages from 5 people (since Dec 5, 4:10 PM) to Claude? Only
-/// you see the summary."
+/// "Send 42 messages from 5 people (since Dec 5, 4:10 PM) to Claude, through
+/// Claude Code on this computer? Only you see the summary."
 pub(crate) fn confirm_words(details: &SummaryDetails, service_name: &str) -> String {
     let about = if details.approximate { "about " } else { "" };
     let since = details
@@ -137,7 +167,7 @@ pub(crate) fn confirm_words(details: &SummaryDetails, service_name: &str) -> Str
         .map(|since| format!(" (since {since})"))
         .unwrap_or_default();
     format!(
-        "Send {about}{} from {}{since} to {service_name}? Only you see the summary.",
+        "Send {about}{} from {}{since} to Claude, through {service_name} on this computer? Only you see the summary.",
         plural(details.covered, "message", "messages"),
         plural(details.people, "person", "people"),
     )
@@ -154,19 +184,16 @@ pub(crate) fn cap_words(details: &SummaryDetails) -> Option<String> {
     })
 }
 
-/// The failure sentence; the account's issuer is named for credit.
+/// The failure sentence.
 pub(crate) fn failure_words(error: &SummarizeError, service_name: &str) -> String {
-    match error {
-        SummarizeError::OutOfCredit => format!("Your {VENDOR_NAME} account is out of credit."),
-        other => other.words(service_name),
-    }
+    error.words(service_name)
 }
 
-/// Failures that Preferences fixes, not trying again.
+/// Failures that Preferences fixes (where Look again is), not trying again.
 fn failure_needs_preferences(error: &SummarizeError) -> bool {
     matches!(
         error,
-        SummarizeError::NoKey | SummarizeError::KeyNotAccepted | SummarizeError::OutOfCredit
+        SummarizeError::NotInstalled | SummarizeError::NotSignedIn
     )
 }
 
@@ -232,26 +259,9 @@ impl AppWindow {
     }
 
     /// Starts (or shows) the summary for the open conversation.
-    /// With no key on record, reads the store before saying "No key saved": a
-    /// key kept when the settings file was reset is found and the record
-    /// corrected, so the panel and Settings agree. The store is read at most
-    /// once until the next Paste, Check, Remove or switch-on, so a
-    /// refused Keychain prompt never comes back on each click. With a key on
-    /// record nothing is read here; the request reads it.
-    fn sync_catch_up_key_record(&mut self) {
-        let settings = &mut self.models.settings.catch_up;
-        if !settings.enabled || settings.key_saved {
-            return;
-        }
-        if self.catch_up_keys.refresh_hint(settings) {
-            self.persist_settings();
-        }
-    }
-
     fn catch_up_start(&mut self, cx: &mut Context<Self>) {
         let conversation = self.models.conversation.summary.id.clone();
         self.catch_up.dont_ask_again = false;
-        self.sync_catch_up_key_record();
         let step = self
             .catch_up
             .controller
@@ -389,8 +399,8 @@ impl AppWindow {
         self.run_catch_up_step(conversation, step, false);
     }
 
-    /// The only place a summary request leaves: on its own thread, with the
-    /// key read from the store now and dropped when the request is made.
+    /// The only place a summary request leaves: on its own thread, handed to
+    /// the assistant on this computer.
     fn send_catch_up(
         &mut self,
         conversation: ConversationId,
@@ -401,16 +411,16 @@ impl AppWindow {
         if !settings.enabled || !self.catch_up.controller.is_loading(&conversation, attempt) {
             return;
         }
-        // The key went away while this waited (found missing by another
-        // request): say so rather than leave it summarizing.
-        if !settings.key_saved {
+        // Claude Code was found signed out while this waited (by another
+        // request or a look): nothing is run.
+        if !settings.assistant_ready {
             let step = self.catch_up.controller.finished(
                 settings,
                 &conversation,
                 attempt,
-                Err(SummarizeError::NoKey),
+                Err(SummarizeError::NotSignedIn),
             );
-            self.run_catch_up_step(conversation, step, true);
+            self.run_catch_up_step(conversation, step, false);
             return;
         }
         #[cfg(any(test, feature = "demo-fixtures"))]
@@ -426,36 +436,9 @@ impl AppWindow {
             });
             return;
         }
-        let key = match self.catch_up_keys.load_key() {
-            Ok(Some(key)) => key,
-            Ok(None) => {
-                let step = self.catch_up.controller.finished(
-                    settings,
-                    &conversation,
-                    attempt,
-                    Err(SummarizeError::NoKey),
-                );
-                self.run_catch_up_step(conversation, step, true);
-                // The key was removed outside Zbase: Settings says so too.
-                if self
-                    .catch_up_keys
-                    .note_missing(&mut self.models.settings.catch_up)
-                {
-                    self.persist_settings();
-                }
-                return;
-            }
-            Err(error) => {
-                let step =
-                    self.catch_up
-                        .controller
-                        .finished(settings, &conversation, attempt, Err(error));
-                self.run_catch_up_step(conversation, step, true);
-                return;
-            }
-        };
         let summarizer = Arc::clone(&self.catch_up.summarizer);
         let sender = self.catch_up.finished_tx.clone();
+        let cancel = Arc::clone(&self.catch_up.cancel);
         let thread_conversation = conversation.clone();
         let spawned = std::thread::Builder::new()
             .name("catch-up-summary".into())
@@ -463,10 +446,9 @@ impl AppWindow {
                 // A panic still answers, so the panel never stays on
                 // "Summarizing…" with every later click refused.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    summarizer.summarize(&request, &key)
+                    summarizer.summarize(&request, &cancel)
                 }))
                 .unwrap_or(Err(SummarizeError::Other));
-                drop(key);
                 let _ = sender.send((thread_conversation, attempt, result));
             });
         if spawned.is_ok() {
@@ -482,6 +464,92 @@ impl AppWindow {
         }
     }
 
+    /// Looks for Claude Code on this computer and asks whether it is signed
+    /// in, on a thread of its own. One look at a time: asked again while one
+    /// runs, it looks once more when that one ends.
+    pub(crate) fn catch_up_detect(&mut self) {
+        if !self.models.settings.catch_up.enabled {
+            return;
+        }
+        #[cfg(any(test, feature = "demo-fixtures"))]
+        if self.catch_up.demo_pinned {
+            return;
+        }
+        if self.catch_up.detecting {
+            self.catch_up.detect_again = true;
+            return;
+        }
+        self.catch_up.detecting = true;
+        self.catch_up.detect_again = false;
+        self.catch_up.last_detect = Some(Instant::now());
+        let sender = self.catch_up.detect_tx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("catch-up-detect".into())
+            .spawn(move || {
+                let status = std::panic::catch_unwind(detect_assistant)
+                    .unwrap_or(AssistantStatus::CouldNotCheck);
+                let _ = sender.send(status);
+            });
+        if spawned.is_err() {
+            self.catch_up.detecting = false;
+            self.catch_up.assistant = Some(AssistantStatus::CouldNotCheck);
+        }
+    }
+
+    /// The window came forward: look again if Claude Code was not found ready
+    /// last time (the person may have just signed in), at most every 30 s.
+    pub(crate) fn catch_up_detect_on_activation(&mut self) {
+        let ui = &self.catch_up;
+        if !self.models.settings.catch_up.enabled
+            || ui.detecting
+            || ui.assistant == Some(AssistantStatus::Ready)
+            || ui
+                .last_detect
+                .is_some_and(|at| at.elapsed() < DETECT_ON_ACTIVATION_EVERY)
+        {
+            return;
+        }
+        self.catch_up_detect();
+    }
+
+    /// Takes in what a look found. Returns whether anything changed.
+    pub(super) fn drain_catch_up_detection(&mut self, cx: &mut Context<Self>) -> bool {
+        let mut changed = false;
+        while let Ok(status) = self.catch_up.detect_rx.try_recv() {
+            self.catch_up.detecting = false;
+            changed = true;
+            #[cfg(any(test, feature = "demo-fixtures"))]
+            if self.catch_up.demo_pinned {
+                continue;
+            }
+            if !self.models.settings.catch_up.enabled {
+                continue;
+            }
+            self.catch_up.assistant = Some(status);
+            let was_ready = self.models.settings.catch_up.assistant_ready;
+            let ready = status == AssistantStatus::Ready;
+            self.models.settings.catch_up.set_assistant_ready(ready);
+            if was_ready && !ready {
+                self.catch_up_settings_changed(cx);
+            }
+            if self.catch_up.detect_again {
+                self.catch_up_detect();
+            }
+        }
+        changed
+    }
+
+    /// Settings › Look again.
+    pub(crate) fn catch_up_look_again(&mut self, cx: &mut Context<Self>) {
+        self.catch_up_detect();
+        self.refresh(cx);
+    }
+
+    /// Whether a look for Claude Code is running, for Settings.
+    pub(crate) fn catch_up_detecting(&self) -> bool {
+        self.catch_up.detecting || self.catch_up.assistant.is_none()
+    }
+
     /// Every tick: finished summaries, resends whose pause is over, and
     /// leaving a conversation. Returns whether anything changed.
     pub(super) fn drain_catch_up(&mut self) -> bool {
@@ -495,12 +563,20 @@ impl AppWindow {
         }
         while let Ok((conversation, attempt, result)) = self.catch_up.finished_rx.try_recv() {
             self.catch_up.in_flight.remove(&conversation);
+            let signed_out = matches!(result, Err(SummarizeError::NotSignedIn));
             let step = self.catch_up.controller.finished(
                 &self.models.settings.catch_up,
                 &conversation,
                 attempt,
                 result,
             );
+            if signed_out {
+                // Signed out since the last look: the failure is on the panel
+                // now, and the record follows, so the control is gone once
+                // the person leaves it.
+                self.models.settings.catch_up.set_assistant_ready(false);
+                self.catch_up.assistant = Some(AssistantStatus::NotSignedIn);
+            }
             self.run_catch_up_step(conversation, step, true);
             changed = true;
         }
@@ -526,25 +602,32 @@ impl AppWindow {
         changed
     }
 
-    /// The feature turned off or the key removed: everything in progress
-    /// stops, pending resends are dropped, late results are discarded by the
-    /// controller, and the panel closes.
+    /// The feature turned off or Claude Code no longer found signed in:
+    /// everything in progress stops (a running Claude Code is ended), pending
+    /// resends are dropped, late results are discarded by the controller, and
+    /// the panel closes.
     pub(super) fn catch_up_settings_changed(&mut self, cx: &mut Context<Self>) {
         let settings = &self.models.settings.catch_up;
         let CatchUpUi {
             controller,
             resends,
             approximate,
+            cancel,
+            assistant,
             ..
         } = &mut self.catch_up;
         controller.settings_changed(settings);
         resends.retain(|resend| controller.is_loading(&resend.conversation, resend.attempt));
         if !settings.enabled {
             approximate.clear();
+            // Ends a run in progress; later runs get a fresh flag.
+            cancel.store(true, Ordering::SeqCst);
+            *cancel = Arc::new(AtomicBool::new(false));
+            *assistant = None;
         }
-        // Off or key removed: the panel is gone. A kept summary stays
+        // Off or not signed in: the panel is gone. A kept summary stays
         // in memory and shows again if the person opens the panel.
-        if (!settings.enabled || !settings.key_saved)
+        if (!settings.enabled || !settings.assistant_ready)
             && self.models.navigation.right_pane == RightPaneMode::CatchUp
         {
             self.close_right_pane_state(cx);
@@ -578,7 +661,6 @@ impl AppWindow {
     fn catch_up_try_again(&mut self, cx: &mut Context<Self>) {
         let conversation = self.models.conversation.summary.id.clone();
         self.catch_up.dont_ask_again = false;
-        self.sync_catch_up_key_record();
         let step = self
             .catch_up
             .controller
@@ -889,7 +971,7 @@ impl AppWindow {
                     background.timer(Duration::from_millis(200)).await;
                     let alive = this.update(&mut async_app, |this, cx| {
                         let mut changed = this.drain_catch_up();
-                        changed |= this.catch_up_keys.drain();
+                        changed |= this.drain_catch_up_detection(cx);
                         if changed {
                             this.refresh(cx);
                         }
@@ -901,6 +983,16 @@ impl AppWindow {
             }
         })
         .detach();
+    }
+
+    /// Fixes what the demo shows of Claude Code, so no look overrides it.
+    pub(super) fn pin_demo_assistant(&mut self, status: AssistantStatus) {
+        self.catch_up.demo_pinned = true;
+        self.catch_up.assistant = Some(status);
+        self.models
+            .settings
+            .catch_up
+            .set_assistant_ready(status == AssistantStatus::Ready);
     }
 
     /// Puts a Catch me up scene on screen. The demo's events never arrive in
@@ -915,9 +1007,10 @@ impl AppWindow {
         use crate::app::demo::DemoScene;
         use crate::state::state::CatchUpPoint;
         let conversation = self.models.conversation.summary.id.clone();
-        // With `ZBASE_DEMO_CATCH_UP=live` the store starts empty, so the key
-        // row says "No key saved" until a key is pasted in Preferences.
-        let key_saved = matches!(self.catch_up_keys.load_key(), Ok(Some(_)));
+        // Claude Code is shown ready, with nothing run. With
+        // `ZBASE_DEMO_CATCH_UP=live` the real look runs instead and Settings
+        // says what it found.
+        let live = crate::catch_up::service::demo_uses_real_assistant();
         let point = match scene {
             DemoScene::CatchUpCaughtUp => None,
             DemoScene::CatchUpSpanish => Some(CatchUpPoint {
@@ -947,31 +1040,31 @@ impl AppWindow {
             self.sync_timeline_list_state_len(rows);
         }
         self.models.settings.catch_up.set_enabled(true);
-        if scene == DemoScene::CatchUpNoKey {
-            // The store is emptied too, so Settings says "No key saved" as the
-            // panel does.
-            self.catch_up_keys
-                .demo_empty_store(&mut self.models.settings.catch_up);
+        if live {
+            self.catch_up_detect();
         } else {
-            self.models.settings.catch_up.set_key_saved(key_saved);
+            self.pin_demo_assistant(AssistantStatus::Ready);
         }
         let settings = &mut self.models.settings.catch_up;
         // Skipping the confirm step stands for a choice the person made, so
-        // the scene makes it only with a key saved: never in a live run,
-        // where the key is pasted later and the first send must ask.
-        if settings.key_saved
+        // the scene makes it only with Claude Code shown ready: never in a
+        // live run, where the first send must ask.
+        if settings.assistant_ready
             && matches!(
                 scene,
                 DemoScene::CatchUp
                     | DemoScene::CatchUpSpanish
                     | DemoScene::CatchUpLoading
                     | DemoScene::CatchUpFailed
+                    | DemoScene::CatchUpNotSignedIn
             )
         {
             settings.dont_ask.insert(conversation.0.clone());
         }
-        self.catch_up.demo_hold_sends =
-            matches!(scene, DemoScene::CatchUpLoading | DemoScene::CatchUpFailed);
+        self.catch_up.demo_hold_sends = matches!(
+            scene,
+            DemoScene::CatchUpLoading | DemoScene::CatchUpFailed | DemoScene::CatchUpNotSignedIn
+        );
         self.models.set_right_pane(RightPaneMode::CatchUp);
         let settings = self.models.settings.catch_up.clone();
         let step = self.catch_up.controller.click(&settings, &conversation);
@@ -990,6 +1083,18 @@ impl AppWindow {
                     );
                     self.run_catch_up_step(conversation.clone(), step, true);
                 }
+            }
+            (DemoScene::CatchUpNotSignedIn, Step::LoadSpan { attempt }) => {
+                self.load_catch_up_span(conversation.clone(), attempt);
+                // Claude Code turns out to be signed out when the run starts.
+                let step = self.catch_up.controller.finished(
+                    &settings,
+                    &conversation,
+                    attempt,
+                    Err(SummarizeError::NotSignedIn),
+                );
+                self.run_catch_up_step(conversation.clone(), step, false);
+                self.pin_demo_assistant(AssistantStatus::NotSignedIn);
             }
             (_, step) => self.run_catch_up_step(conversation.clone(), step, false),
         }
@@ -1025,16 +1130,16 @@ mod tests {
     }
 
     /// The confirm step says how many, from how many, since when, to
-    /// which service.
+    /// which service and through what.
     #[test]
     fn confirm_words_say_what_leaves() {
         assert_eq!(
-            confirm_words(&details(42, 42, 5, false), "Claude"),
-            "Send 42 messages from 5 people (since Dec 5, 4:10 PM) to Claude? Only you see the summary."
+            confirm_words(&details(42, 42, 5, false), "Claude Code"),
+            "Send 42 messages from 5 people (since Dec 5, 4:10 PM) to Claude, through Claude Code on this computer? Only you see the summary."
         );
         assert_eq!(
-            confirm_words(&details(1, 1, 1, true), "Claude"),
-            "Send about 1 message from 1 person (since Dec 5, 4:10 PM) to Claude? Only you see the summary."
+            confirm_words(&details(1, 1, 1, true), "Claude Code"),
+            "Send about 1 message from 1 person (since Dec 5, 4:10 PM) to Claude, through Claude Code on this computer? Only you see the summary."
         );
     }
 
@@ -1060,22 +1165,26 @@ mod tests {
         );
     }
 
-    /// Every failure has words; credit names the account's issuer; the
-    /// key and credit failures lead to Preferences.
+    /// Every failure has words; the install and sign-in failures lead to
+    /// Settings, where Look again is.
     #[test]
     fn failures_have_words_and_the_right_way_out() {
         assert_eq!(
-            failure_words(&SummarizeError::OutOfCredit, "Claude"),
-            "Your Anthropic account is out of credit."
+            failure_words(&SummarizeError::NotSignedIn, "Claude Code"),
+            "Claude Code isn't signed in. Open Terminal, type claude and sign in."
         );
         assert_eq!(
-            failure_words(&SummarizeError::CouldNotAnswer(404), "Claude"),
-            "Claude could not answer (code 404). Try again."
+            failure_words(&SummarizeError::CouldNotAnswer(404), "Claude Code"),
+            "Claude Code could not answer (code 404). Try again."
         );
-        assert!(failure_needs_preferences(&SummarizeError::NoKey));
-        assert!(failure_needs_preferences(&SummarizeError::KeyNotAccepted));
+        assert!(failure_needs_preferences(&SummarizeError::NotInstalled));
+        assert!(failure_needs_preferences(&SummarizeError::NotSignedIn));
+        assert!(!failure_needs_preferences(&SummarizeError::UsageLimit));
         assert!(!failure_needs_preferences(&SummarizeError::Unreachable));
-        assert_eq!(ready_label("Claude"), "Summary by Claude. It may be wrong.");
+        assert_eq!(
+            ready_label("Claude Code"),
+            "Summary by Claude Code. It may be wrong."
+        );
     }
 
     #[test]

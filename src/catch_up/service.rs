@@ -1,74 +1,89 @@
-//! The one place that names the AI service in use. Plugging in another service
-//! changes this file and the piece it points at; the Settings words, the key
-//! handling and the summary panel read everything from here.
-use std::sync::Arc;
-use std::time::Duration;
+//! The one place that names the assistant in use. Plugging in another
+//! assistant changes this file and the piece it points at; the Settings
+//! words, the detection and the summary panel read everything from here.
+use super::summarizer::Summarizer;
 
-use super::claude::ClaudeSummarizer;
-use super::http::HttpTransport;
+pub use super::claude_code::{AssistantStatus, SERVICE_NAME};
+
+/// Where to get the assistant, for Settings when it is not installed.
+pub const INSTALL_URL: &str = "https://code.claude.com/docs/en/setup";
+
+/// The parts that run the real assistant. Not built in tests, which never run
+/// a real program.
 #[cfg(not(test))]
-use super::http::ReqwestTransport;
-use super::key::ApiKey;
-use super::summarizer::{SummarizeError, Summarizer};
+mod real {
+    use std::sync::{Arc, atomic::AtomicBool};
 
-pub use super::claude::{SERVICE_NAME, VENDOR_NAME, looks_like_key};
+    use super::super::claude_code::{
+        AssistantStatus, ClaudeCodeSummarizer, RealFiles, SERVICE_NAME, Surroundings, check_status,
+        find_program,
+    };
+    use super::super::runner::{ProcessRunner, SystemRunner};
+    use super::super::summarizer::{SummarizeError, Summarizer, Summary, SummaryRequest};
 
-/// How long a summary may take before "Took too long" (60 s, spec).
-pub const SUMMARY_TIMEOUT: Duration = Duration::from_secs(60);
+    pub fn detect() -> AssistantStatus {
+        let surroundings = Surroundings::current();
+        match find_program(&RealFiles, &surroundings) {
+            None => AssistantStatus::NotInstalled,
+            Some(program) => check_status(&program, &SystemRunner, &surroundings),
+        }
+    }
 
-/// The summarizer in use, over the given transport.
-pub fn summarizer(transport: Arc<dyn HttpTransport>) -> Box<dyn Summarizer> {
-    Box::new(ClaudeSummarizer::new(transport))
+    /// Runs the real assistant, finding it afresh on every summary so an
+    /// install or a move since the last check is noticed.
+    pub struct InstalledAssistant {
+        pub runner: Arc<dyn ProcessRunner>,
+    }
+
+    impl Summarizer for InstalledAssistant {
+        fn service_name(&self) -> &str {
+            SERVICE_NAME
+        }
+
+        fn summarize(
+            &self,
+            request: &SummaryRequest,
+            cancel: &AtomicBool,
+        ) -> Result<Summary, SummarizeError> {
+            let surroundings = Surroundings::current();
+            let Some(program) = find_program(&RealFiles, &surroundings) else {
+                return Err(SummarizeError::NotInstalled);
+            };
+            ClaudeCodeSummarizer::new(program, Arc::clone(&self.runner), surroundings)
+                .summarize(request, cancel)
+        }
+    }
+
+    pub fn summarizer() -> Box<dyn Summarizer> {
+        Box::new(InstalledAssistant {
+            runner: Arc::new(SystemRunner),
+        })
+    }
 }
 
-/// The free "Check key" call of the service in use.
-pub fn check_key(transport: Arc<dyn HttpTransport>, key: &ApiKey) -> Result<(), SummarizeError> {
-    summarizer(transport).check_key(key)
-}
-
-/// The connection Check key uses. A demo run on the fictional workspace (not
-/// switched to `live`) and a test build never reach the network: the
-/// fictional key is "accepted" offline.
-pub fn key_check_transport() -> Arc<dyn HttpTransport> {
+/// Finds the assistant on this computer and asks whether it is signed in.
+/// Runs programs, so it is called only off the window's thread. A demo run on
+/// the fictional workspace (not switched to `live`) and a test build run
+/// nothing: they get a canned answer.
+pub fn detect_assistant() -> AssistantStatus {
     #[cfg(test)]
-    return Arc::new(OfflineKeyCheck);
+    return AssistantStatus::NotInstalled;
     #[cfg(not(test))]
     {
         #[cfg(feature = "demo-fixtures")]
         if demo_backend_in_use() && !demo_live() {
-            return Arc::new(OfflineKeyCheck);
+            return AssistantStatus::Ready;
         }
-        Arc::new(ReqwestTransport::new(KEY_CHECK_TIMEOUT))
-    }
-}
-
-#[cfg(not(test))]
-const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(20);
-
-/// Answers every request with an empty success, without any network.
-#[cfg(any(test, feature = "demo-fixtures"))]
-struct OfflineKeyCheck;
-
-#[cfg(any(test, feature = "demo-fixtures"))]
-impl HttpTransport for OfflineKeyCheck {
-    fn send(
-        &self,
-        _request: super::http::HttpRequest,
-    ) -> Result<super::http::HttpResponse, super::http::TransportError> {
-        Ok(super::http::HttpResponse {
-            status: 200,
-            body: b"{}".to_vec(),
-        })
+        real::detect()
     }
 }
 
 /// The summarizer this run of the app uses. Only a run against the demo
 /// backend (both demo switches set, the same test the router uses) gets the
 /// fixture, and only there does `ZBASE_DEMO_CATCH_UP=live` reach the real
-/// service; a demo build run against real Keybase always gets the real one
-///.
+/// assistant; a demo build run against real Keybase always gets the real one.
 pub fn summarizer_for_this_run() -> Box<dyn Summarizer> {
-    // A test build never reaches the real service, whatever key a test saves.
+    // A test build never runs the real assistant.
     #[cfg(test)]
     return Box::new(super::fixture::FixtureSummarizer::new(
         SERVICE_NAME,
@@ -76,7 +91,7 @@ pub fn summarizer_for_this_run() -> Box<dyn Summarizer> {
     ));
     #[cfg(not(test))]
     {
-        #[cfg(all(not(test), feature = "demo-fixtures"))]
+        #[cfg(feature = "demo-fixtures")]
         if demo_backend_in_use() {
             if demo_live() {
                 tracing::info!("catch_up.demo.live_summarizer");
@@ -88,14 +103,24 @@ pub fn summarizer_for_this_run() -> Box<dyn Summarizer> {
                 ));
             }
         }
-        summarizer(Arc::new(ReqwestTransport::new(SUMMARY_TIMEOUT)))
+        real::summarizer()
     }
+}
+
+/// Whether the demo scenes look for and run the real assistant. Never in a
+/// test build.
+#[cfg(any(test, feature = "demo-fixtures"))]
+pub fn demo_uses_real_assistant() -> bool {
+    #[cfg(test)]
+    return false;
+    #[cfg(not(test))]
+    demo_live()
 }
 
 #[cfg(all(not(test), feature = "demo-fixtures"))]
 const DEMO_MODE_VAR: &str = "ZBASE_DEMO_CATCH_UP";
 
-/// A demo run switched to the real service (`ZBASE_DEMO_CATCH_UP=live`),
+/// A demo run switched to the real assistant (`ZBASE_DEMO_CATCH_UP=live`),
 /// honored only when the demo backend is in use.
 #[cfg(all(not(test), feature = "demo-fixtures"))]
 pub fn demo_live() -> bool {

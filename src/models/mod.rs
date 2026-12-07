@@ -2864,6 +2864,13 @@ mod tests {
         models.toggle_command_palette();
         models.settings.catch_up.set_enabled(true);
         models.toggle_command_palette();
+        assert!(
+            !models.overlay.command_palette_catch_up,
+            "on, but Claude Code not found signed in"
+        );
+        models.toggle_command_palette();
+        models.settings.catch_up.set_assistant_ready(true);
+        models.toggle_command_palette();
         assert!(models.overlay.command_palette_catch_up);
     }
 

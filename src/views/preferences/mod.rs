@@ -2,10 +2,7 @@
 //! macOS System Settings. Only settings that change the app are listed. Shown in
 //! its own window (see `settings_window`); every control writes back through the
 //! main window, which owns and persists the settings.
-use crate::catch_up::{
-    key_management::{KeyRowState, NoticeTone},
-    service::{SERVICE_NAME, VENDOR_NAME},
-};
+use crate::catch_up::service::{AssistantStatus, INSTALL_URL, SERVICE_NAME};
 use crate::services::notifications_service::{self, NotificationPermission};
 use crate::views::typography;
 use crate::{
@@ -15,9 +12,9 @@ use crate::{
         settings_model::{Density, SettingsModel, SidebarMode, SidebarStyle, TextSize, ThemeMode},
     },
     views::{
-        accent, accent_strong, app_window::AppWindow, avatar::Avatar, danger, field_border,
-        is_dark_theme, secondary_button, section_label, shell_border, success, text_primary,
-        text_secondary, tint, warning,
+        accent, accent_strong, app_window::AppWindow, avatar::Avatar, field_border, is_dark_theme,
+        secondary_button, section_label, shell_border, success, text_primary, text_secondary, tint,
+        warning,
     },
 };
 use gpui_kit::prelude::FluentBuilder;
@@ -42,8 +39,11 @@ pub struct PreferencesContext {
     pub updates: crate::services::updates::UpdateSnapshot,
     pub notification_permission: NotificationPermission,
     pub account: Option<AccountSummary>,
-    /// Catch-up summaries: what the key row shows.
-    pub catch_up_key: KeyRowState,
+    /// Catch-up summaries: what the latest look for Claude Code found
+    /// (`None` before the first one finishes).
+    pub catch_up_assistant: Option<AssistantStatus>,
+    /// A look for Claude Code is running.
+    pub catch_up_checking: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -254,7 +254,12 @@ impl PreferencesView {
         }
         sections.push(section(
             "Catch-up summaries",
-            catch_up_rows(settings, &context.catch_up_key, app),
+            catch_up_rows(
+                settings,
+                context.catch_up_assistant,
+                context.catch_up_checking,
+                app,
+            ),
         ));
         sections.push(section("Accessibility", vec![motion_row]));
         sections.push(section(
@@ -339,91 +344,65 @@ fn notifications_row(permission: NotificationPermission) -> Option<AnyElement> {
     Some(setting_row("Desktop notifications", description, button))
 }
 
-/// Catch-up summaries: the switch, and while it is on, the key row with Paste,
-/// Check and Remove and the notice under it. The key itself is never shown;
-/// the row reads only "Key saved (ends …ab12)".
+/// What Settings says about Claude Code for each thing a look can find.
+pub(crate) fn assistant_status_words(status: Option<AssistantStatus>) -> String {
+    match status {
+        None => format!("Looking for {SERVICE_NAME} on this computer\u{2026}"),
+        Some(AssistantStatus::Ready) => {
+            format!("Uses {SERVICE_NAME} on this computer (signed in)")
+        }
+        Some(AssistantStatus::NotSignedIn) => format!(
+            "{SERVICE_NAME} is installed but not signed in: open Terminal, type claude, sign in, then click Look again"
+        ),
+        Some(AssistantStatus::NotInstalled) => format!(
+            "{SERVICE_NAME} isn't installed on this computer. Get it at {INSTALL_URL}, then click Look again."
+        ),
+        Some(AssistantStatus::NeedsUpdate) => {
+            format!("{SERVICE_NAME} needs updating. Update it, then click Look again.")
+        }
+        Some(AssistantStatus::UnsupportedSignIn) => {
+            format!("{SERVICE_NAME} is signed in a way Zbase can't use yet")
+        }
+        Some(AssistantStatus::CouldNotCheck) => format!("Couldn't check {SERVICE_NAME}"),
+    }
+}
+
+/// Catch-up summaries: the switch, and while it is on, what was found of
+/// Claude Code with a Look again button. Zbase never asks for a key: the
+/// person signs Claude Code in themselves.
 fn catch_up_rows(
     settings: &SettingsModel,
-    key: &KeyRowState,
+    assistant: Option<AssistantStatus>,
+    checking: bool,
     app: &WeakEntity<AppWindow>,
 ) -> Vec<AnyElement> {
     let enabled = settings.catch_up.enabled;
     let mut rows = vec![setting_row(
         "Summarize what I missed",
         format!(
-            "Adds a Catch me up button to conversations. When you ask, the messages you missed are sent to {SERVICE_NAME} ({VENDOR_NAME}) with your own key. Off, nothing is sent."
+            "Adds a Catch me up button to conversations. When you ask, the messages you missed are sent to Claude, through {SERVICE_NAME} on this computer, under your own Claude account, its terms and its privacy settings. Off, nothing is run or sent."
         ),
         toggle("preferences-catch-up", enabled, app, move |this, cx| {
             this.set_catch_up_enabled(!enabled, cx);
         }),
     )];
-    // The key row shows while the feature is on, and while it is off only if a
-    // key is still saved, so the key can always be removed.
-    if !enabled && !key.has_key {
+    if !enabled {
         return rows;
     }
-    let buttons = div()
-        .flex()
-        .gap(px(8.))
-        .when(enabled, |row| {
-            row.child(
-                secondary_button("settings-catch-up-paste-key", "Paste key")
-                    .on_click(update_app(app, |this, cx| this.paste_catch_up_key(cx))),
-            )
-        })
-        .when(enabled && key.has_key, |row| {
-            row.child(
-                secondary_button(
-                    "settings-catch-up-check-key",
-                    if key.checking {
-                        "Checking…"
-                    } else {
-                        "Check key"
-                    },
-                )
-                .on_click(update_app(app, |this, cx| this.check_catch_up_key(cx))),
-            )
-        })
-        .when(key.has_key, |row| {
-            row.child(
-                secondary_button("settings-catch-up-remove-key", "Remove key")
-                    .on_click(update_app(app, |this, cx| this.remove_catch_up_key(cx))),
-            )
-        });
     rows.push(setting_row(
-        format!("Your {SERVICE_NAME} key"),
-        if !enabled {
-            format!(
-                "{}. Not used while Summarize what I missed is off.",
-                key.status
-            )
-        } else if key.has_key {
-            key.status.clone()
-        } else {
-            format!(
-                "{}. Copy it from {VENDOR_NAME}'s site, then click Paste key.",
-                key.status
-            )
-        },
-        buttons.into_any_element(),
+        SERVICE_NAME,
+        assistant_status_words(assistant),
+        secondary_button(
+            "settings-catch-up-look-again",
+            if checking {
+                "Looking\u{2026}"
+            } else {
+                "Look again"
+            },
+        )
+        .on_click(update_app(app, |this, cx| this.catch_up_look_again(cx)))
+        .into_any_element(),
     ));
-    if let Some(notice) = &key.notice {
-        let color = match notice.tone() {
-            NoticeTone::Neutral => text_secondary(),
-            NoticeTone::Good => success(),
-            NoticeTone::Warning => warning(),
-            NoticeTone::Bad => danger(),
-        };
-        rows.push(
-            div()
-                .px_4()
-                .py_2()
-                .text_size(typography::caption())
-                .text_color(rgb(color))
-                .child(notice.words())
-                .into_any_element(),
-        );
-    }
     rows
 }
 

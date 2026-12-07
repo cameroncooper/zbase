@@ -577,17 +577,20 @@ mod text_size_tests {
         assert!(!settings.catch_up.enabled);
         assert!(!parse_settings("theme=dark\n").catch_up.enabled);
         settings.catch_up.set_enabled(true);
-        settings.catch_up.set_key_saved(true);
+        settings.catch_up.set_assistant_ready(true);
         settings
             .catch_up
             .dont_ask
             .insert("lighthouse.general".into());
         let serialized = serialize_settings(&settings);
         assert!(serialized.contains("catch_up.enabled=true\n"));
-        assert!(serialized.contains("catch_up.key_saved=true\n"));
+        assert!(!serialized.contains("assistant_ready"));
         assert!(serialized.contains("catch_up.dont_ask=lighthouse.general\n"));
-        assert_eq!(parse_settings(&serialized).catch_up, settings.catch_up);
-        // The settings file never carries the key itself: a key line is dropped.
+        // Whether Claude Code is ready is checked afresh, never read from the file.
+        let mut expected = settings.catch_up.clone();
+        expected.assistant_ready = false;
+        assert_eq!(parse_settings(&serialized).catch_up, expected);
+        // The settings file never carries a key: a key line is dropped.
         let tampered = format!("{serialized}catch_up.api_key=sk-fictional-0000\n");
         assert!(!serialize_settings(&parse_settings(&tampered)).contains("fictional"));
     }

@@ -406,7 +406,6 @@ pub struct AppWindow {
     /// The Settings window's view, to scroll it to a section while open.
     settings_view: Option<WeakEntity<crate::views::settings_window::SettingsWindow>>,
     /// Settings › Catch-up summaries: the key row's actions and notice.
-    catch_up_keys: crate::catch_up::key_management::KeyManagement,
     catch_up: catch_up::CatchUpUi,
     hover_clear_seq: u64,
     hover_clear_pending: bool,
@@ -1114,9 +1113,6 @@ impl AppWindow {
             window_is_focused: false,
             settings_window: None,
             settings_view: None,
-            catch_up_keys: crate::catch_up::key_management::KeyManagement::new(
-                crate::catch_up::secret_store::default_secret_store(),
-            ),
             catch_up: catch_up::CatchUpUi::new(),
             hover_clear_seq: 0,
             hover_clear_pending: false,
@@ -1157,6 +1153,8 @@ impl AppWindow {
             window.activate_window();
         }
         self.window_is_focused = window.is_window_active();
+        // With Catch me up on, look for Claude Code now, off this thread.
+        self.catch_up_detect();
         if !self.bench_skip_backend {
             self.dispatch_ui_action(UiAction::StartApp);
             self.dispatch_ui_action(UiAction::Navigate(self.models.navigation.current.clone()));
@@ -1204,6 +1202,8 @@ impl AppWindow {
                     this.request_mark_conversation_read_if_needed();
                     // The user may be back from System Settings.
                     notifications_service::refresh_permission();
+                    // Or back from signing in to Claude Code.
+                    this.catch_up_detect_on_activation();
                 }
                 // Selection and focus rings change with key status.
                 this.refresh(cx);
@@ -1640,7 +1640,7 @@ impl AppWindow {
         }
         needs_refresh |= self.drain_github_pr_results();
         needs_refresh |= self.poll_github_prs();
-        needs_refresh |= self.catch_up_keys.drain();
+        needs_refresh |= self.drain_catch_up_detection(cx);
         needs_refresh |= needs_catch_up_refresh;
         let quick_switcher_typing = self.models.overlay.quick_switcher_open
             && !self.models.quick_switcher.query.trim().is_empty()
@@ -3406,7 +3406,7 @@ impl AppWindow {
             | DemoScene::CatchUpGathering
             | DemoScene::CatchUpLoading
             | DemoScene::CatchUpFailed
-            | DemoScene::CatchUpNoKey
+            | DemoScene::CatchUpNotSignedIn
             | DemoScene::CatchUpCaughtUp
             | DemoScene::CatchUpSpanish => self.show_demo_catch_up(scene, cx),
             DemoScene::FilesMedia | DemoScene::FilesDocuments | DemoScene::FilesEmpty => {
@@ -3616,11 +3616,19 @@ impl AppWindow {
             DemoScene::Preferences => {
                 self.open_preferences_action(&commands::OpenPreferences, window, cx);
             }
-            DemoScene::PreferencesCatchUp => {
-                // Catch me up on, with the demo's fictional key in the in-memory
-                // store, so the key row shows "Key saved (ends …demo)".
+            DemoScene::PreferencesCatchUp
+            | DemoScene::PreferencesCatchUpNotInstalled
+            | DemoScene::PreferencesCatchUpNotSignedIn => {
+                // Catch me up on, with Claude Code in the state the scene is
+                // about; nothing is looked for or run.
+                use crate::catch_up::service::AssistantStatus;
+                let status = match scene {
+                    DemoScene::PreferencesCatchUpNotInstalled => AssistantStatus::NotInstalled,
+                    DemoScene::PreferencesCatchUpNotSignedIn => AssistantStatus::NotSignedIn,
+                    _ => AssistantStatus::Ready,
+                };
                 self.models.settings.catch_up.set_enabled(true);
-                self.models.settings.catch_up.set_key_saved(true);
+                self.pin_demo_assistant(status);
                 self.open_settings_window_at(
                     Some(crate::views::preferences::SettingsSection::CatchUp),
                     window,
@@ -7422,56 +7430,20 @@ impl AppWindow {
     }
 
     /// Settings › Summarize what I missed. Turning it off forgets every
-    /// "Don't ask again"; turning it on reads the saved key's last four
-    /// characters for the key row.
+    /// "Don't ask again" and ends a summary in progress; turning it on looks
+    /// for Claude Code.
     pub(crate) fn set_catch_up_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.models.settings.catch_up.enabled == enabled {
             return;
         }
         self.models.settings.catch_up.set_enabled(enabled);
+        if !enabled {
+            self.models.settings.catch_up.set_assistant_ready(false);
+        }
+        self.catch_up_settings_changed(cx);
         if enabled {
-            // Turning it on reads the store afresh, also after an earlier failure.
-            self.catch_up_keys.forget_hint();
-            self.catch_up_keys
-                .refresh_hint(&mut self.models.settings.catch_up);
+            self.catch_up_detect();
         }
-        self.catch_up_settings_changed(cx);
-        self.persist_settings();
-        self.refresh(cx);
-    }
-
-    /// Settings › Paste key: stores the clipboard's text as the person's key if
-    /// it is key-shaped, then empties the clipboard so the key does not sit there.
-    pub(crate) fn paste_catch_up_key(&mut self, cx: &mut Context<Self>) {
-        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
-        let outcome = self
-            .catch_up_keys
-            .paste(&mut self.models.settings.catch_up, clipboard);
-        if outcome.saved {
-            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-        }
-        self.persist_settings();
-        self.refresh(cx);
-    }
-
-    /// Settings › Check key: tries the saved key on a free call, off the UI thread.
-    pub(crate) fn check_catch_up_key(&mut self, cx: &mut Context<Self>) {
-        let transport = crate::catch_up::service::key_check_transport();
-        let settings = &mut self.models.settings.catch_up;
-        let was_saved = settings.key_saved;
-        self.catch_up_keys.start_check(settings, transport);
-        if settings.key_saved != was_saved {
-            // The record said a key was saved but the store holds none.
-            self.persist_settings();
-        }
-        self.refresh(cx);
-    }
-
-    /// Settings › Remove key.
-    pub(crate) fn remove_catch_up_key(&mut self, cx: &mut Context<Self>) {
-        self.catch_up_keys
-            .remove(&mut self.models.settings.catch_up);
-        self.catch_up_settings_changed(cx);
         self.persist_settings();
         self.refresh(cx);
     }
@@ -10134,16 +10106,9 @@ impl AppWindow {
         cx: &mut Context<Self>,
     ) {
         self.models.dismiss_overlays();
-        // The key row shows the saved key's last four characters; read them
-        // once, and only while the feature is on, so the Keychain is not
-        // touched for people who leave it off.
-        if self.models.settings.catch_up.enabled
-            && self
-                .catch_up_keys
-                .refresh_hint(&mut self.models.settings.catch_up)
-        {
-            self.persist_settings();
-        }
+        // Settings shows whether Claude Code is found and signed in; look
+        // again when it opens, and only while the feature is on.
+        self.catch_up_detect();
         if let Some(handle) = self.settings_window
             && handle
                 .update(cx, |_, settings_window, _| {
@@ -10190,7 +10155,8 @@ impl AppWindow {
             sidebar_mode: self.models.sidebar.mode,
             updates: self.update_ui.snapshot.clone(),
             notification_permission: self.notification_permission,
-            catch_up_key: self.catch_up_keys.row_state(&self.models.settings.catch_up),
+            catch_up_assistant: self.catch_up.assistant,
+            catch_up_checking: self.catch_up_detecting(),
             account: app.current_user_id.as_ref().map(|user_id| {
                 crate::views::preferences::AccountSummary {
                     display_name: if app.current_user_display_name.trim().is_empty() {

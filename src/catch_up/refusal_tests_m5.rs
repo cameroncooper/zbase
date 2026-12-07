@@ -2208,7 +2208,7 @@ fn m5_14_a_directory_or_non_executable_named_claude_is_never_chosen() {
     fs.add(path_dir.join(program_name()), FakeEntry::Executable);
     let found = find_program(
         &fs,
-        &surroundings_with_path(&home, &[path_dir.clone()], &base),
+        &surroundings_with_path(&home, std::slice::from_ref(&path_dir), &base),
     );
     assert_eq!(
         found,
@@ -2221,7 +2221,7 @@ fn m5_14_a_directory_or_non_executable_named_claude_is_never_chosen() {
     fs.add(path_dir.join(program_name()), FakeEntry::Executable);
     let found = find_program(
         &fs,
-        &surroundings_with_path(&home, &[path_dir.clone()], &base),
+        &surroundings_with_path(&home, std::slice::from_ref(&path_dir), &base),
     );
     assert_eq!(
         found,
@@ -2345,7 +2345,7 @@ fn m5_14_fixed_install_places_come_before_the_search_path_and_newest_nvm_wins() 
     assert_eq!(
         find_program(
             &fs,
-            &surroundings_with_path(&home, &[path_dir.clone()], &base)
+            &surroundings_with_path(&home, std::slice::from_ref(&path_dir), &base)
         ),
         Some(home.join(".local/bin/claude"))
     );
@@ -2946,7 +2946,7 @@ fn f10_nothing_in_catch_up_reads_or_deletes_the_old_keychain_item() {
         ["Cred", "DeleteW"].concat(),
         ["Cred", "WriteW"].concat(),
         ["Cred", "EnumerateW"].concat(),
-        "keyring::".to_string(),
+        ["keyring", ""].join("::"),
     ];
     for (path, text) in catch_up_sources() {
         for pattern in &patterns {

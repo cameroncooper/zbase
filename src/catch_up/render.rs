@@ -8,7 +8,7 @@ use super::summarizer::Summary;
 
 #[derive(Clone, Debug)]
 pub struct SummaryView {
-    /// "Summary by Claude. It may be wrong."
+    /// "Summary by Claude Code. It may be wrong."
     pub label: String,
     /// One row per bullet; every fragment is text, never a link or mention.
     pub rows: Vec<Vec<MessageFragment>>,

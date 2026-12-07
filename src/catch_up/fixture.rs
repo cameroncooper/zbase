@@ -1,10 +1,9 @@
-//! A summarizer that never touches the network: it answers tests and the demo
-//! app with a canned summary, or with a chosen failure, so screenshots and
-//! tests never send anything anywhere. Chosen only when the demo
+//! A summarizer that never runs a program: it answers tests and the demo app
+//! with a canned summary, or with a chosen failure, so screenshots and tests
+//! never run anything or send anything anywhere. Chosen only when the demo
 //! backend is in use (see `service::summarizer_for_this_run`).
-use std::time::Duration;
+use std::{sync::atomic::AtomicBool, time::Duration};
 
-use super::key::ApiKey;
 use super::summarizer::{SummarizeError, Summarizer, Summary, SummaryRequest};
 
 /// What the demo's summarizer does, from `ZBASE_DEMO_CATCH_UP`.
@@ -16,8 +15,8 @@ pub enum FixtureMode {
     Loading,
     /// The service had a problem.
     Failed,
-    /// The key is refused.
-    NoKey,
+    /// Claude Code turns out to be signed out.
+    NotSignedIn,
 }
 
 impl FixtureMode {
@@ -25,7 +24,7 @@ impl FixtureMode {
         match value.trim().to_ascii_lowercase().as_str() {
             "loading" => Self::Loading,
             "failed" => Self::Failed,
-            "no-key" => Self::NoKey,
+            "not-signed-in" => Self::NotSignedIn,
             _ => Self::Ready,
         }
     }
@@ -85,7 +84,7 @@ impl Summarizer for FixtureSummarizer {
     fn summarize(
         &self,
         request: &SummaryRequest,
-        _key: &ApiKey,
+        _cancel: &AtomicBool,
     ) -> Result<Summary, SummarizeError> {
         match self.mode {
             FixtureMode::Loading => {
@@ -98,7 +97,7 @@ impl Summarizer for FixtureSummarizer {
                 std::thread::sleep(self.delay);
                 Err(SummarizeError::ServiceError)
             }
-            FixtureMode::NoKey => Err(SummarizeError::KeyNotAccepted),
+            FixtureMode::NotSignedIn => Err(SummarizeError::NotSignedIn),
             FixtureMode::Ready => {
                 std::thread::sleep(self.delay);
                 let text = if looks_spanish(request) {
@@ -111,13 +110,6 @@ impl Summarizer for FixtureSummarizer {
                     service_name: self.service_name.clone(),
                 })
             }
-        }
-    }
-
-    fn check_key(&self, _key: &ApiKey) -> Result<(), SummarizeError> {
-        match self.mode {
-            FixtureMode::NoKey => Err(SummarizeError::KeyNotAccepted),
-            _ => Ok(()),
         }
     }
 }
@@ -143,15 +135,18 @@ mod tests {
         }
     }
 
-    fn key() -> ApiKey {
-        ApiKey::new("sk-fictional-test-key-0000000000001234")
+    fn never() -> AtomicBool {
+        AtomicBool::new(false)
     }
 
     #[test]
     fn modes_read_from_the_environment_value() {
         assert_eq!(FixtureMode::from_env_value("loading"), FixtureMode::Loading);
         assert_eq!(FixtureMode::from_env_value(" Failed "), FixtureMode::Failed);
-        assert_eq!(FixtureMode::from_env_value("no-key"), FixtureMode::NoKey);
+        assert_eq!(
+            FixtureMode::from_env_value("not-signed-in"),
+            FixtureMode::NotSignedIn
+        );
         assert_eq!(FixtureMode::from_env_value(""), FixtureMode::Ready);
         assert_eq!(FixtureMode::from_env_value("live"), FixtureMode::Ready);
     }
@@ -160,7 +155,7 @@ mod tests {
     fn ready_answers_in_the_language_of_most_messages() {
         let fixture = FixtureSummarizer::immediate("Claude", FixtureMode::Ready);
         let english = fixture
-            .summarize(&request(&["Ship the build today", "ok"]), &key())
+            .summarize(&request(&["Ship the build today", "ok"]), &never())
             .unwrap();
         assert!(english.text.starts_with("- Priya"));
         assert_eq!(english.service_name, "Claude");
@@ -170,7 +165,7 @@ mod tests {
                     "¿Revisamos los textos para el jueves?",
                     "La reunión de diseño pasa a las 4pm, que no se olvide",
                 ]),
-                &key(),
+                &never(),
             )
             .unwrap();
         assert!(spanish.text.starts_with("- Alicia"));
@@ -180,17 +175,13 @@ mod tests {
     fn failure_modes_fail() {
         let failed = FixtureSummarizer::immediate("Claude", FixtureMode::Failed);
         assert_eq!(
-            failed.summarize(&request(&["x"]), &key()),
+            failed.summarize(&request(&["x"]), &never()),
             Err(SummarizeError::ServiceError)
         );
-        let no_key = FixtureSummarizer::immediate("Claude", FixtureMode::NoKey);
+        let signed_out = FixtureSummarizer::immediate("Claude", FixtureMode::NotSignedIn);
         assert_eq!(
-            no_key.summarize(&request(&["x"]), &key()),
-            Err(SummarizeError::KeyNotAccepted)
-        );
-        assert_eq!(
-            no_key.check_key(&key()),
-            Err(SummarizeError::KeyNotAccepted)
+            signed_out.summarize(&request(&["x"]), &never()),
+            Err(SummarizeError::NotSignedIn)
         );
     }
 }

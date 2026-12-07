@@ -1,9 +1,10 @@
 //! The state of Catch me up for each conversation, as a plain state machine
 //! with no I/O: the window feeds it clicks, loaded spans and finished
 //! summaries, and it answers with the one next step the window may take.
-//! `Step::Dispatch` is the only step after which anything may leave the
-//! computer; every other guard (feature off, no key, a second click, a
-//! stale result) ends in `Step::Nothing`.
+//! `Step::Dispatch` is the only step after which anything may be handed to the
+//! assistant (and so leave the computer); every other guard (feature off,
+//! Claude Code not signed in, a second click, a stale result) ends in
+//! `Step::Nothing`.
 use std::collections::{HashMap, HashSet};
 
 use chrono::{Local, TimeZone};
@@ -223,15 +224,17 @@ impl CatchUpController {
         attempt
     }
 
-    /// Feature off: nothing is kept, nothing shows. No key: the panel says so.
-    /// Returns true when the caller may go on.
+    /// Feature off: nothing is kept, nothing shows. Claude Code not found
+    /// signed in: nothing starts (the control is hidden then, so this is only
+    /// a click that was already on its way). Returns true when the caller may
+    /// go on.
     fn gate(&mut self, settings: &CatchUpSettings, conversation: &ConversationId) -> bool {
         if !settings.enabled {
             self.set(conversation, State::Idle);
             return false;
         }
-        if !settings.key_saved {
-            self.set(conversation, State::Failed(SummarizeError::NoKey));
+        if !settings.assistant_ready {
+            self.set(conversation, State::Idle);
             return false;
         }
         true
@@ -494,7 +497,7 @@ impl CatchUpController {
         attempt: u64,
         result: Result<Summary, SummarizeError>,
     ) -> Step {
-        if !settings.enabled || !settings.key_saved {
+        if !settings.enabled || !settings.assistant_ready {
             self.set(conversation, State::Idle);
             return Step::Nothing;
         }
@@ -558,14 +561,14 @@ impl CatchUpController {
         Step::Nothing
     }
 
-    /// The settings changed: off, or the key removed, stops everything in
+    /// The settings changed: off, or Claude Code no longer found signed in, stops everything in
     /// progress. Off also forgets kept summaries.
     pub fn settings_changed(&mut self, settings: &CatchUpSettings) {
         if !settings.enabled {
             self.states.clear();
             return;
         }
-        if !settings.key_saved {
+        if !settings.assistant_ready {
             self.states
                 .retain(|_, state| matches!(state, State::Ready { .. }));
         }
@@ -611,7 +614,8 @@ impl CatchUpController {
 
     /// True while this attempt is the one being summarized: the window checks
     /// it right before sending, so a delayed resend never goes out after the
-    /// feature was turned off, the key removed or the attempt replaced.
+    /// feature was turned off, Claude Code was found signed out or the attempt
+    /// replaced.
     pub fn is_loading(&self, conversation: &ConversationId, attempt: u64) -> bool {
         matches!(
             self.state(conversation),
@@ -822,7 +826,7 @@ mod tests {
     fn ready_dont_ask() -> CatchUpSettings {
         let mut settings = CatchUpSettings {
             enabled: true,
-            key_saved: true,
+            assistant_ready: true,
             ..Default::default()
         };
         settings.dont_ask.insert(CONV.into());
@@ -883,8 +887,9 @@ mod tests {
             SummarizeError::TimedOut,
             SummarizeError::Busy,
             SummarizeError::Other,
-            SummarizeError::KeyNotAccepted,
-            SummarizeError::OutOfCredit,
+            SummarizeError::NotInstalled,
+            SummarizeError::NotSignedIn,
+            SummarizeError::UsageLimit,
             SummarizeError::Declined,
             SummarizeError::CouldNotAnswer(403),
             SummarizeError::CouldNotAnswer(404),
@@ -927,7 +932,7 @@ mod tests {
         let mut controller = CatchUpController::new("Claude");
         let settings = CatchUpSettings {
             enabled: true,
-            key_saved: true,
+            assistant_ready: true,
             ..Default::default()
         };
         let Step::LoadSpan { attempt } = controller.click(&settings, &conv()) else {
@@ -1265,7 +1270,7 @@ mod tests {
     }
 
     #[test]
-    fn removing_the_key_keeps_a_summary_but_drops_work_in_progress() {
+    fn losing_the_assistant_keeps_a_summary_but_drops_work_in_progress() {
         let mut controller = CatchUpController::new("Claude");
         let mut settings = ready_dont_ask();
         let attempt = dispatched(&mut controller, &settings);
@@ -1275,7 +1280,7 @@ mod tests {
         let Step::LoadSpan { .. } = controller.click(&settings, &other) else {
             panic!()
         };
-        settings.set_key_saved(false);
+        settings.set_assistant_ready(false);
         controller.settings_changed(&settings);
         assert!(matches!(controller.panel(&conv()), Panel::Ready(_)));
         assert!(matches!(controller.panel(&other), Panel::Hidden));
