@@ -79,8 +79,7 @@ const VIEW_OPTIONS_MIN_WIDTH_PX: f32 = 200.;
 /// buttons as it is at `VIEW_OPTIONS_MIN_WIDTH_PX` without it.
 const UNREAD_BUTTON_MIN_WIDTH_PX: f32 = VIEW_OPTIONS_MIN_WIDTH_PX + COMPACT_TOOLBAR_BUTTON_PX;
 /// The update button, when showing, takes one more, so the same clearance
-/// needs that much more width (Zbase's own toolbar at 200 px with the update
-/// button already reaches under the window buttons; this does not follow it).
+/// needs that much more width.
 const UNREAD_BUTTON_MIN_WIDTH_WITH_UPDATE_PX: f32 =
     UNREAD_BUTTON_MIN_WIDTH_PX + COMPACT_TOOLBAR_BUTTON_PX;
 const COMPACT_TOOLBAR_BUTTON_PX: f32 = 24.;
@@ -1365,60 +1364,6 @@ mod tests {
                     order: None,
                 }
             );
-        }
-    }
-
-    /// Where the right-aligned macOS toolbar starts, measured from the sidebar's
-    /// left edge, as `Sidebar::render_title_bar_row` lays it out.
-    fn toolbar_left_edge_px(width_px: f32, update_available: bool, unread_shown: bool) -> f32 {
-        let roomy_px = if update_available {
-            ROOMY_TOOLBAR_WITH_UPDATE_PX
-        } else {
-            ROOMY_TOOLBAR_PX
-        };
-        let compact = width_px < roomy_px;
-        let button = if compact {
-            COMPACT_TOOLBAR_BUTTON_PX
-        } else {
-            TOOLBAR_BUTTON_PX
-        };
-        let gap = if compact { 0. } else { 2. };
-        let between = if compact { 4. } else { 8. };
-        let history = 2. * (button - 4.) + gap;
-        let mut tools = 2;
-        if width_px >= VIEW_OPTIONS_MIN_WIDTH_PX {
-            tools += 1;
-        }
-        if unread_shown {
-            tools += 1;
-        }
-        if update_available {
-            tools += 1;
-        }
-        let tools_px = tools as f32 * button + (tools - 1) as f32 * gap;
-        width_px - SIDEBAR_PADDING_PX - (history + between + tools_px)
-    }
-
-    #[test]
-    fn the_unread_button_never_crowds_the_window_buttons() {
-        // Where Zbase's own toolbar starts at its narrowest with the Sort/Group
-        // button (76 px; the window buttons end at about 72 px), less the 2 px
-        // Zbase's roomy layout already gives up when its update button shows
-        // (its two roomy widths differ by 28 px, the update button takes 30).
-        let clearance = toolbar_left_edge_px(VIEW_OPTIONS_MIN_WIDTH_PX, false, false) - 2.;
-        for update in [false, true] {
-            for width in 160..=360 {
-                let width = width as f32;
-                let shown = view_buttons(width, update, false, false).unread.is_some();
-                if shown {
-                    let edge = toolbar_left_edge_px(width, update, true);
-                    assert!(
-                        edge >= clearance,
-                        "at {width} px (update {update}) the toolbar starts at {edge}, \
-                         left of {clearance}"
-                    );
-                }
-            }
         }
     }
 

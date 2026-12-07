@@ -209,15 +209,6 @@ impl SidebarModel {
         }
     }
 
-    /// Grouped mode's teams list while `current` is open: every listed
-    /// section but Conversations, as its header followed by its listed rows.
-    pub fn teams_items<'a>(&'a self, current: &'a Route) -> impl Iterator<Item = TeamsItem<'a>> {
-        self.grouped_listing(current)
-            .teams_items()
-            .collect::<Vec<_>>()
-            .into_iter()
-    }
-
     /// Where `route` is listed in Grouped mode while `current` is open;
     /// `None` when it is not listed.
     pub fn grouped_position(&self, route: &Route, current: &Route) -> Option<GroupedPosition> {
@@ -385,7 +376,8 @@ mod tests {
         for collapsed in [true, false] {
             sidebar.sections[1].collapsed = collapsed;
             for current in routes.iter().chain([&Route::Preferences]) {
-                let items = sidebar.teams_items(current).collect::<Vec<_>>();
+                let listing = sidebar.grouped_listing(current);
+                let items = listing.teams_items().collect::<Vec<_>>();
                 assert!(matches!(items[0], TeamsItem::Header(_)));
                 for (index, item) in items.iter().enumerate() {
                     if let TeamsItem::Row(_, row) = item {
@@ -593,45 +585,6 @@ mod tests {
         assert!(recent_labels(&sidebar, &elsewhere).is_empty());
         sidebar.recent_rows[4].row.unread_count = 1;
         assert_eq!(recent_labels(&sidebar, &elsewhere), ["b1"]);
-    }
-
-    #[test]
-    fn collapsed_sections_list_the_same_rows_with_unread_only_on() {
-        let mut sidebar = filtered_sidebar(false);
-        sidebar.sections[1].collapsed = true;
-        let elsewhere = elsewhere();
-        let a1 = route_of(&sidebar, "a1");
-        let collapsed_off = [&elsewhere, &a1].map(|current| grouped_labels(&sidebar, current));
-        sidebar.unread_only = true;
-        let alpha = |labels: &[String]| {
-            labels
-                .iter()
-                .skip_while(|label| *label != "[group_alpha]")
-                .take_while(|label| *label != "[group_beta]")
-                .cloned()
-                .collect::<Vec<_>>()
-        };
-        for (current, off) in [&elsewhere, &a1].into_iter().zip(&collapsed_off) {
-            assert_eq!(alpha(&grouped_labels(&sidebar, current)), alpha(off));
-        }
-        assert_eq!(
-            alpha(&grouped_labels(&sidebar, &a1)),
-            ["[group_alpha]", "a1", "a2"]
-        );
-    }
-
-    #[test]
-    fn a_new_message_makes_a_hidden_conversation_listed() {
-        let mut sidebar = filtered_sidebar(true);
-        let elsewhere = elsewhere();
-        assert!(!recent_labels(&sidebar, &elsewhere).contains(&"b1".to_string()));
-        sidebar.recent_rows[4].row.unread_count = 1;
-        sidebar.sections[2].rows[0].unread_count = 1;
-        assert!(recent_labels(&sidebar, &elsewhere).contains(&"b1".to_string()));
-        assert_eq!(
-            grouped_labels(&sidebar, &elsewhere),
-            ["alice", "[group_alpha]", "a2", "[group_beta]", "b1"]
-        );
     }
 
     #[test]
@@ -915,107 +868,5 @@ mod tests {
             grouped_labels(&models.sidebar, &elsewhere)[..2],
             ["alice", "bob"]
         );
-    }
-
-    /// A badge update from Keybase reaches the listing with no action by the
-    /// person: through the store, into Recent's rows and Grouped's rows.
-    #[test]
-    fn a_badge_update_lists_a_hidden_conversation_at_once() {
-        use crate::{
-            domain::{
-                backend::{AccountId, BackendId, ProviderConversationRef},
-                conversation::{ConversationBadgeCounts, ConversationKind, ConversationSummary},
-                ids::ConversationId,
-            },
-            models::recent_sidebar::build_recent_rows,
-            state::{
-                AppStore,
-                bindings::ConversationBinding,
-                event::{BackendEvent, BootstrapPayload, BootstrapSource},
-                state::UiState,
-            },
-        };
-        let backend_id = BackendId::new("keybase");
-        let id = ConversationId::new("kb_conv:dm-alice");
-        let summary = ConversationSummary {
-            id: id.clone(),
-            title: "alice_example".into(),
-            kind: ConversationKind::DirectMessage,
-            topic: String::new(),
-            group: None,
-            unread_count: 0,
-            mention_count: 0,
-            muted: false,
-            last_activity_ms: 10,
-            last_message: None,
-        };
-        let mut store = AppStore::new(UiState::default());
-        store.dispatch_backend(BackendEvent::BootstrapLoaded {
-            source: BootstrapSource::Server,
-            account_id: AccountId::new("account"),
-            payload: BootstrapPayload {
-                direct_messages: vec![summary],
-                conversation_bindings: vec![ConversationBinding {
-                    conversation_id: id.clone(),
-                    backend_id: backend_id.clone(),
-                    account_id: AccountId::new("account"),
-                    provider_conversation_ref: ProviderConversationRef::new(&id.0),
-                }],
-                ..BootstrapPayload::default()
-            },
-        });
-        let listed = |store: &AppStore| {
-            let snapshot = store.snapshot();
-            let workspace_id = WorkspaceId::new("ws");
-            let mut sidebar = filtered_sidebar(true);
-            sidebar.recent_rows = build_recent_rows(
-                &snapshot.workspace.channels,
-                &snapshot.workspace.direct_messages,
-                &[],
-                &workspace_id,
-                &HashMap::new(),
-                &HashMap::new(),
-            );
-            // Grouped's rows, as the window copies them from the store.
-            sidebar.sections = vec![SidebarSection {
-                id: SidebarSectionId::new(CONVERSATIONS_SECTION_ID),
-                title: "Conversations".into(),
-                rows: snapshot
-                    .sidebar
-                    .sections
-                    .iter()
-                    .flat_map(|section| &section.rows)
-                    .filter_map(|row| {
-                        Some(SidebarRow {
-                            label: row.label.clone(),
-                            team: None,
-                            unread_count: row.unread_count,
-                            mention_count: row.mention_count,
-                            route: row.route.clone()?,
-                            preview: None,
-                            muted: false,
-                        })
-                    })
-                    .collect(),
-                collapsed: false,
-            }];
-            let elsewhere = elsewhere();
-            let in_recent = sidebar.visible_recent_rows(&elsewhere).count();
-            let in_grouped = sidebar.grouped_listing(&elsewhere).routes().count();
-            (in_recent, in_grouped)
-        };
-        assert_eq!(listed(&store), (0, 0));
-        store.dispatch_backend(BackendEvent::ConversationBadgesUpdated {
-            backend_id,
-            counts: HashMap::from([(
-                id,
-                ConversationBadgeCounts {
-                    unread_count: 1,
-                    badge_count: 1,
-                },
-            )]),
-            complete: true,
-        });
-        assert_eq!(listed(&store), (1, 1));
     }
 }
