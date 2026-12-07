@@ -108,7 +108,9 @@ impl SummarizeError {
         match self {
             Self::NotInstalled => format!("{service_name} isn't installed on this computer."),
             Self::NotSignedIn => {
-                format!("{service_name} isn't signed in. Open Terminal, type claude and sign in.")
+                format!(
+                    "{service_name} isn't signed in. Open Terminal, type claude and sign in. If you sign in with a key helper or a cloud provider, Zbase can't use that yet."
+                )
             }
             Self::UsageLimit => "Your Claude usage limit is reached.".to_string(),
             Self::Unreachable => format!("Couldn't reach {service_name}. Try again."),
@@ -217,7 +219,7 @@ mod tests {
         );
         assert_eq!(
             SummarizeError::NotSignedIn.words("Claude Code"),
-            "Claude Code isn't signed in. Open Terminal, type claude and sign in."
+            "Claude Code isn't signed in. Open Terminal, type claude and sign in. If you sign in with a key helper or a cloud provider, Zbase can't use that yet."
         );
         assert_eq!(
             SummarizeError::UsageLimit.words("Claude Code"),

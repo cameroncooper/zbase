@@ -341,6 +341,11 @@ fn planted_surroundings(base: &Path) -> Surroundings {
     }
 }
 
+/// A deadline far enough away not to matter.
+fn far() -> Instant {
+    Instant::now() + Duration::from_secs(600)
+}
+
 /// The planted surroundings without the sign-in settings that make a signed-out
 /// program report "a sign-in Zbase cannot use".
 fn clean_surroundings(base: &Path) -> Surroundings {
@@ -2507,6 +2512,14 @@ fn m5_2_auth_status_exit_1_is_not_signed_in() {
 }
 
 #[test]
+fn m5_2b_signed_out_with_a_sign_in_setting_set_is_one_zbase_cannot_use() {
+    // E7: a sign-in setting in Zbase's own environment that Zbase never
+    // passes on is "can't use yet", not "sign in again".
+    let status = status_for(version_reply(&floor_version()), signed_out_reply());
+    assert_eq!(status, AssistantStatus::UnsupportedSignIn);
+}
+
+#[test]
 fn m5_4c_sign_ins_zbase_cannot_use() {
     for method in ["api_key_helper", "third_party"] {
         let status = status_for(version_reply(&floor_version()), auth_reply(method));
@@ -2570,10 +2583,8 @@ fn m5_5_signed_out_between_check_and_click_is_not_signed_in() {
                "result": "Invalid API key · Please run /login"}),
     ));
     runner.set_auth(signed_out_reply());
-    let as_runner: Arc<dyn ProcessRunner> = runner.clone();
     let result =
-        ClaudeCodeSummarizer::new(fake_program(&base), as_runner, clean_surroundings(&base))
-            .summarize(&request_for(simple_span()), &not_cancelled());
+        summarizer_with(&runner, &base).summarize(&request_for(simple_span()), &not_cancelled());
     assert_eq!(result.unwrap_err(), SummarizeError::NotSignedIn);
     assert!(
         runner.count(Kind::Auth) >= 1,
@@ -2592,6 +2603,23 @@ fn m5_5_signed_out_between_check_and_click_is_not_signed_in() {
         summarizer_with(&runner, &base).summarize(&request_for(simple_span()), &not_cancelled());
     let error = result.unwrap_err();
     assert_ne!(error, SummarizeError::NotSignedIn);
+}
+
+#[test]
+fn m5_5b_signed_out_between_check_and_click_in_clean_surroundings() {
+    let base = scratch("m5-5b");
+    let runner = FakeRunner::with_summary(cc_json(
+        Some(1),
+        json!({"type": "result", "subtype": "success", "is_error": true,
+               "result": "Invalid API key · Please run /login"}),
+    ));
+    runner.set_auth(signed_out_reply());
+    let as_runner: Arc<dyn ProcessRunner> = runner.clone();
+    let result =
+        ClaudeCodeSummarizer::new(fake_program(&base), as_runner, clean_surroundings(&base))
+            .summarize(&request_for(simple_span()), &not_cancelled());
+    assert_eq!(result.unwrap_err(), SummarizeError::NotSignedIn);
+    assert!(runner.count(Kind::Auth) >= 1);
 }
 
 #[test]
@@ -3447,7 +3475,7 @@ fn m5_16_a_process_that_outlives_the_group_cannot_freeze_a_run() {
         let script = write_script(&base.join("bin"), "claude", &format!("{hold}{tail}"));
         std::fs::create_dir_all(base.join("tmp")).unwrap();
         let cancel = not_cancelled();
-        let folder = acquire_run_folder(&base.join("tmp"), &cancel).unwrap();
+        let folder = acquire_run_folder(&base.join("tmp"), &cancel, far()).unwrap();
         let started = Instant::now();
         let result = SystemRunner.run(
             RunRequest {
@@ -3476,7 +3504,7 @@ fn m5_16_a_process_that_outlives_the_group_cannot_freeze_a_run() {
         }
         drop(folder);
         // The lock is free again.
-        let again = acquire_run_folder(&base.join("tmp"), &cancel);
+        let again = acquire_run_folder(&base.join("tmp"), &cancel, far());
         assert!(again.is_ok(), "the run folder lock was not released");
     }
 }
@@ -3488,7 +3516,7 @@ fn m5_17_the_run_folder_is_held_by_one_copy_at_a_time() {
     let tmp = base.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
     let never = not_cancelled();
-    let first = acquire_run_folder(&tmp, &never).unwrap();
+    let first = acquire_run_folder(&tmp, &never, far()).unwrap();
     assert!(
         first.path().ends_with(RUN_FOLDER_NAME),
         "the fixed name is used"
@@ -3497,28 +3525,28 @@ fn m5_17_the_run_folder_is_held_by_one_copy_at_a_time() {
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
     let tmp_for_thread = tmp.clone();
-    let waiter = std::thread::spawn(move || acquire_run_folder(&tmp_for_thread, &flag).map(|_| ()));
+    let waiter =
+        std::thread::spawn(move || acquire_run_folder(&tmp_for_thread, &flag, far()).map(|_| ()));
     std::thread::sleep(Duration::from_millis(300));
     assert!(!waiter.is_finished(), "a second holder did not wait");
     cancel.store(true, Ordering::SeqCst);
     assert!(waiter.join().unwrap().is_err());
     drop(first);
-    assert!(acquire_run_folder(&tmp, &never).is_ok());
+    assert!(acquire_run_folder(&tmp, &never, far()).is_ok());
 }
 
 #[cfg(unix)]
 #[test]
-fn m5_17_a_planted_lock_link_is_never_followed_and_another_name_is_used() {
+fn m5_17_a_planted_lock_link_is_never_followed_and_nothing_runs() {
     let base = scratch("m5-17-link");
     let tmp = base.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
     let victim = base.join("victim.txt");
     std::fs::write(&victim, "keep me").unwrap();
     std::os::unix::fs::symlink(&victim, tmp.join(format!("{RUN_FOLDER_NAME}.lock"))).unwrap();
-    let folder = acquire_run_folder(&tmp, &not_cancelled()).unwrap();
     assert!(
-        !folder.path().ends_with(RUN_FOLDER_NAME),
-        "the fixed name was used behind a planted link"
+        acquire_run_folder(&tmp, &not_cancelled(), far()).is_err(),
+        "a run folder was taken behind a planted link"
     );
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
 }
@@ -3695,4 +3723,185 @@ fn m5_12d_real_a_space_delimited_at_path_is_in_no_event_and_not_in_the_summary()
         !text.contains(marker),
         "the file's contents appeared in an event or the summary"
     );
+}
+
+// ===========================================================================
+// Second follow-up: what a run is allowed to be.
+// ===========================================================================
+
+#[cfg(unix)]
+#[test]
+fn m5_20_quit_ends_every_running_group_at_once_and_empties_the_folder() {
+    let base = scratch("m5-20-quit");
+    let out = base.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let o = out.display();
+    let script = write_script(
+        &base.join("bin"),
+        "claude",
+        &format!(
+            "echo $$ > '{o}/pid'\n/bin/sleep 30 &\necho $! > '{o}/child'\necho x > ./left-behind.txt\nwait\n"
+        ),
+    );
+    let tmp = base.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let folder = acquire_run_folder(&tmp, &not_cancelled(), far()).unwrap();
+    let cwd = folder.path().to_path_buf();
+    let never = Arc::new(AtomicBool::new(false));
+    let flag = never.clone();
+    let runner = std::thread::spawn(move || {
+        SystemRunner.run(
+            RunRequest {
+                program: script,
+                args: Vec::new(),
+                env: Vec::new(),
+                cwd,
+                stdin: Vec::new(),
+                timeout: Duration::from_secs(60),
+            },
+            &flag,
+        )
+    });
+    let pid = wait_for_file(&out.join("pid"));
+    let child = wait_for_file(&out.join("child"));
+    // Ended on this thread: when it returns, both are going and the folder
+    // is empty, with nothing waited for.
+    crate::catch_up::runner::end_runs_under(&tmp);
+    assert!(process_gone(&pid), "the program survived");
+    assert!(process_gone(&child), "its child survived");
+    assert!(folder_is_empty_or_absent(folder.path()));
+    let _ = runner.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn m5_20_a_run_that_has_ended_is_never_ended_again() {
+    // After a normal exit nothing is registered, so ending all runs signals
+    // no group (its id could belong to something else by now).
+    let base = scratch("m5-20-ended");
+    let script = write_script(&base.join("bin"), "claude", "exit 0\n");
+    std::fs::create_dir_all(base.join("tmp")).unwrap();
+    let run_dir = prepare_run_folder(&base.join("tmp")).unwrap();
+    let result = SystemRunner.run(
+        RunRequest {
+            program: script,
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: run_dir,
+            stdin: Vec::new(),
+            timeout: Duration::from_secs(20),
+        },
+        &not_cancelled(),
+    );
+    assert!(result.is_ok());
+    crate::catch_up::runner::end_runs_under(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn m5_21_a_lock_error_is_final_and_waits_count_against_the_time_limit() {
+    let base = scratch("m5-21-time");
+    let tmp = base.join("tmp");
+    std::fs::create_dir_all(&tmp).unwrap();
+    let never = not_cancelled();
+    let _held = acquire_run_folder(&tmp, &never, far()).unwrap();
+    let started = Instant::now();
+    let error = acquire_run_folder(&tmp, &never, Instant::now() + Duration::from_millis(300))
+        .err()
+        .expect("the folder is held");
+    assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    // A base that is not a full path is refused, not searched.
+    assert!(acquire_run_folder(Path::new("relative"), &never, far()).is_err());
+}
+
+#[test]
+fn m5_21_waiting_for_the_one_run_lock_counts_against_the_summary_time() {
+    // The lock is held elsewhere for longer than the run's limit would allow
+    // when `cancel` is set: the summary gives up instead of waiting.
+    let base = scratch("m5-21-lock");
+    let runner = FakeRunner::new();
+    let as_runner: Arc<dyn ProcessRunner> = runner.clone();
+    let lock = Arc::new(Mutex::new(()));
+    let _held = lock.lock().unwrap();
+    let summarizer = crate::catch_up::claude_code::ClaudeCodeSummarizer::with_lock(
+        fake_program(&base),
+        as_runner,
+        planted_surroundings(&base),
+        lock.clone(),
+    );
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    let setter = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(300));
+        flag.store(true, Ordering::SeqCst);
+    });
+    let started = Instant::now();
+    let result = summarizer.summarize(&request_for(simple_span()), &cancel);
+    setter.join().unwrap();
+    assert!(result.is_err());
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(runner.count(Kind::Summarize), 0, "nothing ran");
+}
+
+#[test]
+fn m5_22_an_empty_sign_in_variable_is_not_a_sign_in() {
+    let base = scratch("m5-22-empty");
+    let runner = FakeRunner::new();
+    runner.set_auth(signed_out_reply());
+    let mut surroundings = clean_surroundings(&base);
+    surroundings.env.push((os("ANTHROPIC_API_KEY"), os("")));
+    let status = check_status(&fake_program(&base), runner.as_ref(), &surroundings);
+    assert_eq!(status, AssistantStatus::NotSignedIn);
+}
+
+#[test]
+fn m5_23_the_run_path_lists_system_folders_then_homebrew_then_nvm_last() {
+    if cfg!(windows) {
+        return;
+    }
+    let base = scratch("m5-23-order");
+    let home = base.join("home");
+    std::fs::create_dir_all(home.join(".nvm/versions/node/v24.2.0/bin")).unwrap();
+    let mut surroundings = planted_surroundings(&base);
+    surroundings.home = home.clone();
+    let run_dir = base.join("tmp").join(RUN_FOLDER_NAME);
+    let env = env_of(&summarize_command(
+        &fake_program(&base),
+        &surroundings,
+        &run_dir,
+    ));
+    let entries: Vec<PathBuf> = std::env::split_paths(env.get("PATH").unwrap()).collect();
+    let at = |text: &str| {
+        entries
+            .iter()
+            .position(|entry| entry == Path::new(text))
+            .unwrap_or_else(|| panic!("{text} missing"))
+    };
+    let nvm = entries
+        .iter()
+        .position(|entry| entry.ends_with(".nvm/versions/node/v24.2.0/bin"))
+        .expect("nvm");
+    assert!(at("/usr/bin") < at("/opt/homebrew/bin"));
+    assert!(at("/opt/homebrew/bin") < at("/usr/local/bin"));
+    assert!(at("/usr/local/bin") < nvm);
+    assert_eq!(nvm, entries.len() - 1, "nvm is last");
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn m5_24_the_run_folder_is_under_the_persons_own_temporary_folder() {
+    let own = Surroundings::current().temp_base;
+    assert!(own.is_absolute());
+    assert_ne!(own, PathBuf::from("/tmp"));
+    assert_ne!(own, PathBuf::from("/private/tmp"));
+}
+
+#[test]
+fn m5_25_the_assistant_is_told_the_input_is_json_and_mentions_count() {
+    let (run, _) = summarize_run_for(simple_span(), "m5-25");
+    let args = args_of(&run);
+    let system = flag_value(&args, "--system-prompt").unwrap();
+    assert!(system.contains("u0040"), "says how an at sign is written");
+    assert!(system.to_lowercase().contains("mentions the reader"));
 }

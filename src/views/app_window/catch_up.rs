@@ -560,6 +560,9 @@ impl AppWindow {
     /// The app is closing: a Claude Code run or look in progress is ended.
     pub(crate) fn catch_up_stop_for_quit(&self) {
         self.catch_up.cancel.store(true, Ordering::SeqCst);
+        // Ended here and now, before the app goes: the process group is its
+        // own and would otherwise outlive Zbase.
+        crate::catch_up::runner::end_all_runs_for_quit();
     }
 
     /// Settings › Look again.
@@ -598,7 +601,10 @@ impl AppWindow {
                 // now, and the record follows, so the control is gone once
                 // the person leaves it.
                 self.models.settings.catch_up.set_assistant_ready(false);
-                self.catch_up.assistant = Some(AssistantStatus::NotSignedIn);
+                self.catch_up.assistant = None;
+                // Not signed in, or signed in a way Zbase can't use: a fresh
+                // look says which, in Settings.
+                self.catch_up_detect();
             }
             self.run_catch_up_step(conversation, step, true);
             changed = true;
@@ -625,10 +631,10 @@ impl AppWindow {
         changed
     }
 
-    /// The feature turned off or Claude Code no longer found signed in:
-    /// everything in progress stops (a running Claude Code is ended), pending
-    /// resends are dropped, late results are discarded by the controller, and
-    /// the panel closes.
+    /// The feature turned off, or Claude Code no longer usable (signed out, or
+    /// signed in a way Zbase can't use): every Claude Code run in progress is
+    /// ended at once, pending resends are dropped, late results are discarded
+    /// by the controller, and the panel closes.
     pub(super) fn catch_up_settings_changed(&mut self, cx: &mut Context<Self>) {
         let settings = &self.models.settings.catch_up;
         let CatchUpUi {
@@ -640,6 +646,9 @@ impl AppWindow {
             ..
         } = &mut self.catch_up;
         controller.settings_changed(settings);
+        if !settings.enabled || !settings.assistant_ready {
+            crate::catch_up::runner::end_all_runs();
+        }
         resends.retain(|resend| controller.is_loading(&resend.conversation, resend.attempt));
         if !settings.enabled {
             approximate.clear();
@@ -1194,7 +1203,7 @@ mod tests {
     fn failures_have_words_and_the_right_way_out() {
         assert_eq!(
             failure_words(&SummarizeError::NotSignedIn, "Claude Code"),
-            "Claude Code isn't signed in. Open Terminal, type claude and sign in."
+            "Claude Code isn't signed in. Open Terminal, type claude and sign in. If you sign in with a key helper or a cloud provider, Zbase can't use that yet."
         );
         assert_eq!(
             failure_words(&SummarizeError::CouldNotAnswer(404), "Claude Code"),

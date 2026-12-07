@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
-        Arc,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
@@ -35,6 +35,66 @@ const EXIT_GRACE: Duration = Duration::from_millis(500);
 
 /// How long, after the program is ended, to wait for its last output.
 const READER_WAIT: Duration = Duration::from_secs(2);
+
+/// Every program group Zbase has started and not yet ended: the process id of
+/// the group's leader (which is also the group's id) and the run folder it
+/// works in. An entry is removed in the same step in which its leader is
+/// reaped, so a group is only ever ended while Zbase still holds the leader
+/// and its id cannot have been given to anything else.
+struct Registered {
+    pid: u32,
+    folder: PathBuf,
+}
+
+struct Register {
+    groups: Vec<Registered>,
+    /// Set when the app is closing: nothing new is started after this.
+    closing: bool,
+}
+
+static REGISTER: Mutex<Register> = Mutex::new(Register {
+    groups: Vec::new(),
+    closing: false,
+});
+
+fn register() -> MutexGuard<'static, Register> {
+    REGISTER
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Ends every program group that is running, on the calling thread, and then
+/// empties the folder each worked in.
+pub fn end_all_runs() {
+    let mut register = register();
+    end_groups(&mut register, None);
+}
+
+/// The same for the app closing: nothing is started afterward either.
+pub fn end_all_runs_for_quit() {
+    let mut register = register();
+    register.closing = true;
+    end_groups(&mut register, None);
+}
+
+/// The same, only for runs working under `base`: lets a test end its own runs
+/// through exactly the code the app uses, without touching other tests' runs.
+#[cfg(test)]
+pub fn end_runs_under(base: &Path) {
+    let mut register = register();
+    end_groups(&mut register, Some(base));
+}
+
+fn end_groups(register: &mut Register, only_under: Option<&Path>) {
+    let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut register.groups)
+        .into_iter()
+        .partition(|group| only_under.is_none_or(|base| group.folder.starts_with(base)));
+    register.groups = kept;
+    for group in ended {
+        kill_process_group(group.pid);
+        empty_run_folder(&group.folder);
+    }
+}
 
 /// One run: the program, its arguments and environment (nothing else is
 /// passed on), the folder it starts in, what it reads, and how long it has.
@@ -119,7 +179,20 @@ impl ProcessRunner for SystemRunner {
             // No console window.
             command.creation_flags(0x0800_0000);
         }
-        let mut child = command.spawn().map_err(|_| RunError::CouldNotStart)?;
+        // Registered before anything else can end it, and refused if the app
+        // is already closing.
+        let mut child = {
+            let mut register = register();
+            if register.closing {
+                return Err(RunError::Cancelled);
+            }
+            let child = command.spawn().map_err(|_| RunError::CouldNotStart)?;
+            register.groups.push(Registered {
+                pid: child.id(),
+                folder: request.cwd.clone(),
+            });
+            child
+        };
 
         // The input is written on its own thread so a program that does not
         // read cannot hold this one up; a closed pipe is not an error here.
@@ -168,13 +241,19 @@ impl ProcessRunner for SystemRunner {
                 break Some(RunError::TooMuchOutput);
             }
             if exit_code.is_none() {
+                // Reaping and leaving the register happen in one step.
+                let mut register = register();
                 match child.try_wait() {
                     Ok(Some(status)) => {
+                        register.groups.retain(|group| group.pid != pid);
                         exit_code = Some(status.code());
                         exited_at = Some(Instant::now());
                     }
                     Ok(None) => {}
-                    Err(_) => break Some(RunError::CouldNotStart),
+                    Err(_) => {
+                        drop(register);
+                        break Some(RunError::CouldNotStart);
+                    }
                 }
             }
             if stdout.is_none() {
@@ -191,7 +270,7 @@ impl ProcessRunner for SystemRunner {
                 && at.elapsed() > EXIT_GRACE
             {
                 // The program ended but something it started still holds the
-                // output open: end that too and take what arrived.
+                // output open: take what arrived and go on without waiting.
                 break None;
             }
             if started.elapsed() >= request.timeout {
@@ -200,15 +279,12 @@ impl ProcessRunner for SystemRunner {
             thread::sleep(POLL);
         };
 
-        // Whatever happened, nothing the program started is left running in
-        // its group.
+        // A program still running is ended with everything in its group while
+        // Zbase still holds it. After a normal exit the group is not touched:
+        // its id may belong to something else by now.
         if exit_code.is_none() {
-            kill_group(&mut child);
-        } else {
-            kill_process_group(pid);
-        }
-        if exit_code.is_none() {
-            exit_code = Some(child.wait().ok().and_then(|status| status.code()));
+            end_registered_group(&mut child);
+            exit_code = Some(None);
         }
         if let Some(error) = failure {
             return Err(error);
@@ -229,11 +305,16 @@ impl ProcessRunner for SystemRunner {
     }
 }
 
-/// Ends the program and, on Mac and Linux, every process in its group.
-fn kill_group(child: &mut Child) {
-    kill_process_group(child.id());
+/// Ends the program and, on Mac and Linux, every process in its group, then
+/// reaps it. The register lock is held from the signal to the reaping, so the
+/// leader's id cannot be reused in between.
+fn end_registered_group(child: &mut Child) {
+    let pid = child.id();
+    let mut register = register();
+    kill_process_group(pid);
     let _ = child.kill();
     let _ = child.wait();
+    register.groups.retain(|group| group.pid != pid);
 }
 
 /// Ends every process left in the group the run created (Mac and Linux).
@@ -320,42 +401,34 @@ impl Drop for RunFolder {
     }
 }
 
-/// Takes the run folder and its file lock. Uses the fixed name when it can be
-/// owned; if a folder or lock file there belongs to someone else, a name with
-/// this user's id (and, failing that, this process's) is used instead. Gives
-/// up with `Interrupted` if `cancel` is set while waiting for another copy of
-/// the app.
-pub fn acquire_run_folder(base: &Path, cancel: &AtomicBool) -> io::Result<RunFolder> {
-    let mut names = vec![RUN_FOLDER_NAME.to_string()];
-    #[cfg(unix)]
-    {
-        // SAFETY: geteuid has no preconditions and cannot fail.
-        let uid = unsafe { libc::geteuid() };
-        names.push(format!("{RUN_FOLDER_NAME}-{uid}"));
-        names.push(format!("{RUN_FOLDER_NAME}-{uid}-{}", std::process::id()));
+/// Takes the run folder and its file lock, one fixed name for the person.
+/// `base` must be a full path (and is the person's own folder: see the
+/// summarizer's surroundings). Waiting for another copy of the app counts
+/// against `deadline` (`TimedOut`) and ends at once if `cancel` is set
+/// (`Interrupted`); a folder or lock file that is not the person's own, or
+/// any lock error, is an error and never a retry.
+pub fn acquire_run_folder(
+    base: &Path,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<RunFolder> {
+    if !base.is_absolute() {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
-    let mut last = io::Error::from(io::ErrorKind::PermissionDenied);
-    for name in names {
-        fs::create_dir_all(base)?;
-        let lock = match lock_beside(base, &name, cancel) {
-            Ok(lock) => lock,
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => return Err(error),
-            Err(error) => {
-                last = error;
-                continue;
-            }
-        };
-        match prepare_named_folder(base, &name) {
-            Ok(path) => return Ok(RunFolder { path, _lock: lock }),
-            Err(error) => last = error,
-        }
-    }
-    Err(last)
+    fs::create_dir_all(base)?;
+    let lock = lock_beside(base, RUN_FOLDER_NAME, cancel, deadline)?;
+    let path = prepare_named_folder(base, RUN_FOLDER_NAME)?;
+    Ok(RunFolder { path, _lock: lock })
 }
 
 /// The exclusive lock file `<name>.lock` beside the run folder (Unix only).
 #[cfg(unix)]
-fn lock_beside(base: &Path, name: &str, cancel: &AtomicBool) -> io::Result<Option<fs::File>> {
+fn lock_beside(
+    base: &Path,
+    name: &str,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> io::Result<Option<fs::File>> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     use std::os::unix::io::AsRawFd;
     let path = base.join(format!("{name}.lock"));
@@ -378,15 +451,23 @@ fn lock_beside(base: &Path, name: &str, cancel: &AtomicBool) -> io::Result<Optio
         if taken == 0 {
             return Ok(Some(file));
         }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::WouldBlock {
+            // Any lock error other than "held by another" is final.
+            return Err(error);
+        }
         if cancel.load(Ordering::SeqCst) {
             return Err(io::Error::from(io::ErrorKind::Interrupted));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::from(io::ErrorKind::TimedOut));
         }
         thread::sleep(POLL);
     }
 }
 
 #[cfg(not(unix))]
-fn lock_beside(_: &Path, _: &str, _: &AtomicBool) -> io::Result<Option<fs::File>> {
+fn lock_beside(_: &Path, _: &str, _: &AtomicBool, _: Instant) -> io::Result<Option<fs::File>> {
     Ok(None)
 }
 

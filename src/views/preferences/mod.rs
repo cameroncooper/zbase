@@ -352,7 +352,7 @@ pub(crate) fn assistant_status_words(status: Option<AssistantStatus>) -> String 
             format!("Uses {SERVICE_NAME} on this computer (signed in)")
         }
         Some(AssistantStatus::NotSignedIn) => format!(
-            "{SERVICE_NAME} is installed but not signed in: open Terminal, type claude, sign in, then click Look again"
+            "{SERVICE_NAME} is installed but not signed in: open Terminal, type claude, sign in, then click Look again. If you sign in with a key helper or a cloud provider, Zbase can't use that yet."
         ),
         Some(AssistantStatus::NotInstalled) => format!(
             "{SERVICE_NAME} isn't installed on this computer. Get it at {INSTALL_URL}, then click Look again."
