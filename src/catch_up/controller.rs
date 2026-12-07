@@ -174,6 +174,10 @@ enum State {
         window: Window,
         bounds: Bounds,
         facts: SpanFacts,
+        /// The newest message number a re-read may include: set when an
+        /// open question is read again, so nothing newer than what the person
+        /// was asked about is added.
+        fence: Option<u64>,
     },
     Confirming {
         attempt: u64,
@@ -246,6 +250,11 @@ impl CatchUpController {
         attempt
     }
 
+    /// The summary is being written: nothing can replace it.
+    fn is_making(&self, conversation: &ConversationId) -> bool {
+        matches!(self.state(conversation), State::Loading { .. })
+    }
+
     fn is_busy(&self, conversation: &ConversationId) -> bool {
         matches!(
             self.state(conversation),
@@ -271,7 +280,13 @@ impl CatchUpController {
 
     /// Starts reading the messages of a window whose start and end are
     /// already fixed.
-    fn start(&mut self, conversation: &ConversationId, window: Window, bounds: Bounds) -> Step {
+    fn start(
+        &mut self,
+        conversation: &ConversationId,
+        window: Window,
+        bounds: Bounds,
+        fence: Option<u64>,
+    ) -> Step {
         let attempt = self.take_attempt();
         self.last_window
             .insert(conversation.clone(), (window, bounds));
@@ -282,6 +297,7 @@ impl CatchUpController {
                 window,
                 bounds,
                 facts: SpanFacts::default(),
+                fence,
             },
         );
         Step::LoadSpan { attempt }
@@ -293,7 +309,7 @@ impl CatchUpController {
     /// is read.
     fn begin(&mut self, conversation: &ConversationId, window: Window, now_ms: i64) -> Step {
         match resolve(window, now_ms, &SystemZone) {
-            Ok(bounds) => self.start(conversation, window, bounds),
+            Ok(bounds) => self.start(conversation, window, bounds, None),
             Err(WindowError::StartInFuture) => {
                 self.set(conversation, State::Empty { window });
                 Step::Nothing
@@ -317,8 +333,16 @@ impl CatchUpController {
             | State::Ready { .. }
             | State::Empty { .. } => Step::Nothing,
             State::Idle | State::Failed(_) => {
-                self.start(conversation, Window::SinceLastRead, NO_BOUNDS)
+                self.start(conversation, Window::SinceLastRead, NO_BOUNDS, None)
             }
+        }
+    }
+
+    /// Opening the panel afresh: a "nothing found" answer from an earlier
+    /// opening is forgotten, so the next click looks again.
+    pub fn forget_empty(&mut self, conversation: &ConversationId) {
+        if matches!(self.state(conversation), State::Empty { .. }) {
+            self.set(conversation, State::Idle);
         }
     }
 
@@ -335,7 +359,7 @@ impl CatchUpController {
                     .get(conversation)
                     .copied()
                     .unwrap_or((Window::SinceLastRead, NO_BOUNDS));
-                self.start(conversation, window, bounds)
+                self.start(conversation, window, bounds, None)
             }
             _ => self.click(settings, conversation),
         }
@@ -380,7 +404,10 @@ impl CatchUpController {
     }
 
     /// A window chosen from the menu, worked out now. Nothing happens while a
-    /// summary is being gathered, asked about or made.
+    /// summary is being made. While the messages are being gathered, or the
+    /// Send question is open, the choice drops that attempt (nothing from it
+    /// is ever sent, and a late span or answer for it is discarded) and
+    /// starts the chosen window.
     pub fn choose_window(
         &mut self,
         settings: &CatchUpSettings,
@@ -391,7 +418,7 @@ impl CatchUpController {
         if !self.gate(settings, conversation) {
             return Step::Nothing;
         }
-        if self.is_busy(conversation) {
+        if self.is_making(conversation) {
             return Step::Nothing;
         }
         self.begin(conversation, window, now_ms)
@@ -445,13 +472,14 @@ impl CatchUpController {
         if !self.gate(settings, conversation) {
             return Step::Nothing;
         }
-        let (window, bounds, facts) = match self.state(conversation) {
+        let (window, bounds, facts, fence) = match self.state(conversation) {
             State::Gathering {
                 attempt: current,
                 window,
                 bounds,
                 facts,
-            } if *current == attempt => (*window, *bounds, *facts),
+                fence,
+            } if *current == attempt => (*window, *bounds, *facts, *fence),
             _ => return Step::Nothing,
         };
         let span = match span {
@@ -471,7 +499,7 @@ impl CatchUpController {
                 return Step::Nothing;
             }
         };
-        let built = build_request(conversation, &span, &window, &bounds);
+        let built = build_request(conversation, &span, &window, &bounds, fence);
         if built.request.entries.is_empty() {
             self.set(conversation, State::Empty { window });
             return Step::Nothing;
@@ -482,7 +510,13 @@ impl CatchUpController {
             covered: built.request.entries.len(),
             total_about: facts.total_about.unwrap_or(built.count).max(built.count),
             approximate: facts.approximate,
-            newest_message: facts.newest_message,
+            // From the read point, the newest message read; in a time window,
+            // the newest message inside it (a later one is not covered).
+            newest_message: if window.is_time_window() {
+                built.newest_id
+            } else {
+                facts.newest_message.or(built.newest_id)
+            },
             window,
             bounds,
             older_left_out: facts.older_left_out,
@@ -542,11 +576,15 @@ impl CatchUpController {
         }
         // The question sat open a while (the panel hidden behind a thread, say):
         // messages may have been edited or deleted since, so they are read again
-        // before anything leaves, over the same start and end so nothing newer
-        // than the question is added; without "don't ask again" the question
-        // comes back with the fresh count.
+        // before anything leaves, over the same start and end; from the read
+        // point, a message number fence (the newest the question counted)
+        // keeps anything that arrived since out. Without "don't ask again"
+        // the question comes back with the fresh count.
         if gathered.elapsed() > CONFIRM_FRESH_FOR {
-            return self.start(conversation, details.window, details.bounds);
+            let fence = (!details.window.is_time_window())
+                .then_some(details.newest_message)
+                .flatten();
+            return self.start(conversation, details.window, details.bounds, fence);
         }
         self.set(
             conversation,
@@ -724,10 +762,11 @@ impl CatchUpController {
         )
     }
 
-    /// True while a summary is being gathered, asked about or made: the
-    /// window menu cannot be used then.
+    /// True while a summary is being written: the window menu cannot be used
+    /// then. (While gathering or at the Send step it can: choosing a window
+    /// there replaces the attempt.)
     pub fn busy(&self, conversation: &ConversationId) -> bool {
-        self.is_busy(conversation)
+        self.is_making(conversation)
     }
 
     pub fn details(&self, conversation: &ConversationId) -> Option<&SummaryDetails> {
@@ -747,6 +786,8 @@ struct BuiltRequest {
     /// Messages in the window that may travel, before the caps.
     count: usize,
     people: usize,
+    /// The newest message number among those kept.
+    newest_id: Option<u64>,
 }
 
 /// The newest half of a request's messages and of its characters, whichever is
@@ -805,6 +846,20 @@ fn inside_window(window: &Window, bounds: &Bounds, entry: &SpanEntry) -> bool {
             .is_some_and(|time| bounds.contains(time))
 }
 
+/// Whether a message is no newer than the fence set for a re-read of an open
+/// question (none set: every message passes). A message whose number cannot
+/// be read is not passed when there is a fence.
+fn within_fence(fence: Option<u64>, entry: &SpanEntry) -> bool {
+    fence.is_none_or(|newest| {
+        entry
+            .record
+            .id
+            .0
+            .parse::<u64>()
+            .is_ok_and(|id| id <= newest)
+    })
+}
+
 fn transcript_entry(entry: &SpanEntry) -> Option<TranscriptEntry> {
     let record = &entry.record;
     // The words travel exactly as written (no trimming), so what the service
@@ -860,24 +915,41 @@ fn build_request(
     span: &LoadedSpan,
     window: &Window,
     bounds: &Bounds,
+    fence: Option<u64>,
 ) -> BuiltRequest {
-    let mut kept: Vec<(Option<i64>, TranscriptEntry)> = span
+    let mut kept: Vec<(Option<i64>, Option<u64>, TranscriptEntry)> = span
         .entries
         .iter()
         .filter(|entry| inside_window(window, bounds, entry))
+        .filter(|entry| within_fence(fence, entry))
         .filter(|entry| may_travel(conversation, entry))
-        .filter_map(|entry| transcript_entry(entry).map(|item| (entry.record.timestamp_ms, item)))
+        .filter_map(|entry| {
+            transcript_entry(entry).map(|item| {
+                (
+                    entry.record.timestamp_ms,
+                    entry.record.id.0.parse::<u64>().ok(),
+                    item,
+                )
+            })
+        })
         .collect();
     let count = kept.len();
     if kept.len() > MESSAGE_CAP {
         kept.drain(..kept.len() - MESSAGE_CAP);
     }
-    let mut text_len: usize = kept.iter().map(|(_, entry)| entry_characters(entry)).sum();
+    let mut text_len: usize = kept
+        .iter()
+        .map(|(_, _, entry)| entry_characters(entry))
+        .sum();
     while text_len > CHARACTER_CAP && kept.len() > 1 {
-        text_len -= entry_characters(&kept[0].1);
+        text_len -= entry_characters(&kept[0].2);
         kept.remove(0);
     }
-    let (times, entries): (Vec<_>, Vec<_>) = kept.into_iter().unzip();
+    let newest_id = kept.iter().filter_map(|(_, id, _)| *id).max();
+    let (times, entries): (Vec<_>, Vec<_>) = kept
+        .into_iter()
+        .map(|(time, _, entry)| (time, entry))
+        .unzip();
     // Counted over what leaves, after the cuts, so the confirm step's
     // "from P people" names only people whose messages are sent.
     let people = people_in(&entries);
@@ -889,6 +961,7 @@ fn build_request(
         times,
         count,
         people,
+        newest_id,
     }
 }
 
@@ -1126,7 +1199,13 @@ mod tests {
             (6..=6 + MESSAGE_CAP as u64)
                 .map(|id| entry(id, if id % 2 == 0 { "alice" } else { "bob" }, "new")),
         );
-        let built = build_request(&conv(), &span(entries), &Window::SinceLastRead, &NO_BOUNDS);
+        let built = build_request(
+            &conv(),
+            &span(entries),
+            &Window::SinceLastRead,
+            &NO_BOUNDS,
+            None,
+        );
         assert_eq!(built.request.entries.len(), MESSAGE_CAP);
         assert_eq!(built.people, 2);
     }
@@ -1299,7 +1378,9 @@ mod tests {
         assert!(details.approximate);
         assert!(details.older_left_out);
         assert_eq!(details.total_about, 1_230);
-        assert_eq!(details.newest_message, Some(5_000));
+        // A time window counts from the newest message inside it, not the
+        // newest the reader saw (5,000).
+        assert_eq!(details.newest_message, Some(1));
         assert_eq!(details.window, Window::Last24Hours);
         assert_eq!(details.bounds, bounds);
         assert_eq!(details.first_ms, Some(1_765_000_000_000 + 60_000));
@@ -1318,7 +1399,13 @@ mod tests {
                 )
             })
             .collect();
-        let built = build_request(&conv(), &span(entries), &Window::SinceLastRead, &NO_BOUNDS);
+        let built = build_request(
+            &conv(),
+            &span(entries),
+            &Window::SinceLastRead,
+            &NO_BOUNDS,
+            None,
+        );
         assert_eq!(built.count, 1_100);
         assert_eq!(built.people, 2);
         assert_eq!(built.request.entries.len(), MESSAGE_CAP);
@@ -1328,7 +1415,13 @@ mod tests {
         let long: Vec<SpanEntry> = (1..=30)
             .map(|id| entry(id, "alice", &"x".repeat(25_000)))
             .collect();
-        let built = build_request(&conv(), &span(long), &Window::SinceLastRead, &NO_BOUNDS);
+        let built = build_request(
+            &conv(),
+            &span(long),
+            &Window::SinceLastRead,
+            &NO_BOUNDS,
+            None,
+        );
         assert_eq!(built.request.entries.len(), 10);
         assert!(built.request.text_len() <= CHARACTER_CAP);
     }
@@ -1361,6 +1454,7 @@ mod tests {
             ]),
             &Window::SinceLastRead,
             &NO_BOUNDS,
+            None,
         );
         let texts: Vec<&str> = built
             .request
@@ -1446,5 +1540,114 @@ mod tests {
         let step = controller.send(&mut settings, &conv(), false);
         assert!(matches!(step, Step::LoadSpan { .. }), "gathered again");
         assert!(matches!(controller.panel(&conv()), Panel::Working));
+    }
+
+    /// From the read point, the re-read after a stale Send never includes a
+    /// message newer than the newest one the question counted, even with
+    /// "Don't ask again" ticked at that Send (so nothing unconfirmed leaves).
+    #[test]
+    fn a_stale_send_never_adds_messages_newer_than_the_question() {
+        for noted in [None, Some(2)] {
+            let mut controller = CatchUpController::new("Claude");
+            let mut settings = ready_dont_ask();
+            settings.dont_ask.clear();
+            let Step::LoadSpan { attempt } = controller.click(&settings, &conv()) else {
+                panic!()
+            };
+            if let Some(newest) = noted {
+                controller.note_span_facts(
+                    &conv(),
+                    attempt,
+                    SpanFacts {
+                        newest_message: Some(newest),
+                        ..SpanFacts::default()
+                    },
+                );
+            }
+            controller.span_loaded(
+                &settings,
+                &conv(),
+                attempt,
+                Ok(span(vec![entry(1, "alice", "hi"), entry(2, "bob", "yo")])),
+            );
+            controller.expire_question_for_test(&conv());
+            let Step::LoadSpan { attempt: again } = controller.send(&mut settings, &conv(), true)
+            else {
+                panic!("the messages are read again")
+            };
+            assert!(settings.dont_ask.contains(CONV));
+            let step = controller.span_loaded(
+                &settings,
+                &conv(),
+                again,
+                Ok(span(vec![
+                    entry(1, "alice", "hi"),
+                    entry(2, "bob", "yo"),
+                    entry(3, "alice", "arrived after the question"),
+                ])),
+            );
+            let Step::Dispatch { request, .. } = step else {
+                panic!("don't-ask goes straight to the summary, got {step:?}")
+            };
+            let texts: Vec<&str> = request
+                .entries
+                .iter()
+                .map(|entry| entry.text.as_str())
+                .collect();
+            assert_eq!(texts, ["hi", "yo"], "{noted:?}");
+        }
+    }
+
+    /// In a time window, "new since this summary" counts from the newest
+    /// message inside the window.
+    #[test]
+    fn a_time_window_counts_new_messages_from_the_newest_inside_it() {
+        let mut controller = CatchUpController::new("Claude");
+        let settings = ready_dont_ask();
+        let now = 1_765_000_000_000 + 6 * 60_000;
+        let Step::LoadSpan { attempt } =
+            controller.choose_window(&settings, &conv(), Window::LastHour, now)
+        else {
+            panic!()
+        };
+        // Facts say a newer message (9) was read, outside the window's end.
+        controller.note_span_facts(
+            &conv(),
+            attempt,
+            SpanFacts {
+                newest_message: Some(9),
+                ..SpanFacts::default()
+            },
+        );
+        controller.span_loaded(
+            &settings,
+            &conv(),
+            attempt,
+            Ok(span(vec![
+                entry(3, "alice", "inside"),
+                entry(4, "bob", "also inside"),
+                entry(9, "bob", "after the end"),
+            ])),
+        );
+        assert_eq!(controller.details(&conv()).unwrap().newest_message, Some(4));
+    }
+
+    /// Choosing a window while the question is open replaces it; closing the
+    /// panel on "nothing found" forgets that answer.
+    #[test]
+    fn nothing_found_is_forgotten_when_the_panel_is_opened_afresh() {
+        let mut controller = CatchUpController::new("Claude");
+        let settings = ready_dont_ask();
+        let Step::LoadSpan { attempt } = controller.click(&settings, &conv()) else {
+            panic!()
+        };
+        controller.span_loaded(&settings, &conv(), attempt, Ok(span(Vec::new())));
+        assert!(matches!(controller.panel(&conv()), Panel::Empty));
+        controller.forget_empty(&conv());
+        assert!(matches!(controller.panel(&conv()), Panel::Hidden));
+        assert!(matches!(
+            controller.click(&settings, &conv()),
+            Step::LoadSpan { .. }
+        ));
     }
 }

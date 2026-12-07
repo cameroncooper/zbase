@@ -1583,59 +1583,113 @@ fn e9_older_left_out_from_the_reader_is_said_under_the_cap() {
 // ===========================================================================
 
 #[test]
-fn m6_19_the_menu_while_gathering_confirming_or_loading_changes_nothing() {
+fn m6_19_the_menu_while_gathering_or_confirming_replaces_the_attempt_and_while_loading_changes_nothing()
+ {
     let others = |now: i64| {
         let mut windows = time_windows(now);
         windows.push(Window::SinceLastRead);
         windows
     };
-    let original = bounds_of(Window::LastHour, NOW);
 
-    // Gathering.
-    let mut controller = controller();
-    let mut settings = ready();
-    let attempt = start(&mut controller, &settings, Window::LastHour, NOW);
+    // Gathering: choosing a window drops the attempt and starts the chosen
+    // window; nothing from the old attempt is ever sent.
     for window in others(NOW + MIN) {
+        let mut controller = controller();
+        let settings = ready();
+        let old = start(&mut controller, &settings, Window::LastHour, NOW);
         expect_nothing(
-            controller.choose_window(&settings, &conv(), window, NOW + MIN),
-            "the menu while gathering",
+            controller.click(&settings, &conv()),
+            "click while gathering",
+        );
+        let new = expect_load(controller.choose_window(&settings, &conv(), window, NOW + MIN));
+        assert_ne!(old, new, "{window:?}: a new attempt");
+        assert_eq!(controller.span_window(&conv(), old), None, "{window:?}");
+        assert_eq!(
+            controller
+                .span_window(&conv(), new)
+                .map(|(window, _)| window),
+            Some(window)
+        );
+        expect_nothing(
+            controller.span_loaded(
+                &settings,
+                &conv(),
+                old,
+                Ok(span(vec![entry(
+                    1,
+                    Some(NOW - MIN),
+                    "m6-from-the-old-attempt",
+                )])),
+            ),
+            "a late span for the dropped attempt",
+        );
+        assert!(
+            controller.is_gathering(&conv()),
+            "{window:?}: the new attempt is still gathering"
+        );
+        expect_nothing(
+            controller.send(&mut ready(), &conv(), false),
+            "Send is not open while gathering",
         );
     }
-    expect_nothing(
-        controller.click(&settings, &conv()),
-        "click while gathering",
-    );
-    assert_eq!(
-        controller.span_window(&conv(), attempt),
-        Some((Window::LastHour, original))
-    );
 
-    // Confirming.
+    // Confirming: choosing a window drops the open question and starts the
+    // chosen window; the old question's Send and span send nothing.
+    let mut controller = controller();
+    let mut settings = ready();
+    let old = start(&mut controller, &settings, Window::LastHour, NOW);
     expect_nothing(
         controller.span_loaded(
             &settings,
             &conv(),
-            attempt,
+            old,
             Ok(span(vec![
-                entry(1, Some(NOW - MIN), "m6-confirmed"),
+                entry(1, Some(NOW - MIN), "m6-from-the-old-question"),
                 entry(2, Some(NOW - 2 * HOUR), "m6-outside"),
             ])),
         ),
         "the question is asked",
     );
-    for window in others(NOW + MIN) {
-        expect_nothing(
-            controller.choose_window(&settings, &conv(), window, NOW + MIN),
-            "the menu while the question is open",
-        );
-    }
     assert!(matches!(controller.panel(&conv()), Panel::Confirm(_)));
+    let new = start(&mut controller, &settings, Window::Last24Hours, NOW + MIN);
+    assert!(controller.is_gathering(&conv()));
+    expect_nothing(
+        controller.send(&mut settings, &conv(), false),
+        "Send on the dropped question",
+    );
+    expect_nothing(
+        controller.span_loaded(
+            &settings,
+            &conv(),
+            old,
+            Ok(span(vec![entry(3, Some(NOW - MIN), "m6-late-old-span")])),
+        ),
+        "a late span for the dropped question",
+    );
+    expect_nothing(
+        controller.finished(&settings, &conv(), old, Ok(fictional_summary())),
+        "a late answer for the dropped question",
+    );
+    expect_nothing(
+        controller.span_loaded(
+            &settings,
+            &conv(),
+            new,
+            Ok(span(vec![
+                entry(4, Some(NOW - MIN), "m6-confirmed"),
+                entry(5, Some(NOW - 30 * HOUR), "m6-outside-the-new-window"),
+            ])),
+        ),
+        "the new question is asked",
+    );
     assert_eq!(
         controller.details(&conv()).unwrap().window,
-        Window::LastHour
+        Window::Last24Hours
     );
+    let original = controller.details(&conv()).unwrap().bounds;
     let request = expect_dispatch(controller.send(&mut settings, &conv(), false));
     assert_eq!(texts(&request), sorted(&["m6-confirmed"]));
+    let attempt = new;
 
     // Loading.
     for window in others(NOW + MIN) {

@@ -132,6 +132,14 @@ struct RangePicker {
     _subscriptions: Vec<Subscription>,
 }
 
+/// What each of the custom range's four fields holds, in tab order.
+const FIELD_ORDER: [picker::Field; 4] = [
+    picker::Field::StartDate,
+    picker::Field::StartTime,
+    picker::Field::EndDate,
+    picker::Field::EndTime,
+];
+
 /// The window menu's choices, in order; the last opens the custom range.
 const MENU_CHOICES: [CatchUpWindow; 4] = CatchUpWindow::FIXED;
 const CUSTOM_CHOICE: usize = MENU_CHOICES.len();
@@ -240,6 +248,8 @@ impl AppWindow {
     fn catch_up_start(&mut self, cx: &mut Context<Self>) {
         let conversation = self.models.conversation.summary.id.clone();
         self.catch_up.dont_ask_again = false;
+        // Opening the panel afresh: an earlier "nothing found" is forgotten.
+        self.catch_up.controller.forget_empty(&conversation);
         let step = self
             .catch_up
             .controller
@@ -787,10 +797,28 @@ impl AppWindow {
         }
     }
 
-    /// Opens the custom range on the last 24 hours.
+    /// The custom range this conversation's panel last used (a summary, a
+    /// failure or an empty answer for it), as a start and an end.
+    fn catch_up_custom_in_use(&self, conversation: &ConversationId) -> Option<(i64, i64)> {
+        let controller = &self.catch_up.controller;
+        match controller
+            .empty_window(conversation)
+            .or_else(|| controller.last_window(conversation))
+        {
+            Some(CatchUpWindow::Custom { start_ms, end_ms }) => Some((start_ms, end_ms)),
+            _ => None,
+        }
+    }
+
+    /// Opens the custom range on the range last used in this conversation, or
+    /// on the last 24 hours when there is none.
     fn catch_up_open_picker(&mut self, cx: &mut Context<Self>) {
         self.ensure_catch_up_controls(cx);
-        let defaults = picker::default_fields(current_ms());
+        let conversation = self.models.conversation.summary.id.clone();
+        let defaults = match self.catch_up_custom_in_use(&conversation) {
+            Some((start_ms, end_ms)) => picker::fields_for(start_ms, end_ms),
+            None => picker::default_fields(current_ms()),
+        };
         if let Some(range) = &self.catch_up.picker {
             let texts = [
                 defaults.start_date,
@@ -922,6 +950,7 @@ impl AppWindow {
         let fields = self.catch_up_range_fields(cx)?;
         let range = self.catch_up.picker.as_ref()?;
         let [start_date, start_time, end_date, end_time] = range.fields.clone();
+        let keyed = range.fields.clone();
         let refusal = picker::parse_range(&fields, current_ms(), &SystemZone).err();
         let blocked = refusal.is_some_and(|error| error.blocks_summarize());
         let active = window.is_window_active();
@@ -985,13 +1014,46 @@ impl AppWindow {
                 .flex()
                 .flex_col()
                 .gap_2()
-                .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
-                    match event.keystroke.key.as_str() {
-                        "enter" => this.catch_up_apply_custom(cx),
-                        "escape" => this.catch_up_close_picker(cx),
-                        _ => {}
-                    }
-                }))
+                .on_key_down(cx.listener(
+                    move |this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                        let focused = keyed
+                            .iter()
+                            .position(|field| field.focus_handle(cx).is_focused(window));
+                        match event.keystroke.key.as_str() {
+                            "enter" => this.catch_up_apply_custom(cx),
+                            "escape" => this.catch_up_close_picker(cx),
+                            // Up and Down step the focused field: a day for
+                            // a date, a minute for a time.
+                            key @ ("up" | "down") => {
+                                if let Some(index) = focused {
+                                    let text = keyed[index].read(cx).text();
+                                    let stepped =
+                                        picker::step_field(FIELD_ORDER[index], &text, key == "up");
+                                    keyed[index]
+                                        .update(cx, |field, cx| field.set_text(stepped, cx));
+                                    cx.stop_propagation();
+                                    cx.notify();
+                                }
+                            }
+                            // Tab goes through the four fields in order, and
+                            // out of them from the last (Shift+Tab, the first).
+                            "tab" => {
+                                let next = focused.and_then(|index| {
+                                    if event.keystroke.modifiers.shift {
+                                        index.checked_sub(1)
+                                    } else {
+                                        (index + 1 < keyed.len()).then_some(index + 1)
+                                    }
+                                });
+                                if let Some(next) = next {
+                                    window.focus(&keyed[next].focus_handle(cx), cx);
+                                    cx.stop_propagation();
+                                }
+                            }
+                            _ => {}
+                        }
+                    },
+                ))
                 .child(caption("Start"))
                 .child(pair(
                     shell("catch-up-start-date", start_date),
@@ -1210,33 +1272,80 @@ impl AppWindow {
             }
             Panel::Failed(error) => {
                 let preferences = failure_needs_preferences(&error);
+                let too_far_back = matches!(error, SummarizeError::CouldNotReadThatFarBack);
+                let custom_shown = matches!(shown, CatchUpWindow::Custom { .. });
                 body.child(
                     div()
                         .text_size(typography::label())
                         .text_color(rgb(danger()))
                         .child(self.catch_up_failure_words(&error, &service)),
                 )
-                .child(div().flex().child(if preferences {
-                    secondary_button("catch-up-preferences", "Open Preferences").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.open_settings_window_at(
-                                Some(crate::views::preferences::SettingsSection::CatchUp),
-                                window,
-                                cx,
+                .child(
+                    div()
+                        .flex()
+                        .when(preferences, |row| {
+                            row.child(
+                                secondary_button("catch-up-preferences", "Open Preferences")
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_settings_window_at(
+                                            Some(
+                                                crate::views::preferences::SettingsSection::CatchUp,
+                                            ),
+                                            window,
+                                            cx,
+                                        )
+                                    })),
+                            )
+                        })
+                        // A range too far back is not fixed by trying again:
+                        // a custom range is changed, and any other window is
+                        // changed from the menu.
+                        .when(!preferences && !too_far_back, |row| {
+                            row.child(secondary_button("catch-up-retry", "Try again").on_click(
+                                cx.listener(|this, _, _, cx| this.catch_up_try_again(cx)),
+                            ))
+                        })
+                        .when(too_far_back && custom_shown, |row| {
+                            row.child(
+                                secondary_button("catch-up-change-range", "Change range…")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.catch_up_open_picker(cx)),
+                                    ),
                             )
                         }),
-                    )
-                } else {
-                    secondary_button("catch-up-retry", "Try again")
-                        .on_click(cx.listener(|this, _, _, cx| this.catch_up_try_again(cx)))
-                }))
+                )
             }
             Panel::Empty => {
-                let words = match self.catch_up.controller.empty_window(&conversation) {
+                let empty_window = self.catch_up.controller.empty_window(&conversation);
+                let words = match empty_window {
                     Some(CatchUpWindow::SinceLastRead) | None => NOTHING_NEW,
                     Some(_) => NO_MESSAGES_IN_WINDOW,
                 };
-                body.child(body_text(words))
+                // The menu does not act when the choice already showing is
+                // chosen again, so Summarize looks again at that window (a
+                // custom range is worked out afresh from what was typed).
+                let again = empty_window.unwrap_or(CatchUpWindow::SinceLastRead);
+                let custom = matches!(again, CatchUpWindow::Custom { .. });
+                body.child(body_text(words)).child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            primary_button("catch-up-empty-summarize", "Summarize").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.catch_up_choose_window(again, cx)
+                                }),
+                            ),
+                        )
+                        .when(custom, |row| {
+                            row.child(
+                                secondary_button("catch-up-change-range", "Change range…")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.catch_up_open_picker(cx)),
+                                    ),
+                            )
+                        }),
+                )
             }
         };
         crate::views::right_pane::pane_with_header(
@@ -1513,7 +1622,7 @@ mod tests {
         );
         assert_eq!(
             failure_words(&SummarizeError::CouldNotReadThatFarBack, "Claude Code"),
-            "Couldn't read that far back in this conversation."
+            "Couldn't read that far back in this conversation. Choose a more recent range."
         );
         assert!(failure_needs_preferences(&SummarizeError::NotInstalled));
         assert!(failure_needs_preferences(&SummarizeError::NotSignedIn));

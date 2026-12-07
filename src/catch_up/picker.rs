@@ -124,6 +124,12 @@ pub fn time_text(time: NaiveTime) -> String {
 
 /// The range the picker opens with: the last 24 hours, in local time.
 pub fn default_fields(now_ms: i64) -> RangeFields {
+    fields_for(now_ms - 24 * 60 * 60 * 1000, now_ms)
+}
+
+/// The four texts that name a start and an end, in local time and whole
+/// minutes (the seconds are not typed).
+pub fn fields_for(start_ms: i64, end_ms: i64) -> RangeFields {
     let local = |ms: i64| -> NaiveDateTime {
         Local
             .timestamp_millis_opt(ms)
@@ -131,17 +137,30 @@ pub fn default_fields(now_ms: i64) -> RangeFields {
             .map(|time| time.naive_local())
             .unwrap_or_default()
     };
-    let start = local(now_ms - 24 * 60 * 60 * 1000);
-    let end = local(now_ms);
-    // Whole minutes: the seconds are not typed.
     let trim = |time: NaiveDateTime| time.with_second(0).unwrap_or(time);
-    let (start, end) = (trim(start), trim(end));
+    let (start, end) = (trim(local(start_ms)), trim(local(end_ms)));
     RangeFields {
         start_date: date_text(start.date()),
         start_time: time_text(start.time()),
         end_date: date_text(end.date()),
         end_time: time_text(end.time()),
     }
+}
+
+/// One step up or down in a field: a day for a date, a minute for a time.
+/// Text that cannot be read is left as it is.
+pub fn step_field(field: Field, text: &str, up: bool) -> String {
+    let sign = if up { 1 } else { -1 };
+    match field {
+        Field::StartDate | Field::EndDate => parse_date(text)
+            .and_then(|date| date.checked_add_signed(chrono::Duration::days(sign)))
+            .map(date_text),
+        Field::StartTime | Field::EndTime => parse_time(text).map(|time| {
+            let (stepped, _) = time.overflowing_add_signed(chrono::Duration::minutes(sign));
+            time_text(stepped)
+        }),
+    }
+    .unwrap_or_else(|| text.to_string())
 }
 
 /// The custom window the typed texts name, before it is checked against the
@@ -165,7 +184,16 @@ pub fn parse_range(
     now_ms: i64,
     zone: &dyn LocalZone,
 ) -> Result<(Window, Bounds), RangeError> {
-    let window = typed_window(fields, zone)?;
+    let mut window = typed_window(fields, zone)?;
+    // The end is typed to the minute: an end in the current minute means
+    // now, seconds included, so the newest messages are not cut off.
+    if let Window::Custom { start_ms, end_ms } = &mut window
+        && *end_ms > *start_ms
+        && *end_ms <= now_ms
+        && now_ms < *end_ms + 60_000
+    {
+        *end_ms = now_ms;
+    }
     resolve(window, now_ms, zone)
         .map(|bounds| (window, bounds))
         .map_err(RangeError::Refused)
@@ -243,6 +271,38 @@ mod tests {
     }
 
     #[test]
+    fn an_end_in_the_current_minute_means_now_with_its_seconds() {
+        let now = at(2026, 12, 7, 15) + 41_000;
+        let typed = default_fields(now);
+        let (window, bounds) = parse_range(&typed, now, &SystemZone).unwrap();
+        assert_eq!(bounds.until_ms, Some(now));
+        assert!(matches!(window, Window::Custom { end_ms, .. } if end_ms == now));
+        // An end a minute or more ago stays as typed.
+        let earlier = fields("12/7/2026", "1:00 PM", "12/7/2026", "2:00 PM");
+        let (_, bounds) = parse_range(&earlier, now, &SystemZone).unwrap();
+        assert_eq!(bounds.until_ms, Some(at(2026, 12, 7, 14)));
+    }
+
+    #[test]
+    fn up_and_down_step_a_day_or_a_minute() {
+        assert_eq!(step_field(Field::StartDate, "12/6/2026", true), "12/7/2026");
+        assert_eq!(step_field(Field::EndDate, "12/1/2026", false), "11/30/2026");
+        assert_eq!(step_field(Field::StartTime, "3:30 PM", true), "3:31 PM");
+        assert_eq!(step_field(Field::EndTime, "12:00 AM", false), "11:59 PM");
+        assert_eq!(step_field(Field::EndTime, "nonsense", true), "nonsense");
+    }
+
+    #[test]
+    fn the_fields_of_a_range_read_back_to_it() {
+        let (start, end) = (at(2026, 12, 6, 9), at(2026, 12, 6, 17));
+        let typed = fields_for(start, end);
+        assert_eq!(
+            typed,
+            fields("12/6/2026", "9:00 AM", "12/6/2026", "5:00 PM")
+        );
+    }
+
+    #[test]
     fn each_unreadable_text_is_named() {
         let now = at(2026, 12, 7, 15);
         let ok = default_fields(now);
@@ -287,8 +347,8 @@ mod tests {
     #[test]
     fn an_end_not_after_the_start_is_refused_as_typed() {
         let now = at(2026, 12, 7, 15);
-        for end in ["3:00 PM", "2:00 PM"] {
-            let typed = fields("12/7/2026", "3:00 PM", "12/7/2026", end);
+        for end in ["1:00 PM", "12:00 PM"] {
+            let typed = fields("12/7/2026", "1:00 PM", "12/7/2026", end);
             let error = parse_range(&typed, now, &SystemZone).unwrap_err();
             assert_eq!(error, RangeError::Refused(WindowError::EndNotAfterStart));
             assert_eq!(error.words(), "The end must be after the start.");

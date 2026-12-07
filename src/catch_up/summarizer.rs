@@ -141,7 +141,8 @@ impl SummarizeError {
                 "Couldn't load the messages to summarize. Try again.".to_string()
             }
             Self::CouldNotReadThatFarBack => {
-                "Couldn't read that far back in this conversation.".to_string()
+                "Couldn't read that far back in this conversation. Choose a more recent range."
+                    .to_string()
             }
         }
     }

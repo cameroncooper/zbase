@@ -164,11 +164,11 @@ pub fn resolve(window: Window, now_ms: i64, zone: &dyn LocalZone) -> Result<Boun
             Ok(span(local_moment(zone, yesterday, six_pm)))
         }
         Window::Custom { start_ms, end_ms } => {
-            if end_ms <= start_ms {
-                return Err(WindowError::EndNotAfterStart);
-            }
             if start_ms >= now_ms {
                 return Err(WindowError::StartInFuture);
+            }
+            if end_ms <= start_ms {
+                return Err(WindowError::EndNotAfterStart);
             }
             Ok(Bounds {
                 since_ms: Some(start_ms),
@@ -437,6 +437,24 @@ mod tests {
         assert_eq!(
             WindowError::StartInFuture.words(),
             "No messages in this window."
+        );
+    }
+
+    #[test]
+    fn a_start_in_the_future_is_checked_before_the_end() {
+        let zone = TestZone::fixed(0);
+        let now = utc_ms("2026-12-07 12:00");
+        let start = utc_ms("2026-12-07 13:00");
+        assert_eq!(
+            resolve(
+                Window::Custom {
+                    start_ms: start,
+                    end_ms: start - HOUR_MS
+                },
+                now,
+                &zone
+            ),
+            Err(WindowError::StartInFuture)
         );
     }
 

@@ -126,16 +126,12 @@ pub fn cap_words(details: &SummaryDetails) -> Option<String> {
     }
 }
 
-/// The start and end of what a kept summary covered, as the panel's
-/// caption: "Covers Dec 6, 3:00 PM to Dec 7, 3:00 PM." A window from the read
-/// point covers from its first to its last message.
+/// The times a kept summary actually covered, as the panel's caption: "Covers
+/// Dec 6, 3:00 PM to Dec 7, 3:00 PM." From the oldest to the newest message
+/// sent, in any window (not the window's own start and end).
 pub fn covered_times_words(details: &SummaryDetails) -> Option<String> {
     let now = current_ms();
-    let (from, to) = if details.window.is_time_window() {
-        (details.bounds.since_ms?, details.bounds.until_ms?)
-    } else {
-        (details.first_ms?, details.last_ms?)
-    };
+    let (from, to) = (details.first_ms?, details.last_ms?);
     Some(format!(
         "Covers {} to {}.",
         moment_words(from, now),
@@ -221,6 +217,28 @@ mod tests {
             subtitle_words(&approximate),
             "about 3 messages since your last read"
         );
+    }
+
+    #[test]
+    fn the_caption_names_the_times_actually_covered() {
+        let at = |hour: u32| {
+            Local
+                .with_ymd_and_hms(2026, 12, 6, hour, 0, 0)
+                .earliest()
+                .unwrap()
+                .timestamp_millis()
+        };
+        let mut shown = details(Window::Last24Hours, 3, 3, 3);
+        assert_eq!(covered_times_words(&shown), None);
+        shown.first_ms = Some(at(9));
+        shown.last_ms = Some(at(11));
+        let year = current_ms();
+        let expected = format!(
+            "Covers {} to {}.",
+            moment_words(at(9), year),
+            moment_words(at(11), year)
+        );
+        assert_eq!(covered_times_words(&shown), Some(expected));
     }
 
     #[test]
