@@ -6,6 +6,7 @@ pub mod code_highlight;
 pub mod composer;
 pub mod conversation;
 pub mod github_pr_preview;
+pub mod github_stack_preview;
 pub mod home;
 pub mod inbox;
 pub mod inline_markdown;
