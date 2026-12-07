@@ -11,36 +11,13 @@ impl GithubPrRef {
     /// Parses `github.com/{owner}/{repo}/pull/{number}`, with or without a
     /// scheme or `www.`, ignoring trailing tabs (`/files`) and queries, preserving comment anchors.
     pub fn parse(url: &str) -> Option<Self> {
-        let trimmed = url.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        let after_scheme = ["https://", "http://"]
-            .iter()
-            .find_map(|scheme| lower.starts_with(scheme).then(|| &trimmed[scheme.len()..]))
-            .unwrap_or(trimmed);
-        let (host, path) = after_scheme.split_once('/')?;
-        let host = host.to_ascii_lowercase();
-        if host != "github.com" && host != "www.github.com" {
-            return None;
-        }
-        let path = path.split(['?', '#']).next().unwrap_or_default();
-        let mut segments = path.split('/');
-        let owner = segments.next().filter(|s| is_valid_name(s))?;
-        let repo = segments.next().filter(|s| is_valid_name(s))?;
-        if segments.next() != Some("pull") {
-            return None;
-        }
-        let number = segments
-            .next()
-            .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))?
-            .parse::<u64>()
-            .ok()
-            // GraphQL `Int` is 32-bit; a larger number would fail the whole batch.
-            .filter(|n| *n > 0 && *n <= i32::MAX as u64)?;
+        let (owner, repo, number) = parse_repo_path(url, "pull")?;
         Some(Self {
-            owner: owner.to_string(),
-            repo: repo.to_string(),
+            owner,
+            repo,
             number,
-            comment: trimmed
+            comment: url
+                .trim()
                 .split_once('#')
                 .and_then(|(_, anchor)| GithubCommentRef::parse(anchor)),
         })
@@ -49,6 +26,84 @@ impl GithubPrRef {
     pub fn repo_label(&self) -> String {
         format!("{}/{}", self.owner, self.repo)
     }
+}
+
+/// A stack of pull requests on github.com, identified by its URL path.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct GithubStackRef {
+    pub owner: String,
+    pub repo: String,
+    pub number: u64,
+}
+
+impl GithubStackRef {
+    /// Parses `github.com/{owner}/{repo}/stack/{number}` like `GithubPrRef::parse`.
+    pub fn parse(url: &str) -> Option<Self> {
+        let (owner, repo, number) = parse_repo_path(url, "stack")?;
+        Some(Self {
+            owner,
+            repo,
+            number,
+        })
+    }
+
+    pub fn repo_label(&self) -> String {
+        format!("{}/{}", self.owner, self.repo)
+    }
+
+    pub fn pull(&self, number: u64) -> GithubPrRef {
+        GithubPrRef {
+            owner: self.owner.clone(),
+            repo: self.repo.clone(),
+            number,
+            comment: None,
+        }
+    }
+}
+
+/// A GitHub link that gets a live status card.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum GithubLinkRef {
+    Pull(GithubPrRef),
+    Stack(GithubStackRef),
+}
+
+impl GithubLinkRef {
+    pub fn parse(url: &str) -> Option<Self> {
+        GithubPrRef::parse(url)
+            .map(Self::Pull)
+            .or_else(|| GithubStackRef::parse(url).map(Self::Stack))
+    }
+}
+
+/// `(owner, repo, number)` from `github.com/{owner}/{repo}/{kind}/{number}`.
+fn parse_repo_path(url: &str, kind: &str) -> Option<(String, String, u64)> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let after_scheme = ["https://", "http://"]
+        .iter()
+        .find_map(|scheme| lower.starts_with(scheme).then(|| &trimmed[scheme.len()..]))
+        .unwrap_or(trimmed);
+    let (host, path) = after_scheme.split_once('/')?;
+    let host = host.to_ascii_lowercase();
+    if host != "github.com" && host != "www.github.com" {
+        return None;
+    }
+    let path = path.split(['?', '#']).next().unwrap_or_default();
+    let mut segments = path.split('/');
+    let owner = segments.next().filter(|s| is_valid_name(s))?;
+    let repo = segments.next().filter(|s| is_valid_name(s))?;
+    if segments.next() != Some(kind) {
+        return None;
+    }
+    let number = segments
+        .next()
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))?
+        .parse::<u64>()
+        .ok()
+        // GraphQL `Int` is 32-bit; a larger number would fail the whole batch.
+        .filter(|n| *n > 0 && *n <= i32::MAX as u64)?;
+    Some((owner.to_string(), repo.to_string(), number))
 }
 
 /// The two comment anchors GitHub uses on pull requests.
@@ -149,6 +204,32 @@ pub struct GithubPrPreview {
     pub refreshing: bool,
 }
 
+/// What a stack link preview shows right now. Fetched per viewer and never persisted.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubStackPreview {
+    pub stack: GithubStackRef,
+    /// `None` while the member list is loading.
+    pub members: Option<GithubStackMembers>,
+    /// No GitHub token is available, so the stack cannot be fetched.
+    pub needs_auth: bool,
+    /// Shown status is old and a refresh is in flight.
+    pub refreshing: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubStackMembers {
+    /// The branch the bottom of the stack merges into, e.g. `main`.
+    pub base: String,
+    /// Bottom of the stack first.
+    pub prs: Vec<GithubPrPreview>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GithubLinkPreview {
+    Pull(GithubPrPreview),
+    Stack(GithubStackPreview),
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +286,48 @@ mod tests {
                 plain
             );
         }
+    }
+
+    #[test]
+    fn parses_stack_urls() {
+        let stack = |owner: &str, repo: &str, number| {
+            Some(GithubStackRef {
+                owner: owner.into(),
+                repo: repo.into(),
+                number,
+            })
+        };
+        assert_eq!(
+            GithubStackRef::parse("https://github.com/Chia-Network/ent-wallet/stack/4188"),
+            stack("Chia-Network", "ent-wallet", 4188)
+        );
+        assert_eq!(
+            GithubStackRef::parse("WWW.GitHub.com/o/r/stack/3/?tab=1#top"),
+            stack("o", "r", 3)
+        );
+        for url in [
+            "https://github.com/o/r/stack/",
+            "https://github.com/o/r/stack/0",
+            "https://github.com/o/r/stack/12abc",
+            "https://github.com/o/r/stacks/12",
+            "https://github.com/o/r/pull/12",
+            "https://github.com.evil.io/o/r/stack/12",
+            "https://example.com/o/r/stack/1",
+        ] {
+            assert_eq!(GithubStackRef::parse(url), None, "{url}");
+        }
+        assert_eq!(
+            GithubLinkRef::parse("https://github.com/o/r/stack/5"),
+            stack("o", "r", 5).map(GithubLinkRef::Stack)
+        );
+        assert_eq!(
+            GithubLinkRef::parse("https://github.com/o/r/pull/5"),
+            pr("o", "r", 5).map(GithubLinkRef::Pull)
+        );
+        assert_eq!(
+            GithubLinkRef::parse("https://github.com/o/r/issues/5"),
+            None
+        );
     }
 
     #[test]

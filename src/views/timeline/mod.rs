@@ -1,3 +1,4 @@
+use crate::domain::github_pr::GithubLinkPreview;
 use crate::views::typography;
 pub(crate) mod layout_anchor;
 use crate::util::emoji_aliases::{normalize_emoji_alias, standard_emoji_for_alias};
@@ -28,6 +29,7 @@ use crate::{
         avatar::{Avatar, default_avatar_background},
         border, clipboard_icon, copy_icon, danger, display_image_source, format_duration_ms,
         github_pr_preview::render_github_pr_preview,
+        github_stack_preview::render_github_stack_preview,
         glass_surface_dark, hash_icon,
         inline_markdown::{InlineMarkdownConfig, apply_inline_markdown, remap_source_byte_range},
         link, media_frame, mono_font_family, mono_font_size, new_messages, panel_alt_bg, panel_bg,
@@ -2003,6 +2005,8 @@ impl TimelineList {
         div()
             .flex()
             .flex_col()
+            .w_full()
+            .min_w(px(0.))
             .items_start()
             .gap_1()
             .pt_1()
@@ -2047,8 +2051,23 @@ impl TimelineList {
                             .into_any_element();
                         }
 
-                        if let Some(pr_preview) = preview.github_pr.as_ref() {
-                            return render_github_pr_preview(pr_preview)
+                        if let Some(github) = preview.github.as_ref() {
+                            let card = match github {
+                                GithubLinkPreview::Pull(pr_preview) => {
+                                    render_github_pr_preview(pr_preview)
+                                }
+                                GithubLinkPreview::Stack(stack_preview) => {
+                                    render_github_stack_preview(stack_preview, |pr_url| {
+                                        cx.listener(
+                                            move |this, _: &gpui_kit::ClickEvent, window, cx| {
+                                                this.open_url_or_deep_link(&pr_url, window, cx);
+                                                cx.stop_propagation();
+                                            },
+                                        )
+                                    })
+                                }
+                            };
+                            return card
                                 .id(element_id)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_url_or_deep_link(&url, window, cx);
