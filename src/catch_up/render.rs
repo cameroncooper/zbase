@@ -60,6 +60,8 @@ const MAX_BULLETS: usize = 5;
 const MIN_PARTIAL: usize = 5 * WORD;
 /// The one mark Zbase adds to Claude's words, where it cut.
 const CUT_MARK: char = '…';
+/// No row is longer than this, so text with no spaces still has a limit.
+const ROW_CHARS: usize = 300;
 
 /// What the panel draws and Copy copies: the shaping below, with no fact
 /// about the reader (Zbase removes nothing from Claude's words because of
@@ -84,7 +86,12 @@ pub fn render_summary_for(summary: &Summary, _addressed_to_you: bool) -> Summary
     let mut tldr_text: Option<String> = None;
     if let Some(rest) = rows.first().and_then(|row| tldr_rest(row)) {
         rows.remove(0);
-        tldr_text = Some(rest).filter(|rest| !rest.is_empty());
+        // A first row that is only the label: the next row is the TL;DR.
+        tldr_text = if rest.is_empty() && !rows.is_empty() {
+            Some(rows.remove(0))
+        } else {
+            Some(rest).filter(|rest| !rest.is_empty())
+        };
     }
 
     let has_text = tldr_text
@@ -123,9 +130,9 @@ pub fn render_summary_for(summary: &Summary, _addressed_to_you: bool) -> Summary
             left_out = true;
             break;
         }
-        let shown = cut(&row, limit);
-        remaining = remaining.saturating_sub(cost(&shown));
-        bullets.push(shown);
+        let part = &row[..cut_end(&row, limit)];
+        remaining = remaining.saturating_sub(cost(part));
+        bullets.push(format!("{}{CUT_MARK}", part.trim_end()));
     }
     if left_out
         && let Some(last) = bullets.last_mut()
@@ -168,37 +175,68 @@ fn allowed_characters(text: &str) -> String {
         .collect()
 }
 
-/// One line as a row: bold and backtick marks removed, one leading list
-/// marker removed, a Markdown link shown as its words and its address, and
-/// spaces made single. Nothing else is changed.
+/// One line as a row: one leading list marker removed, bold and code marks
+/// removed where they wrap text as a pair, a Markdown link shown as its words
+/// and its address, spaces made single, and no more than `ROW_CHARS`
+/// characters. Nothing else is changed.
 fn row_text(line: &str) -> String {
-    let line = line.replace("**", "").replace('`', "");
     let line = strip_marker(line.trim());
-    let line = links(line.trim());
-    line.split_whitespace().collect::<Vec<_>>().join(" ")
+    let line = pairs(line.trim(), "**", true);
+    let line = pairs(&line, "`", false);
+    let line = links(&line);
+    let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() > ROW_CHARS {
+        let end = line
+            .char_indices()
+            .nth(ROW_CHARS)
+            .map_or(line.len(), |(at, _)| at);
+        return format!("{}{CUT_MARK}", line[..end].trim_end());
+    }
+    line
 }
 
-/// A single leading "-", "*", "•", "+", or a number followed by "." or ")",
-/// with or without a space after it. A number followed by a digit ("3.5") is
-/// not a marker.
+/// A leading "-", "*", "•" or "+" followed by a space, or a number of one or
+/// two digits followed by "." or ")" and a space. "-5 degrees", "+1 from Bob",
+/// "3.x is end of life" and "2024. A big year" have no marker.
 fn strip_marker(line: &str) -> &str {
     let mut chars = line.chars();
     if let Some(first) = chars.next()
         && matches!(first, '-' | '*' | '•' | '+')
+        && chars.as_str().starts_with(char::is_whitespace)
     {
         return chars.as_str();
     }
     let digits = line.chars().take_while(char::is_ascii_digit).count();
-    if (1..=4).contains(&digits) {
+    if (1..=2).contains(&digits) {
         let mut after = line[digits..].chars();
         if let Some(stop) = after.next()
             && matches!(stop, '.' | ')')
-            && !after.as_str().starts_with(|c: char| c.is_ascii_digit())
+            && after.as_str().starts_with(char::is_whitespace)
         {
             return after.as_str();
         }
     }
     line
+}
+
+/// Where each complete "[words](address)" lies: the positions of "[", "]"
+/// and the closing ")".
+fn link_spans(chars: &[char]) -> Vec<(usize, usize, usize)> {
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while at < chars.len() {
+        if chars[at] == '['
+            && let Some(mid) = (at + 1..chars.len()).find(|&k| chars[k] == ']')
+            && chars.get(mid + 1) == Some(&'(')
+            && let Some(end) = (mid + 2..chars.len()).find(|&k| chars[k] == ')')
+        {
+            spans.push((at, mid, end));
+            at = end + 1;
+            continue;
+        }
+        at += 1;
+    }
+    spans
 }
 
 /// "[words](address)" shown as "words (address)": plain text, never
@@ -208,17 +246,55 @@ fn links(line: &str) -> String {
     let chars: Vec<char> = line.chars().collect();
     let mut out = String::new();
     let mut at = 0;
+    for (open, mid, end) in link_spans(&chars) {
+        out.extend(&chars[at..open]);
+        let words: String = chars[open + 1..mid].iter().collect();
+        let address: String = chars[mid + 2..end].iter().collect();
+        out.push_str(&format!("{} ({})", words.trim(), address.trim()));
+        at = end + 1;
+    }
+    out.extend(&chars[at..]);
+    out
+}
+
+/// `mark` removed only where it wraps text as a pair: the opening mark has no
+/// space after it, the closing mark none before it, and (when `word_edges`)
+/// neither stands against a letter or digit outside the pair, so "2**10" and
+/// "glob **/*.rs" keep their marks. A link's address is never touched.
+fn pairs(line: &str, mark: &str, word_edges: bool) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let mark: Vec<char> = mark.chars().collect();
+    let width = mark.len();
+    let mut guarded = vec![false; chars.len()];
+    for (_, mid, end) in link_spans(&chars) {
+        for slot in &mut guarded[mid + 1..=end] {
+            *slot = true;
+        }
+    }
+    let at_mark = |i: usize| {
+        i + width <= chars.len()
+            && chars[i..i + width] == mark[..]
+            && !guarded[i..i + width].iter().any(|g| *g)
+    };
+    let mut out = String::new();
+    let mut at = 0;
     while at < chars.len() {
-        if chars[at] == '['
-            && let Some(mid) = (at + 1..chars.len()).find(|&k| chars[k] == ']')
-            && chars.get(mid + 1) == Some(&'(')
-            && let Some(end) = (mid + 2..chars.len()).find(|&k| chars[k] == ')')
-        {
-            let words: String = chars[at + 1..mid].iter().collect();
-            let address: String = chars[mid + 2..end].iter().collect();
-            out.push_str(&format!("{} ({})", words.trim(), address.trim()));
-            at = end + 1;
-            continue;
+        if at_mark(at) {
+            let start = at + width;
+            let opens = chars.get(start).is_some_and(|c| !c.is_whitespace())
+                && (!word_edges || at == 0 || !chars[at - 1].is_alphanumeric());
+            if opens
+                && let Some(close) = (start + 1..chars.len()).find(|&k| {
+                    at_mark(k)
+                        && !chars[k - 1].is_whitespace()
+                        && (!word_edges
+                            || chars.get(k + width).is_none_or(|c| !c.is_alphanumeric()))
+                })
+            {
+                out.extend(&chars[start..close]);
+                at = close + width;
+                continue;
+            }
         }
         out.push(chars[at]);
         at += 1;
@@ -226,15 +302,21 @@ fn links(line: &str) -> String {
     out
 }
 
-/// When this (first) row is the TL;DR: ignoring case and anything that is not
-/// a letter, it begins with the letters "tldr". Returns what follows: after
-/// the first colon when only label marks (no letter or digit) stand between
-/// the letters and that colon, otherwise right after the letters.
+/// When this (first) row is the TL;DR: after any marks (a heading, emphasis),
+/// the letters t, l, d, r in that order, any case, with only non-letters
+/// between them, then a character that is not a letter or digit (or the end).
+/// "tldraw" and "TLDRs" are not labels. Returns what follows the label after
+/// any emphasis marks, colon and spaces; empty when the row is only the label.
 fn tldr_rest(row: &str) -> Option<String> {
     let label = ['t', 'l', 'd', 'r'];
+    let body = row.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let prefix = &row[..row.len() - body.len()];
     let mut matched = 0;
-    for (at, c) in row.char_indices() {
+    for (at, c) in body.char_indices() {
         if !c.is_alphabetic() {
+            if matched == 0 {
+                return None;
+            }
             continue;
         }
         let mut lower = c.to_lowercase();
@@ -244,14 +326,25 @@ fn tldr_rest(row: &str) -> Option<String> {
         }
         matched += 1;
         if matched == label.len() {
-            let after = &row[at + c.len_utf8()..];
-            let rest = match after.find([':', '：']) {
-                Some(colon) if !after[..colon].chars().any(char::is_alphanumeric) => {
+            let after = &body[at + c.len_utf8()..];
+            if after.chars().next().is_some_and(char::is_alphanumeric) {
+                return None;
+            }
+            // After the label come marks (a closing bracket or emphasis), an
+            // optional colon, and spaces.
+            let marks = after.len()
+                - after
+                    .trim_start_matches(|c: char| !c.is_alphanumeric())
+                    .len();
+            let rest = match after[..marks].find([':', '：']) {
+                Some(colon) => {
                     let width = after[colon..].chars().next().map_or(1, char::len_utf8);
                     &after[colon + width..]
                 }
-                _ => after,
+                None => after,
             };
+            let emphasis = |c: char| matches!(c, '*' | '_') && prefix.contains(c);
+            let rest = rest.trim_start().trim_start_matches(emphasis);
             return Some(rest.trim().to_string());
         }
     }
@@ -261,23 +354,27 @@ fn tldr_rest(row: &str) -> Option<String> {
 fn is_cjk(c: char) -> bool {
     matches!(
         c,
-        '\u{3000}'..='\u{30FF}'
+        '\u{1100}'..='\u{11FF}'
+            | '\u{3000}'..='\u{33FF}'
             | '\u{3400}'..='\u{4DBF}'
             | '\u{4E00}'..='\u{9FFF}'
-            | '\u{AC00}'..='\u{D7AF}'
+            | '\u{A960}'..='\u{A97F}'
+            | '\u{AC00}'..='\u{D7FF}'
             | '\u{F900}'..='\u{FAFF}'
+            | '\u{FF65}'..='\u{FF9F}'
+            | '\u{20000}'..='\u{3134F}'
     )
 }
 
 /// The size of a run of text in half words: each token (text between spaces)
 /// with anything other than Chinese, Japanese or Korean characters is one
-/// word, and each Chinese, Japanese or Korean character is half a word. Zbase's
-/// own "…" is not counted.
+/// word, and each Chinese, Japanese or Korean character is half a word. A "…"
+/// counts like any other character, Claude's own included.
 fn cost(text: &str) -> usize {
     text.split_whitespace()
         .map(|token| {
             let cjk = token.chars().filter(|c| is_cjk(*c)).count();
-            let other = token.chars().any(|c| !is_cjk(c) && c != CUT_MARK);
+            let other = token.chars().any(|c| !is_cjk(c));
             cjk + if other { WORD } else { 0 }
         })
         .sum()
@@ -285,6 +382,11 @@ fn cost(text: &str) -> usize {
 
 /// The beginning of `text` that costs at most `limit`, then "…".
 fn cut(text: &str, limit: usize) -> String {
+    format!("{}{CUT_MARK}", text[..cut_end(text, limit)].trim_end())
+}
+
+/// Where the beginning of `text` that costs at most `limit` ends.
+fn cut_end(text: &str, limit: usize) -> usize {
     let mut spent = 0;
     let mut end = 0;
     let mut in_token = false;
@@ -314,7 +416,7 @@ fn cut(text: &str, limit: usize) -> String {
         spent += add;
         end = at + c.len_utf8();
     }
-    format!("{}{CUT_MARK}", text[..end].trim_end())
+    end
 }
 
 /// Text held to `limit`: whole when it fits, otherwise cut with a "…".
@@ -379,7 +481,7 @@ mod tests {
         let numbered = shaped("1. First\n2) Second\n3.Third\n4.5 million\n- - twice");
         assert_eq!(
             row_texts(&numbered),
-            ["First", "Second", "Third", "4.5 million", "- twice"]
+            ["First", "Second", "3.Third", "4.5 million", "- twice"]
         );
     }
 
@@ -463,10 +565,13 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_label_row_is_not_shown_and_the_next_row_is_a_bullet() {
+    fn a_row_that_is_only_the_label_hands_the_tldr_to_the_next_row() {
         let view = shaped("TL;DR:\nTL;DR: Alice shipped it.");
-        assert!(view.tldr.is_none());
-        assert_eq!(row_texts(&view), ["TL;DR: Alice shipped it."]);
+        assert_eq!(view.tldr.as_deref(), Some("TL;DR: Alice shipped it."));
+        assert!(row_texts(&view).is_empty());
+        let view = shaped("## TL;DR\nAlice shipped it.\n- Bob wrote notes.");
+        assert_eq!(view.tldr.as_deref(), Some("Alice shipped it."));
+        assert_eq!(row_texts(&view), ["Bob wrote notes."]);
     }
 
     #[test]

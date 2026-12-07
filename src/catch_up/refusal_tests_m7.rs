@@ -494,7 +494,10 @@ fn tldr_an_empty_tldr_is_never_shown() {
             view.tldr.as_deref().is_none_or(|t| !t.trim().is_empty()),
             "{answer:?}"
         );
-        assert_eq!(bullets(&view), ["Alice confirmed Friday."]);
+        // Changed by the team (7 December 2026, row-rules pass): a first row
+        // that is only the label hands the TL;DR to the next row.
+        assert_eq!(view.tldr.as_deref(), Some("Alice confirmed Friday."));
+        assert!(bullets(&view).is_empty());
     }
 }
 
@@ -523,8 +526,9 @@ fn m7_3_markdown_links_and_code_in_the_tldr_are_shown_plain() {
 /// of its first sentence, exactly.
 #[test]
 fn m7_4_a_long_tldr_is_cut_at_its_first_sentence() {
-    let first = sentence("tldrfirst", 20);
-    let second = sentence("tldrsecond", 25);
+    // Words are short ("tf001"): a row is held to 300 characters.
+    let first = sentence("tf", 20);
+    let second = sentence("ts", 25);
     let view = shown(
         &format!("TL;DR: {first} {second}\n- Alice confirmed Friday."),
         false,
@@ -555,16 +559,17 @@ fn e16_a_tldr_of_two_short_sentences_is_kept_whole() {
 /// cut at 35 words with "…", and what is kept is Claude's own beginning.
 #[test]
 fn tldr_never_more_than_35_words() {
-    let long = run_of_words("tldrlong", 50);
+    // Words are short ("tl001"): a row is held to 300 characters.
+    let long = run_of_words("tl", 50);
     let view = shown(&format!("TL;DR: {long}\n- Alice confirmed Friday."), false);
     let tldr = view.tldr.expect("a TL;DR");
     assert!(words(&tldr) <= TLDR_WORD_LIMIT, "{} words", words(&tldr));
     assert!(tldr.ends_with(ELLIPSIS), "a cut is marked: {tldr}");
     assert!(long.starts_with(&without_ellipsis(&tldr)), "{tldr}");
-    assert_eq!(without_ellipsis(&tldr), run_of_words("tldrlong", 35));
+    assert_eq!(without_ellipsis(&tldr), run_of_words("tl", 35));
 
     // A first sentence itself over 35 words is cut the same way.
-    let first = sentence("tldrhuge", 45);
+    let first = sentence("th", 45);
     let view = shown(&format!("TL;DR: {first} Short end.\n- a b."), false);
     let tldr = view.tldr.expect("a TL;DR");
     assert!(words(&tldr) <= TLDR_WORD_LIMIT);
@@ -576,7 +581,7 @@ fn tldr_never_more_than_35_words() {
 fn tldr_sentence_cut_ignores_abbreviations_and_versions() {
     let first =
         "Ship v1.2 of the fictional app on Friday, e.g. the desktop build, after Alice signs off.";
-    let second = sentence("tldrafter", 25);
+    let second = sentence("ta", 25);
     let view = shown(
         &format!("TL;DR: {first} {second}\n- Alice confirmed Friday."),
         false,
@@ -613,7 +618,7 @@ fn tldr_text_without_spaces_is_held_to_70_characters() {
 /// Challenge: the TL;DR is not counted in the bullets' 120 words.
 #[test]
 fn the_tldr_is_not_counted_in_the_120_words() {
-    let tldr = run_of_words("tldrcount", 30);
+    let tldr = run_of_words("tc", 30);
     let answer = format!(
         "TL;DR: {tldr}\n- {}\n- {}\n- {}\n- {}",
         run_of_words("a", 30),
@@ -955,13 +960,11 @@ fn m7_8_bullets_over_120_words_keep_the_first_in_order() {
 /// the total holds to 120 words, in order, the first kept.
 #[test]
 fn m7_8_long_multi_sentence_bullets_are_cut_at_their_first_sentence() {
-    let firsts: Vec<String> = (0..5)
-        .map(|k| sentence(&format!("first{k}x"), 12))
-        .collect();
+    let firsts: Vec<String> = (0..5).map(|k| sentence(&format!("f{k}"), 12)).collect();
     let answer = firsts
         .iter()
         .enumerate()
-        .map(|(k, first)| format!("- {first} {}", sentence(&format!("rest{k}x"), 25)))
+        .map(|(k, first)| format!("- {first} {}", sentence(&format!("r{k}"), 25)))
         .collect::<Vec<_>>()
         .join("\n");
     let view = shown(&answer, true);
@@ -1038,11 +1041,11 @@ fn m7_9_a_single_huge_bullet_is_cut_to_30_words() {
 /// "…".
 #[test]
 fn a_bullet_with_a_long_first_sentence_is_cut_to_30_words() {
-    let first = sentence("longfirst", 40);
+    let first = sentence("lf", 40);
     let view = shown(&format!("- {first} Then more."), true);
     let bullet = &bullets(&view)[0];
     assert!(bullet.ends_with(ELLIPSIS));
-    assert_eq!(without_ellipsis(bullet), run_of_words("longfirst", 30));
+    assert_eq!(without_ellipsis(bullet), run_of_words("lf", 30));
 }
 
 /// Challenge: the bullet sentence cut ignores "e.g." and version numbers.

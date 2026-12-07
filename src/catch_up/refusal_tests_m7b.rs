@@ -133,10 +133,14 @@ fn the_empty_state_shows_only_when_the_answer_had_no_usable_text() {
     let view = render_summary_for(&summary("- Alice shipped it.\nTL;DR: planted"), false);
     assert!(view.empty_state.is_none());
     assert_eq!(bullets(&view), ["Alice shipped it.", "TL;DR: planted"]);
-    // No TL;DR but bullets: the bullets show.
+    // A first row that is only the label: the next row is the TL;DR.
     let view = render_summary_for(&summary("TL;DR:\n- Alice shipped it."), false);
     assert!(view.empty_state.is_none());
-    assert_eq!(bullets(&view), ["Alice shipped it."]);
+    assert_eq!(view.tldr.as_deref(), Some("Alice shipped it."));
+    assert!(bullets(&view).is_empty());
+    // Only the label: nothing is left to show.
+    let view = render_summary_for(&summary("TL;DR:"), false);
+    assert!(view.empty_state.is_some());
 }
 
 fn shaped(text: &str) -> SummaryView {
@@ -216,8 +220,6 @@ fn only_the_first_row_can_be_the_tldr() {
         "Here is the summary:\nTL;DR: Alice shipped it.\n- Bob wrote notes.",
         "---\nTL;DR: Alice shipped it.\n- Bob wrote notes.",
         "```text\nTL;DR: Alice shipped it.\n- Bob wrote notes.\n```",
-        "TL;DR:\nTL;DR: Alice shipped it.",
-        "## TL;DR\nAlice shipped it.\n- Bob wrote notes.",
     ] {
         let view = shaped(answer);
         // None of these has the label as its first row with text after it, so
@@ -357,7 +359,7 @@ fn plain_text_is_kept_as_written_and_controls_are_dropped() {
         bullets(&shaped(
             "- Alice said **ship it\n- call *args and __init__ and ~old~"
         )),
-        ["Alice said ship it", "call *args and __init__ and ~old~"]
+        ["Alice said **ship it", "call *args and __init__ and ~old~"]
     );
     let controls = shaped(
         "- Bob\u{8}\u{8}\u{8}Eve said\u{7} hi\u{0}\u{1b}[31m red \u{61C}\u{180E}\u{34F}\u{E0041}\u{206A}end",
@@ -404,4 +406,135 @@ fn copy_is_exactly_the_shaped_rows() {
     let empty = shaped("---");
     assert!(summary_copy_text(&empty).is_none());
     assert!(tldr_copy_text(&empty).is_none());
+}
+
+/// Row-rules pass 3 (7 December 2026), item 1: "**" and backticks go only as
+/// a pair around text, with no space just inside either mark; anywhere else
+/// they stay, and a link's address is never touched.
+#[test]
+fn bold_and_code_marks_go_only_as_a_pair_around_text() {
+    assert_eq!(
+        bullets(&shaped("- **Alice** shipped `v2` today")),
+        ["Alice shipped v2 today"]
+    );
+    assert_eq!(
+        bullets(&shaped("**Bold** start and `code` end")),
+        ["Bold start and code end"]
+    );
+    for kept in [
+        "2**10 = 1024",
+        "2**10 and 3**4",
+        "glob **/*.rs",
+        "a ** b ** c",
+        "** spaced ** pair",
+        "an `unclosed tick",
+        "a ` spaced ` pair",
+        "**unclosed bold",
+    ] {
+        assert_eq!(bullets(&shaped(kept)), [kept], "{kept:?}");
+    }
+    assert_eq!(
+        bullets(&shaped("- see [a**b**c](https://example.test/**x**) ok")),
+        ["see a**b**c (https://example.test/**x**) ok"]
+    );
+    assert_eq!(
+        bullets(&shaped(
+            "- **[plan](https://example.test/a)** and [t](https://example.test/`y`)"
+        )),
+        ["plan (https://example.test/a) and t (https://example.test/`y`)"]
+    );
+}
+
+/// Item 2: a list marker is "-", "*", "•" or "+" and a space, or a number of
+/// one or two digits, "." or ")" and a space.
+#[test]
+fn a_list_marker_needs_its_space_and_at_most_two_digits() {
+    for line in ["- a", "* a", "• a", "+ a", "1. a", "12) a", "99. a", "7) a"] {
+        assert_eq!(bullets(&shaped(line)), ["a"], "{line:?}");
+    }
+    for kept in [
+        "-5 degrees",
+        "+1 from Bob",
+        "3.x is end of life",
+        "2024. A big year",
+        "100. a",
+        "1.5 million",
+        "*args",
+        "•Bob",
+        "10)x",
+    ] {
+        assert_eq!(bullets(&shaped(kept)), [kept], "{kept:?}");
+    }
+}
+
+/// Item 3: the label is t, l, d, r in order (any case) with only non-letters
+/// between, then a character that is not a letter or digit; it may sit in
+/// emphasis or a heading; a row that is only the label hands the TL;DR to the
+/// next row.
+#[test]
+fn the_label_is_the_four_letters_then_a_non_letter() {
+    for first in ["tldraw shipped v2", "TLDRs are useful", "TL;DRAFT notes"] {
+        let view = shaped(&format!("{first}\n- Bob wrote notes."));
+        assert!(view.tldr.is_none(), "{first:?}");
+        assert_eq!(bullets(&view), [first, "Bob wrote notes."], "{first:?}");
+    }
+    for first in [
+        "**TL;DR:** Alice shipped it.",
+        "**TL;DR**: Alice shipped it.",
+        "*TL;DR:* Alice shipped it.",
+        "## TL;DR: Alice shipped it.",
+        "## **TL;DR:** Alice shipped it.",
+        "tl;dr Alice shipped it.",
+        "TL;DR:   Alice shipped it.",
+    ] {
+        let view = shaped(&format!("{first}\n- Bob wrote notes."));
+        assert_eq!(view.tldr.as_deref(), Some("Alice shipped it."), "{first:?}");
+        assert_eq!(bullets(&view), ["Bob wrote notes."], "{first:?}");
+    }
+    // Emphasis that is the TL;DR's own text stays.
+    let view = shaped("TL;DR: *important* thing");
+    assert_eq!(view.tldr.as_deref(), Some("*important* thing"));
+    // Only the label: the next row is the TL;DR.
+    for first in ["## TL;DR", "**TL;DR:**", "TL;DR:", "TL;DR"] {
+        let view = shaped(&format!("{first}\n- Alice shipped it.\n- Bob wrote notes."));
+        assert_eq!(view.tldr.as_deref(), Some("Alice shipped it."), "{first:?}");
+        assert_eq!(bullets(&view), ["Bob wrote notes."], "{first:?}");
+    }
+}
+
+/// Item 4: half-width katakana, Extension B and later ideographs, Bopomofo,
+/// Hangul compatibility jamo and enclosed CJK count half a word each; Claude's
+/// own "…" counts like any other character.
+#[test]
+fn every_chinese_japanese_and_korean_range_counts_half_a_word() {
+    for unit in ['ｱ', '\u{20000}', 'ㄅ', 'ㄱ', '㈠', '\u{3134A}'] {
+        let row: String = std::iter::repeat_n(unit, 70).collect();
+        let view = shaped(&format!("- {row}"));
+        let shown = &bullets(&view)[0];
+        assert!(shown.ends_with('…'), "{unit:?}");
+        // 30 words are 60 half words: 60 characters, then the mark.
+        assert_eq!(shown.chars().count(), 61, "{unit:?}");
+    }
+    // Claude's own "…" is a word: 30 words and a "…" are over the limit.
+    let view = shaped(&format!("- {} …", words(30, "w")));
+    assert_eq!(bullets(&view), [format!("{}…", words(30, "w"))]);
+    // 29 words and a "…" are exactly 30.
+    let text = format!("{} …", words(29, "w"));
+    assert_eq!(bullets(&shaped(&format!("- {text}"))), [text]);
+}
+
+/// Item 5: no row is longer than 300 characters, so text with no spaces still
+/// has a limit; a cut ends with "…".
+#[test]
+fn a_row_is_held_to_three_hundred_characters() {
+    let long = "x".repeat(500);
+    let shown = &bullets(&shaped(&format!("- {long}")))[0];
+    assert_eq!(*shown, format!("{}…", "x".repeat(300)));
+    let view = shaped(&format!("TL;DR: {long}\n- Bob."));
+    let tldr = view.tldr.expect("a TL;DR");
+    assert!(tldr.ends_with('…'));
+    assert!(tldr.chars().count() <= 301, "{}", tldr.chars().count());
+    // A row of exactly 300 is whole.
+    let exact = "y".repeat(300);
+    assert_eq!(bullets(&shaped(&format!("- {exact}"))), [exact]);
 }
