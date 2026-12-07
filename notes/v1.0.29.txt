@@ -1,0 +1,10 @@
+## What's Changed
+* Animate GIF custom emoji in message text by @greimela in https://github.com/cameroncooper/zbase/pull/104
+* Add Show unread only to the conversation list by @vskapoor in https://github.com/cameroncooper/zbase/pull/107
+* Add clipboard context menus by @emlowe in https://github.com/cameroncooper/zbase/pull/106
+* feat(GithubPrService): preview GitHub stack links as a PR ladder by @greimela in https://github.com/cameroncooper/zbase/pull/108
+
+## New Contributors
+* @vskapoor made their first contribution in https://github.com/cameroncooper/zbase/pull/107
+
+**Full Changelog**: https://github.com/cameroncooper/zbase/compare/v1.0.28...v1.0.29
