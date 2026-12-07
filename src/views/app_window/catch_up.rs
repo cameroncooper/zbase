@@ -317,8 +317,11 @@ impl AppWindow {
             },
             _ => (None, None, bounds.since_ms, bounds.until_ms),
         };
-        let approximate =
-            window == CatchUpWindow::SinceLastRead && point.is_some_and(|point| point.approximate);
+        // On a re-read, whether the question's own count was approximate (its
+        // stored read point), not the current point's.
+        let approximate = range.approximate.unwrap_or(
+            window == CatchUpWindow::SinceLastRead && point.is_some_and(|point| point.approximate),
+        );
         self.catch_up.approximate.insert(attempt, approximate);
         let events = self.backend_router.apply_effects(&[Effect::Backend(
             BackendCommand::LoadCatchUpSpan {
@@ -406,6 +409,20 @@ impl AppWindow {
             attempt,
             span,
         );
+        // A "Don't ask again" tick made on a Send that waited for its re-read
+        // is saved now that the run it was for has been dispatched.
+        if self
+            .catch_up
+            .controller
+            .take_dont_ask_to_save(&conversation)
+        {
+            self.models
+                .settings
+                .catch_up
+                .dont_ask
+                .insert(conversation.0.clone());
+            self.persist_settings();
+        }
         self.run_catch_up_step(conversation, step, false);
     }
 
@@ -951,8 +968,12 @@ impl AppWindow {
     }
 
     /// The custom range: a start and an end, each a date and a time, checked
-    /// as they are typed. The refusal shows under the fields and Summarize
-    /// stays off until the range can be used.
+    /// as they are typed. The refusal always shows under the fields while the
+    /// range is refused. Summarize is off while the range cannot be used (an
+    /// unreadable text, an end not after the start); a start that has not
+    /// happened yet is refused in words but Summarize stays on. A click that
+    /// finds the range refused at that moment (the clock moved since the last
+    /// draw) draws the picker again so the refusal shows, never nothing.
     fn render_catch_up_picker(
         &mut self,
         window: &Window,

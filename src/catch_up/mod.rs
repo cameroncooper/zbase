@@ -36,3 +36,5 @@ mod refusal_tests;
 mod refusal_tests_m5;
 #[cfg(test)]
 mod refusal_tests_m6;
+#[cfg(test)]
+mod refusal_tests_send_gate;

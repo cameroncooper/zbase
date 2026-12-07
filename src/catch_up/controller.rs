@@ -168,9 +168,11 @@ pub struct SummaryDetails {
 struct Reread {
     /// The newest message number the question counted (since last read).
     newest: Option<u64>,
-    /// What the question was about to send, and how many messages it counted.
+    /// What the question was about to send, and the exact messages it counted.
     request: SummaryRequest,
-    count: usize,
+    counted: Counted,
+    /// Whether the question's count was approximate (from its read point).
+    approximate: bool,
 }
 
 /// The range a re-read must cover: the read point the question counted from
@@ -179,6 +181,50 @@ struct Reread {
 pub struct SpanRange {
     pub point: Option<MessageId>,
     pub at_or_before: Option<MessageId>,
+    /// On a re-read, whether the question's own count was approximate.
+    pub approximate: Option<bool>,
+}
+
+/// The exact messages (by message id, never by text) counted for a person's
+/// confirmed window: the count they saw on the question they answered with
+/// Send, or, under "Don't ask again", the count recorded when the run starts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Counted {
+    /// The attempt the count belongs to.
+    pub attempt: u64,
+    /// The id of each message of the request, in the same order.
+    pub ids: Vec<String>,
+    /// "N messages" as shown.
+    pub count: usize,
+    /// "from M people" as shown.
+    pub people: usize,
+}
+
+/// A gathered set that may become a run, only through `dispatch_counted`.
+pub(crate) struct Gathered {
+    pub attempt: u64,
+    pub request: SummaryRequest,
+    pub times: Vec<Option<i64>>,
+    pub ids: Vec<String>,
+    pub details: SummaryDetails,
+    pub point: Option<MessageId>,
+}
+
+/// What entitles a gathered set to be dispatched.
+pub(crate) enum Basis {
+    /// The question the person answered with Send, in this same attempt: the
+    /// set must be exactly what was counted.
+    Question(Counted),
+    /// The same, for a Send answered after a re-read of the question: the
+    /// question belongs to an earlier attempt and the set must still be
+    /// exactly what it counted.
+    Reread(Counted),
+    /// A resend of a run already dispatched, shrunk to its newest messages
+    /// (the assistant said it was too large): a suffix of what was counted.
+    Recut(Counted),
+    /// "Don't ask again": the count is recorded now, when the run starts, and
+    /// is the one the panel then shows.
+    Recorded,
 }
 
 /// How long gathered messages stay fresh enough to send from the confirm step.
@@ -208,6 +254,8 @@ enum State {
         details: SummaryDetails,
         /// The read point the question counted from (since last read).
         point: Option<MessageId>,
+        /// The exact messages the question counted.
+        counted: Counted,
         /// When the messages were gathered; a Send long after reads them again.
         gathered: std::time::Instant,
     },
@@ -216,6 +264,9 @@ enum State {
         request: SummaryRequest,
         times: Vec<Option<i64>>,
         details: SummaryDetails,
+        point: Option<MessageId>,
+        /// What was counted for this run (the ids sent).
+        counted: Counted,
         retried: bool,
     },
     Ready {
@@ -237,6 +288,14 @@ pub struct CatchUpController {
     /// worked out when it was chosen, so "Try again" and a re-read after a
     /// long wait cover exactly the same messages.
     last_window: HashMap<ConversationId, (Window, Bounds)>,
+    /// "Don't ask again" ticked on a Send that is waiting for its re-read: it
+    /// is saved only if what the question counted is then dispatched.
+    pending_tick: HashSet<ConversationId>,
+    /// A tick whose run was dispatched, for the window to save.
+    tick_to_save: HashSet<ConversationId>,
+    /// The read point and range of a re-read, kept if it fails, so Try again
+    /// re-reads the same range and compares with the same question.
+    retry: HashMap<ConversationId, (Option<MessageId>, Reread)>,
 }
 
 /// A window from the read point has no time bounds.
@@ -251,6 +310,9 @@ impl CatchUpController {
             service_name: service_name.to_string(),
             states: HashMap::new(),
             last_window: HashMap::new(),
+            pending_tick: HashSet::new(),
+            tick_to_save: HashSet::new(),
+            retry: HashMap::new(),
             next_attempt: 1,
         }
     }
@@ -314,6 +376,18 @@ impl CatchUpController {
         let attempt = self.take_attempt();
         self.last_window
             .insert(conversation.clone(), (window, bounds));
+        // Any tick waiting on an earlier re-read is dropped; a re-read that
+        // fails is kept, so the same range is read again.
+        self.pending_tick.remove(conversation);
+        match &reread {
+            Some(reread) => {
+                self.retry
+                    .insert(conversation.clone(), (point.clone(), reread.clone()));
+            }
+            None => {
+                self.retry.remove(conversation);
+            }
+        }
         self.set(
             conversation,
             State::Gathering {
@@ -357,10 +431,30 @@ impl CatchUpController {
             | State::Confirming { .. }
             | State::Ready { .. }
             | State::Empty { .. } => Step::Nothing,
+            // A failed re-read of a question: the same range again.
+            State::Failed(_) if self.retry.contains_key(conversation) => {
+                self.restart_failed(conversation)
+            }
             State::Idle | State::Failed(_) => {
                 self.start(conversation, Window::SinceLastRead, NO_BOUNDS, None, None)
             }
         }
+    }
+
+    /// Reads the failed attempt again: the same window with the same start
+    /// and end and, after a failed re-read, the same read point and the same
+    /// question to compare with.
+    fn restart_failed(&mut self, conversation: &ConversationId) -> Step {
+        let (window, bounds) = self
+            .last_window
+            .get(conversation)
+            .copied()
+            .unwrap_or((Window::SinceLastRead, NO_BOUNDS));
+        let (point, reread) = match self.retry.get(conversation).cloned() {
+            Some((point, reread)) => (point, Some(reread)),
+            None => (None, None),
+        };
+        self.start(conversation, window, bounds, point, reread)
     }
 
     /// Opening the panel afresh: a "nothing found" answer from an earlier
@@ -378,14 +472,7 @@ impl CatchUpController {
             return Step::Nothing;
         }
         match self.state(conversation) {
-            State::Failed(_) => {
-                let (window, bounds) = self
-                    .last_window
-                    .get(conversation)
-                    .copied()
-                    .unwrap_or((Window::SinceLastRead, NO_BOUNDS));
-                self.start(conversation, window, bounds, None, None)
-            }
+            State::Failed(_) => self.restart_failed(conversation),
             _ => self.click(settings, conversation),
         }
     }
@@ -484,6 +571,7 @@ impl CatchUpController {
                     .as_ref()
                     .and_then(|reread| reread.newest)
                     .map(|newest| MessageId::new(newest.to_string())),
+                approximate: reread.as_ref().map(|reread| reread.approximate),
             },
             _ => SpanRange::default(),
         }
@@ -550,6 +638,9 @@ impl CatchUpController {
             _ => return Step::Nothing,
         };
         let fence = reread.as_ref().and_then(|reread| reread.newest);
+        // A tick waiting on this re-read is used or dropped here, whatever
+        // the outcome: it is saved only if a run is dispatched.
+        let tick = self.pending_tick.remove(conversation);
         let span = match span {
             Ok(span) if span.complete => span,
             Err(SpanError::TooFarBack) => {
@@ -567,6 +658,8 @@ impl CatchUpController {
                 return Step::Nothing;
             }
         };
+        // The read worked: nothing is left to retry from.
+        self.retry.remove(conversation);
         let built = build_request(conversation, &span, &window, &bounds, fence);
         if built.request.entries.is_empty() {
             self.set(conversation, State::Empty { window });
@@ -596,36 +689,164 @@ impl CatchUpController {
         // A re-read that finds something other than what the question counted
         // (a message edited, deleted or cut since) is asked about again, even
         // with "Don't ask again": only what was counted leaves unasked.
-        let changed = reread
-            .as_ref()
-            .is_some_and(|reread| reread.request != built.request || reread.count != built.count);
-        if settings.dont_ask.contains(&conversation.0) && !changed {
-            let request = built.request;
-            self.set(
-                conversation,
-                State::Loading {
-                    attempt,
-                    request: request.clone(),
-                    times: built.times,
-                    details,
-                    retried: false,
-                },
-            );
-            Step::Dispatch { attempt, request }
-        } else {
-            self.set(
-                conversation,
-                State::Confirming {
-                    attempt,
-                    request: built.request,
-                    times: built.times,
-                    details,
-                    point,
-                    gathered: std::time::Instant::now(),
-                },
-            );
-            Step::Nothing
+        let changed = reread.as_ref().is_some_and(|reread| {
+            reread.request != built.request || reread.counted.ids != built.ids
+        });
+        let dont_ask = settings.dont_ask.contains(&conversation.0);
+        let set = Gathered {
+            attempt,
+            request: built.request,
+            times: built.times,
+            ids: built.ids,
+            details,
+            point,
+        };
+        // Every path to a run goes through `dispatch_counted`. Here: with
+        // "Don't ask again" saved, the count is recorded now; after a re-read
+        // of a question, only exactly what the question counted goes, and
+        // only when the person's Send carried the tick (or it was saved).
+        let basis = match (reread, changed) {
+            (None, _) if dont_ask => Some(Basis::Recorded),
+            (Some(reread), false) if dont_ask || tick => Some(Basis::Reread(reread.counted)),
+            _ => None,
+        };
+        let reread_tick = tick && matches!(basis, Some(Basis::Reread(_)));
+        let step = match basis {
+            Some(basis) => self.dispatch_counted(conversation, set, basis, false),
+            None => self.ask(conversation, set),
+        };
+        if reread_tick && matches!(step, Step::Dispatch { .. }) {
+            self.tick_to_save.insert(conversation.clone());
         }
+        step
+    }
+
+    /// A tick the person made on a Send whose run was then dispatched after a
+    /// re-read, for the window to save (it is never saved otherwise).
+    pub fn take_dont_ask_to_save(&mut self, conversation: &ConversationId) -> bool {
+        self.tick_to_save.remove(conversation)
+    }
+
+    /// The exact message ids the open question counted, or the run in
+    /// progress was dispatched for.
+    pub fn counted_ids(&self, conversation: &ConversationId) -> Option<&[String]> {
+        match self.state(conversation) {
+            State::Confirming { counted, .. } | State::Loading { counted, .. } => {
+                Some(&counted.ids)
+            }
+            _ => None,
+        }
+    }
+
+    /// Shows the question for a gathered set: what it counts is what a Send on
+    /// it may dispatch.
+    fn ask(&mut self, conversation: &ConversationId, set: Gathered) -> Step {
+        let counted = Counted {
+            attempt: set.attempt,
+            ids: set.ids,
+            count: set.details.count,
+            people: set.details.people,
+        };
+        self.set(
+            conversation,
+            State::Confirming {
+                attempt: set.attempt,
+                request: set.request,
+                times: set.times,
+                details: set.details,
+                point: set.point,
+                counted,
+                gathered: std::time::Instant::now(),
+            },
+        );
+        Step::Nothing
+    }
+
+    /// THE GATE: the only place a gathered set becomes a run, and so the only
+    /// place `Step::Dispatch` is built. Every path that sends (a Send, the
+    /// automatic resend, the recut, a saved "Don't ask again") comes here, and
+    /// a later feature that sends messages (M8's questions) must come here
+    /// too, never build a dispatch of its own.
+    ///
+    /// It dispatches only a counted set: the exact message ids counted for the
+    /// person's confirmed window. Anything else (a set that differs from its
+    /// counted ids, one with no record, one from an older attempt, one whose
+    /// ids and request disagree) is refused: nothing is dispatched and the
+    /// set is shown as a fresh question with its own count.
+    pub(crate) fn dispatch_counted(
+        &mut self,
+        conversation: &ConversationId,
+        set: Gathered,
+        basis: Basis,
+        retried: bool,
+    ) -> Step {
+        let consistent = !set.ids.is_empty()
+            && set.ids.len() == set.request.entries.len()
+            && set.ids.len() == set.times.len();
+        let counted = if consistent {
+            match basis {
+                Basis::Recorded => Some(Counted {
+                    attempt: set.attempt,
+                    ids: set.ids.clone(),
+                    count: set.details.count,
+                    people: set.details.people,
+                }),
+                Basis::Question(counted)
+                    if counted.attempt == set.attempt
+                        && counted.ids == set.ids
+                        && counted.count == set.details.count
+                        && counted.people == set.details.people =>
+                {
+                    Some(counted)
+                }
+                Basis::Reread(counted)
+                    if counted.attempt < set.attempt
+                        && counted.ids == set.ids
+                        && counted.count == set.details.count
+                        && counted.people == set.details.people =>
+                {
+                    Some(Counted {
+                        attempt: set.attempt,
+                        ..counted
+                    })
+                }
+                Basis::Recut(counted)
+                    if counted.attempt == set.attempt && counted.ids.ends_with(&set.ids) =>
+                {
+                    Some(Counted {
+                        ids: set.ids.clone(),
+                        ..counted
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let Some(counted) = counted else {
+            return self.ask(conversation, set);
+        };
+        let Gathered {
+            attempt,
+            request,
+            times,
+            details,
+            point,
+            ..
+        } = set;
+        self.set(
+            conversation,
+            State::Loading {
+                attempt,
+                request: request.clone(),
+                times,
+                details,
+                point,
+                counted,
+                retried,
+            },
+        );
+        Step::Dispatch { attempt, request }
     }
 
     /// The person's Send on the confirm step.
@@ -644,14 +865,12 @@ impl CatchUpController {
             times,
             details,
             point,
+            counted,
             gathered,
         } = self.state(conversation).clone()
         else {
             return Step::Nothing;
         };
-        if dont_ask_again {
-            settings.dont_ask.insert(conversation.0.clone());
-        }
         // The question sat open a while (the panel hidden behind a thread, say):
         // messages may have been edited or deleted since, so they are read again
         // before anything leaves, over exactly the range the question counted:
@@ -667,27 +886,41 @@ impl CatchUpController {
             let reread = Reread {
                 newest,
                 request,
-                count: details.count,
+                counted,
+                approximate: details.approximate,
             };
-            return self.start(
+            let step = self.start(
                 conversation,
                 details.window,
                 details.bounds,
                 point,
                 Some(reread),
             );
+            // The tick waits for the re-read: saved only if the run goes.
+            if dont_ask_again {
+                self.pending_tick.insert(conversation.clone());
+            }
+            return step;
         }
-        self.set(
+        let ids = counted.ids.clone();
+        let step = self.dispatch_counted(
             conversation,
-            State::Loading {
+            Gathered {
                 attempt,
-                request: request.clone(),
+                request,
                 times,
+                ids,
                 details,
-                retried: false,
+                point,
             },
+            Basis::Question(counted),
+            false,
         );
-        Step::Dispatch { attempt, request }
+        // "Don't ask again" is saved only when something is dispatched.
+        if dont_ask_again && matches!(step, Step::Dispatch { .. }) {
+            settings.dont_ask.insert(conversation.0.clone());
+        }
+        step
     }
 
     /// Makes the open Send question older than its freshness limit, so the
@@ -701,6 +934,8 @@ impl CatchUpController {
 
     /// Cancel on the confirm step, or while gathering: nothing is sent.
     pub fn cancel(&mut self, conversation: &ConversationId) {
+        // A tick that was waiting on a re-read is never saved by a cancel.
+        self.pending_tick.remove(conversation);
         if matches!(
             self.state(conversation),
             State::Confirming { .. } | State::Gathering { .. }
@@ -729,6 +964,8 @@ impl CatchUpController {
             request,
             times,
             details,
+            point,
+            counted,
             retried,
         } = self.state(conversation).clone()
         else {
@@ -745,17 +982,21 @@ impl CatchUpController {
             // One automatic resend per attempt, so a summary is sent at most
             // twice without the person asking again.
             Err(SummarizeError::Unreachable | SummarizeError::ServiceError) if !retried => {
-                self.set(
+                // The same set again, through the gate.
+                let ids = counted.ids.clone();
+                return self.dispatch_counted(
                     conversation,
-                    State::Loading {
+                    Gathered {
                         attempt,
-                        request: request.clone(),
+                        request,
                         times,
+                        ids,
                         details,
-                        retried: true,
+                        point,
                     },
+                    Basis::Question(counted),
+                    true,
                 );
-                return Step::Dispatch { attempt, request };
             }
             // Too large: the newest half of what the person confirmed, so
             // nothing new leaves; the panel then says what it covers.
@@ -767,17 +1008,20 @@ impl CatchUpController {
                     first_ms: times.iter().flatten().copied().min(),
                     ..details
                 };
-                self.set(
+                let ids: Vec<String> = counted.ids.iter().skip(dropped).cloned().collect();
+                return self.dispatch_counted(
                     conversation,
-                    State::Loading {
+                    Gathered {
                         attempt,
-                        request: request.clone(),
+                        request,
                         times,
+                        ids,
                         details,
-                        retried: true,
+                        point,
                     },
+                    Basis::Recut(counted),
+                    true,
                 );
-                return Step::Dispatch { attempt, request };
             }
             Err(error) => self.set(conversation, State::Failed(error)),
         }
@@ -789,11 +1033,15 @@ impl CatchUpController {
     pub fn settings_changed(&mut self, settings: &CatchUpSettings) {
         if !settings.enabled {
             self.states.clear();
+            self.pending_tick.clear();
+            self.retry.clear();
             return;
         }
         if !settings.assistant_ready {
             self.states
                 .retain(|_, state| matches!(state, State::Ready { .. }));
+            self.pending_tick.clear();
+            self.retry.clear();
         }
     }
 
@@ -802,6 +1050,8 @@ impl CatchUpController {
     pub fn left(&mut self, conversation: &ConversationId) {
         // Gathering is dropped too, so a span that arrives after leaving finds
         // no attempt waiting and never becomes a question asked while away.
+        self.pending_tick.remove(conversation);
+        self.retry.remove(conversation);
         if matches!(
             self.state(conversation),
             State::Gathering { .. }
@@ -874,6 +1124,8 @@ struct BuiltRequest {
     request: SummaryRequest,
     /// The time of each message of the request, in the same order.
     times: Vec<Option<i64>>,
+    /// The message id of each message of the request, in the same order.
+    ids: Vec<String>,
     /// Messages in the window that may travel, before the caps.
     count: usize,
     people: usize,
@@ -1008,7 +1260,7 @@ fn build_request(
     bounds: &Bounds,
     fence: Option<u64>,
 ) -> BuiltRequest {
-    let mut kept: Vec<(Option<i64>, Option<u64>, TranscriptEntry)> = span
+    let mut kept: Vec<(Option<i64>, Option<u64>, String, TranscriptEntry)> = span
         .entries
         .iter()
         .filter(|entry| inside_window(window, bounds, entry))
@@ -1019,6 +1271,7 @@ fn build_request(
                 (
                     entry.record.timestamp_ms,
                     entry.record.id.0.parse::<u64>().ok(),
+                    entry.record.id.0.clone(),
                     item,
                 )
             })
@@ -1030,16 +1283,17 @@ fn build_request(
     }
     let mut text_len: usize = kept
         .iter()
-        .map(|(_, _, entry)| entry_characters(entry))
+        .map(|(_, _, _, entry)| entry_characters(entry))
         .sum();
     while text_len > CHARACTER_CAP && kept.len() > 1 {
-        text_len -= entry_characters(&kept[0].2);
+        text_len -= entry_characters(&kept[0].3);
         kept.remove(0);
     }
-    let newest_id = kept.iter().filter_map(|(_, id, _)| *id).max();
+    let newest_id = kept.iter().filter_map(|(_, id, _, _)| *id).max();
+    let ids: Vec<String> = kept.iter().map(|(_, _, id, _)| id.clone()).collect();
     let (times, entries): (Vec<_>, Vec<_>) = kept
         .into_iter()
-        .map(|(time, _, entry)| (time, entry))
+        .map(|(time, _, _, entry)| (time, entry))
         .unzip();
     // Counted over what leaves, after the cuts, so the confirm step's
     // "from P people" names only people whose messages are sent.
@@ -1050,6 +1304,7 @@ fn build_request(
             entries,
         },
         times,
+        ids,
         count,
         people,
         newest_id,
@@ -1666,7 +1921,8 @@ mod tests {
             else {
                 panic!("the messages are read again")
             };
-            assert!(settings.dont_ask.contains(CONV));
+            // Saved only once a run is dispatched, not at the Send.
+            assert!(!settings.dont_ask.contains(CONV));
             let step = controller.span_loaded(
                 &settings,
                 &conv(),
@@ -1680,6 +1936,7 @@ mod tests {
             let Step::Dispatch { request, .. } = step else {
                 panic!("don't-ask goes straight to the summary, got {step:?}")
             };
+            assert!(controller.take_dont_ask_to_save(&conv()));
             let texts: Vec<&str> = request
                 .entries
                 .iter()
@@ -1737,6 +1994,7 @@ mod tests {
             SpanRange {
                 point: Some(MessageId::new("10")),
                 at_or_before: Some(MessageId::new("12")),
+                approximate: Some(false),
             }
         );
         // A first read has no stored range.
@@ -1802,8 +2060,10 @@ mod tests {
             let Step::LoadSpan { attempt } = controller.send(&mut settings, &conv(), true) else {
                 panic!()
             };
-            assert!(settings.dont_ask.contains(CONV));
+            // The tick is not saved: nothing was dispatched.
+            assert!(!settings.dont_ask.contains(CONV));
             let step = controller.span_loaded(&settings, &conv(), attempt, Ok(span(changed)));
+            assert!(!controller.take_dont_ask_to_save(&conv()));
             assert!(matches!(step, Step::Nothing), "asked again, got {step:?}");
             assert!(matches!(controller.panel(&conv()), Panel::Confirm(_)));
         }

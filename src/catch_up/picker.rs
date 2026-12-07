@@ -386,6 +386,27 @@ mod tests {
         ));
     }
 
+    /// Whenever a click is refused, the picker (which draws `parse_range`'s
+    /// answer) shows the same refusal in words: never nothing.
+    #[test]
+    fn a_refused_click_always_has_its_words_on_screen() {
+        let now = at(2026, 12, 7, 15);
+        let cases = [
+            fields("12/7/2026", "1:00 PM", "12/7/2026", "12:00 PM"),
+            fields("12/8/2026", "9:00 AM", "12/8/2026", "8:00 AM"),
+            fields("x", "9:00 AM", "12/7/2026", "10:00 AM"),
+            fields("12/7/2026", "y", "12/7/2026", "10:00 AM"),
+        ];
+        for typed in cases {
+            let clicked = apply_range(&typed, now, &SystemZone).unwrap_err();
+            let drawn = parse_range(&typed, now, &SystemZone).unwrap_err();
+            assert_eq!(clicked, drawn);
+            assert!(!drawn.words().is_empty());
+            // Summarize is off for exactly the refusals that block it.
+            assert!(clicked.blocks_summarize());
+        }
+    }
+
     #[test]
     fn the_fields_of_a_range_read_back_to_it() {
         let (start, end) = (at(2026, 12, 6, 9), at(2026, 12, 6, 17));
