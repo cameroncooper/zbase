@@ -59,6 +59,13 @@ impl FixtureSummarizer {
 const ENGLISH_SUMMARY: &str = "- Priya asked you to take today's release build; she is out from 2pm and the checklist is in #releases.\n- Devon will run the smoke test once the build is up.\n- Alice added the final icon set; dark variants use the -dark suffix.";
 const SPANISH_SUMMARY: &str = "- Alicia pidió revisar los textos del nuevo onboarding antes del jueves.\n- Marco confirmó que la reunión de diseño pasa a las 4pm.\n- Queda pendiente decidir el color del botón principal.";
 
+/// The same answer with the TL;DR line the real instructions ask for first.
+const ENGLISH_WITH_TLDR: &str = "TL;DR: Priya handed you today's release build, and the smoke test and the icons are on track.\n- Priya asked you to take today's release build; she is out from 2pm and the checklist is in #releases.\n- Devon will run the smoke test once the build is up.\n- Alice added the final icon set; dark variants use the -dark suffix.";
+/// A deliberately long answer, for the scene that shows it shortened: a TL;DR
+/// of two sentences over the limit, a bullet saying nothing was addressed to
+/// the reader, and bullets of two sentences each, more than 120 words in all.
+const LONG_ANSWER: &str = "TL;DR: Priya handed you today's release build and the checklist is ready in the releases channel. Devon will run the smoke test once the build is up, and Alice finished the icon set, so nothing else blocks the release today.\n- Nothing was addressed to you.\n- Priya asked you to take today's release build because she is out from 2pm on Friday. The checklist is in the releases channel and lists every step from tagging the build to telling the support team.\n- Devon will run the smoke test once the build is up and report any failure in the release thread before four. He also offered to rerun it if the build is rebuilt late in the day.\n- Alice added the final icon set and the dark variants use the dark suffix in their file names. She also removed the old gray placeholders that were left in the design folder.\n- Marco confirmed the design review moves to four in the afternoon on Thursday. He will send the new meeting link to everyone who was on the original invitation.\n- Sam asked whether the onboarding copy needs one more review pass before it ships. Nobody has answered that yet, so it stays open for the next stand-up.";
+
 fn looks_spanish(request: &SummaryRequest) -> bool {
     const MARKERS: [&str; 8] = ["¿", "¡", " el ", " la ", " los ", " que ", " de ", " para "];
     let spanish = request
@@ -100,8 +107,13 @@ impl Summarizer for FixtureSummarizer {
             FixtureMode::NotSignedIn => Err(SummarizeError::NotSignedIn),
             FixtureMode::Ready => {
                 std::thread::sleep(self.delay);
+                let scene = crate::app::demo::DemoScene::from_env();
                 let text = if looks_spanish(request) {
                     SPANISH_SUMMARY
+                } else if scene == crate::app::demo::DemoScene::CatchUpLongAnswer {
+                    LONG_ANSWER
+                } else if scene.answer_has_tldr() {
+                    ENGLISH_WITH_TLDR
                 } else {
                     ENGLISH_SUMMARY
                 };
@@ -132,6 +144,7 @@ mod tests {
                     reply: false,
                 })
                 .collect(),
+            addressed_to_you: false,
         }
     }
 
@@ -169,6 +182,48 @@ mod tests {
             )
             .unwrap();
         assert!(spanish.text.starts_with("- Alicia"));
+    }
+
+    #[test]
+    fn the_demo_answers_draw_as_the_scenes_say() {
+        use crate::catch_up::render::render_summary_for;
+        let shaped = |text: &str| {
+            render_summary_for(
+                &Summary {
+                    text: text.into(),
+                    service_name: "Claude".into(),
+                },
+                false,
+            )
+        };
+        let with = shaped(ENGLISH_WITH_TLDR);
+        assert!(with.tldr.is_some());
+        assert_eq!(with.rows.len(), 3);
+        let long = shaped(LONG_ANSWER);
+        // The two-sentence TL;DR is cut to its first sentence, the bullet
+        // saying nothing was addressed is dropped, and the bullets hold to
+        // 120 words.
+        let tldr = long.tldr.expect("a TL;DR");
+        assert!(tldr.ends_with("releases channel."), "{tldr}");
+        let bullets: Vec<String> = long
+            .rows
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|fragment| match fragment {
+                        crate::domain::message::MessageFragment::Text(text) => text.clone(),
+                        _ => String::new(),
+                    })
+                    .collect::<String>()
+            })
+            .collect();
+        assert!(!bullets.iter().any(|b| b.contains("Nothing was addressed")));
+        let words: usize = bullets.iter().map(|b| b.split_whitespace().count()).sum();
+        assert!(words <= 120 && !bullets.is_empty(), "{words}");
+        assert!(
+            LONG_ANSWER.split_whitespace().count() > 200,
+            "the long answer is long"
+        );
     }
 
     #[test]

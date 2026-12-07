@@ -548,6 +548,7 @@ fn gathered_from(controller: &CatchUpController, ids_of_set: &[&str]) -> Gathere
         request: SummaryRequest {
             viewer_username: "robin".into(),
             entries,
+            addressed_to_you: false,
         },
         ids: ids(ids_of_set),
         details,
@@ -725,6 +726,7 @@ fn presence_never_noted_or_for_another_conversation_is_refused() {
                     attachments: Vec::new(),
                     reply: false,
                 }],
+                addressed_to_you: false,
             },
             times: vec![None],
             ids: ids(&["11"]),

@@ -13,8 +13,11 @@ use crate::catch_up::controller::{
     CatchUpController, LoadedSpan, MESSAGE_CAP, Panel, SpanError, SpanFacts, SpanPage, Step,
     SummaryDetails,
 };
+use crate::catch_up::copy::{
+    COPIED_SHOWN_FOR, ClipboardSink, CopyButtons, CopyTarget, is_copy_activation_key,
+};
 use crate::catch_up::picker::{self, RangeFields};
-use crate::catch_up::render::render_summary;
+use crate::catch_up::render::render_summary_for;
 use crate::catch_up::service::{AssistantStatus, detect_assistant};
 use crate::catch_up::settings::catch_up_commands_available;
 use crate::catch_up::summarizer::{SummarizeError, Summarizer, Summary, SummaryRequest};
@@ -57,6 +60,11 @@ pub(super) struct CatchUpUi {
     picker: Option<RangePicker>,
     /// The custom range's fields are showing.
     picker_open: bool,
+    /// When each Copy button was last pressed, for the brief "Copied".
+    copy: CopyButtons,
+    /// The two Copy buttons' focus handles (the summary's, then the TL;DR's),
+    /// made the first time the panel is drawn.
+    copy_focus: Option<[FocusHandle; 2]>,
     /// The conversation open at the last tick, to notice leaving it.
     open_conversation: Option<ConversationId>,
     /// Conversations with a request still on its thread. A new request for the
@@ -108,6 +116,8 @@ impl CatchUpUi {
             menu: None,
             picker: None,
             picker_open: false,
+            copy: CopyButtons::new(),
+            copy_focus: None,
             open_conversation: None,
             in_flight: HashSet::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -167,6 +177,15 @@ fn menu_index(window: CatchUpWindow) -> usize {
             .iter()
             .position(|choice| *choice == fixed)
             .unwrap_or(0),
+    }
+}
+
+/// The window's clipboard, for the Copy buttons.
+struct WindowClipboard<'a>(&'a mut gpui_kit::App);
+
+impl ClipboardSink for WindowClipboard<'_> {
+    fn write_text(&mut self, text: String) {
+        self.0.write_to_clipboard(ClipboardItem::new_string(text));
     }
 }
 
@@ -771,6 +790,82 @@ impl AppWindow {
         self.refresh(cx);
     }
 
+    /// A click or a key press on a Copy button: the plain text shown, put on
+    /// the clipboard, and a brief "Copied" beside the button. Nothing is
+    /// copied any other way, and nothing is written to disk or logged.
+    fn catch_up_copy(&mut self, target: CopyTarget, cx: &mut Context<Self>) {
+        let conversation = self.models.conversation.summary.id.clone();
+        let Panel::Ready(summary) = self.catch_up.controller.panel(&conversation) else {
+            return;
+        };
+        let addressed = self
+            .catch_up
+            .controller
+            .details(&conversation)
+            .is_some_and(|details| details.addressed_to_you);
+        let view = render_summary_for(&summary, addressed);
+        let mut sink = WindowClipboard(&mut *cx);
+        if !self
+            .catch_up
+            .copy
+            .press(target, &view, &mut sink, Instant::now())
+        {
+            return;
+        }
+        // Draw again when "Copied" is due to go.
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let background = cx.background_executor().clone();
+            let mut async_app = cx.clone();
+            async move {
+                background
+                    .timer(COPIED_SHOWN_FOR + Duration::from_millis(50))
+                    .await;
+                let _ = this.update(&mut async_app, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// A Copy button with a brief "Copied" beside it. Focusable (a click
+    /// focuses it) and pressed by Enter or Space as well as by a click.
+    fn catch_up_copy_button(
+        &self,
+        target: CopyTarget,
+        focus: &FocusHandle,
+        copied: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = match target {
+            CopyTarget::Summary => "catch-up-copy-summary",
+            CopyTarget::Tldr => "catch-up-copy-tldr",
+        };
+        let focused = focus.is_focused(window);
+        div()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(
+                secondary_button(id, "Copy")
+                    .track_focus(focus)
+                    .when(focused, |button| {
+                        button.shadow(vec![crate::views::focus_ring()])
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.catch_up_copy(target, cx)))
+                    .on_key_down(cx.listener(
+                        move |this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                            if is_copy_activation_key(event.keystroke.key.as_str()) {
+                                this.catch_up_copy(target, cx);
+                                cx.stop_propagation();
+                            }
+                        },
+                    )),
+            )
+            .when(copied, |row| row.child(caption("Copied")))
+            .into_any_element()
+    }
+
     fn catch_up_again(&mut self, cx: &mut Context<Self>) {
         self.catch_up_note_presence();
         let conversation = self.models.conversation.summary.id.clone();
@@ -1271,7 +1366,69 @@ impl AppWindow {
                     )
             }
             Panel::Ready(summary) => {
-                let view = render_summary(&summary);
+                let addressed = details
+                    .as_ref()
+                    .is_some_and(|details| details.addressed_to_you);
+                let view = render_summary_for(&summary, addressed);
+                let copy_focus = self
+                    .catch_up
+                    .copy_focus
+                    .get_or_insert_with(|| {
+                        [
+                            cx.focus_handle().tab_stop(true),
+                            cx.focus_handle().tab_stop(true),
+                        ]
+                    })
+                    .clone();
+                let now = Instant::now();
+                let summary_copy = self.catch_up_copy_button(
+                    CopyTarget::Summary,
+                    &copy_focus[0],
+                    self.catch_up.copy.shows_copied(CopyTarget::Summary, now),
+                    window,
+                    cx,
+                );
+                // The TL;DR sits in a tinted box above the bullets: a small
+                // muted label on its own line, the sentence below, and a Copy
+                // button under the box.
+                let tldr_box = view.tldr.clone().map(|tldr| {
+                    let copy = self.catch_up_copy_button(
+                        CopyTarget::Tldr,
+                        &copy_focus[1],
+                        self.catch_up.copy.shows_copied(CopyTarget::Tldr, now),
+                        window,
+                        cx,
+                    );
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(
+                            div()
+                                .id("catch-up-tldr")
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                .p_3()
+                                .rounded_md()
+                                .bg(crate::views::subtle_surface())
+                                .child(
+                                    div()
+                                        .text_size(typography::caption())
+                                        .text_color(rgb(text_secondary()))
+                                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                        .child("TL;DR"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(typography::label())
+                                        .text_color(rgb(text_primary()))
+                                        .whitespace_normal()
+                                        .child(tldr),
+                                ),
+                        )
+                        .child(copy)
+                });
                 let mut rows = div().flex().flex_col().gap_2();
                 for row in view.rows {
                     let text: String = row
@@ -1314,6 +1471,10 @@ impl AppWindow {
                 .when_some(details.as_ref().and_then(cap_words), |body, words| {
                     body.child(caption(words))
                 })
+                .when_some(tldr_box, |body, tldr_box| body.child(tldr_box))
+                .when_some(view.empty_state.clone(), |body, words| {
+                    body.child(body_text(words))
+                })
                 .child(rows)
                 .child(caption(view.label))
                 .when(new_since > 0, |body| {
@@ -1325,7 +1486,12 @@ impl AppWindow {
                 .child(
                     div()
                         .flex()
+                        .flex_wrap()
+                        .items_center()
                         .gap_2()
+                        // Nothing of Claude's is shown in the empty state, so
+                        // there is nothing to copy.
+                        .when(view.empty_state.is_none(), |row| row.child(summary_copy))
                         .child(
                             secondary_button("catch-up-again", "Summarize again")
                                 .on_click(cx.listener(|this, _, _, cx| this.catch_up_again(cx))),
@@ -1568,6 +1734,11 @@ impl AppWindow {
                     | DemoScene::CatchUpWindowDay
                     | DemoScene::CatchUpWindowCustom
                     | DemoScene::CatchUpOverCap
+                    | DemoScene::CatchUpTldr
+                    | DemoScene::CatchUpLongAnswer
+                    | DemoScene::CatchUpPaneWide
+                    | DemoScene::CatchUpPaneNarrow
+                    | DemoScene::CatchUpEdgeFocused
             )
         {
             settings.dont_ask.insert(conversation.0.clone());

@@ -161,7 +161,7 @@ const BOB: &str = "bob_fictional";
 const CAROL_REACTOR: &str = "carol_reactor_fictional";
 const CHANNEL_NAME: &str = "secret-plans-fictional";
 
-const ALLOWED_TRANSCRIPT_KEYS: &[&str] = &["you", "messages"];
+const ALLOWED_TRANSCRIPT_KEYS: &[&str] = &["you", "addressed_to_you", "messages"];
 const ALLOWED_ENTRY_KEYS: &[&str] = &["from", "time", "text", "attachments", "reply"];
 
 const TEXT_DECISION: &str = "We decided to ship the fictional build on Friday.";

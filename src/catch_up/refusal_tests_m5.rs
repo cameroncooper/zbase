@@ -191,7 +191,7 @@ const BOB: &str = "bob_fictional";
 const CAROL_REACTOR: &str = "carol_reactor_fictional";
 const CHANNEL_NAME: &str = "secret-plans-fictional";
 
-const ALLOWED_TRANSCRIPT_KEYS: &[&str] = &["you", "messages"];
+const ALLOWED_TRANSCRIPT_KEYS: &[&str] = &["you", "messages", "addressed_to_you"];
 const ALLOWED_ENTRY_KEYS: &[&str] = &["from", "time", "text", "attachments", "reply"];
 
 const TEXT_DECISION: &str = "We decided to ship the fictional build on Friday.";
@@ -3135,6 +3135,7 @@ fn fictional_request(texts: &[&str]) -> SummaryRequest {
                 reply: false,
             })
             .collect(),
+        addressed_to_you: false,
     }
 }
 

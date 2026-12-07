@@ -11,6 +11,11 @@ pub struct WindowPreferences {
     pub y: f32,
     pub width: f32,
     pub height: f32,
+    /// The width the person chose for the right-hand panel. Optional, so a
+    /// file saved before it existed still loads. The only thing here besides
+    /// the window's position and size.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub right_pane_width: Option<f32>,
 }
 
 impl WindowPreferences {
@@ -19,7 +24,19 @@ impl WindowPreferences {
     }
 
     pub fn load() -> Option<Self> {
-        let value: Self = serde_json::from_slice(&fs::read(Self::path()).ok()?).ok()?;
+        Self::load_from(&Self::path())
+    }
+
+    pub(crate) fn load_from(path: &Path) -> Option<Self> {
+        let mut value: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
+        // A remembered width that is not a usable number is forgotten, not a
+        // reason to lose the window's position.
+        if value
+            .right_pane_width
+            .is_some_and(|width| !width.is_finite() || width <= 0.)
+        {
+            value.right_pane_width = None;
+        }
         value.valid().then_some(value)
     }
 
@@ -27,6 +44,9 @@ impl WindowPreferences {
         [self.x, self.y, self.width, self.height]
             .iter()
             .all(|v| v.is_finite())
+            && self
+                .right_pane_width
+                .is_none_or(|width| width.is_finite() && width > 0.)
             && self.width > 0.
             && self.height > 0.
     }
@@ -57,10 +77,11 @@ impl WindowPreferences {
             y: self.y.clamp(display.y, display.y + display.height - height),
             width,
             height,
+            right_pane_width: self.right_pane_width,
         }
     }
 
-    pub(super) fn save_at(self, path: &Path) -> io::Result<()> {
+    pub(crate) fn save_at(self, path: &Path) -> io::Result<()> {
         if !self.valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -116,6 +137,7 @@ mod tests {
             y: 100.,
             width: 900.,
             height: 850.,
+            right_pane_width: Some(612.),
         };
         value.save_at(&path).unwrap();
         assert_eq!(
@@ -133,18 +155,47 @@ mod tests {
         );
     }
     #[test]
+    fn a_remembered_width_that_is_not_a_usable_number_is_forgotten_not_the_window() {
+        let dir = std::env::temp_dir().join(format!(
+            "zbase-window-prefs-width-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("window.json");
+        for bad in ["-5.0", "0.0", "null"] {
+            fs::write(
+                &path,
+                format!(
+                    r#"{{"x":1.0,"y":2.0,"width":900.0,"height":700.0,"right_pane_width":{bad}}}"#
+                ),
+            )
+            .unwrap();
+            let loaded = WindowPreferences::load_from(&path).expect("the window still loads");
+            assert_eq!(loaded.right_pane_width, None, "{bad}");
+            assert_eq!(loaded.width, 900.);
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn restore_handles_removed_displays_and_smaller_screens() {
         let screen = WindowPreferences {
             x: 0.,
             y: 30.,
             width: 1200.,
             height: 800.,
+            right_pane_width: None,
         };
         let saved = WindowPreferences {
             x: -1800.,
             y: -200.,
             width: 1500.,
             height: 1000.,
+            right_pane_width: None,
         };
         assert_eq!(saved.constrained(&[screen], (780., 680.)), screen);
         let second = WindowPreferences {
@@ -156,6 +207,7 @@ mod tests {
             y: 100.,
             width: 800.,
             height: 700.,
+            right_pane_width: None,
         };
         assert_eq!(saved.constrained(&[screen, second], (780., 680.)), saved);
     }

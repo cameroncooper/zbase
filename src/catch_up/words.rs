@@ -158,6 +158,7 @@ mod tests {
             older_left_out: false,
             first_ms: None,
             last_ms: None,
+            addressed_to_you: false,
         }
     }
 

@@ -448,7 +448,11 @@ impl AppModels {
     }
 
     pub fn set_thread_width(&mut self, width_px: f32) {
-        self.thread_pane.width_px = width_px.clamp(280.0, 520.0);
+        // The person's chosen width, kept apart from the width drawn: the one
+        // rule (floor, room, overlay) is in `views::pane_width`, applied when
+        // the pane is laid out.
+        self.thread_pane.width_px =
+            crate::views::pane_width::PaneWidthChoice::from_saved(Some(width_px)).chosen();
     }
 
     fn sidebar_mode_key(&self) -> String {

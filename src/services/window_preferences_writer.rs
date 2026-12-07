@@ -24,12 +24,12 @@ pub struct WindowPreferencesWriter {
 
 impl Default for WindowPreferencesWriter {
     fn default() -> Self {
-        Self::new(WindowPreferences::path())
+        Self::at(WindowPreferences::path())
     }
 }
 
 impl WindowPreferencesWriter {
-    fn new(path: PathBuf) -> Self {
+    pub(crate) fn at(path: PathBuf) -> Self {
         let shared = Arc::new((Mutex::new(Pending::default()), Condvar::new()));
         let worker = shared.clone();
         std::thread::Builder::new()
@@ -122,13 +122,14 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let writer = WindowPreferencesWriter::new(path.clone());
+        let writer = WindowPreferencesWriter::at(path.clone());
         for width in [780., 800., 940.] {
             writer.update(WindowPreferences {
                 x: 10.,
                 y: 20.,
                 width,
                 height: 880.,
+                right_pane_width: None,
             });
         }
         writer.flush().blocking_recv().unwrap();

@@ -161,6 +161,9 @@ pub struct SummaryDetails {
     /// The times of the oldest and newest message that travel.
     pub first_ms: Option<i64>,
     pub last_ms: Option<i64>,
+    /// The dispatched request's fact: whether any message addresses the
+    /// reader, so a kept summary is drawn with the same fences.
+    pub addressed_to_you: bool,
 }
 
 /// What a re-read of an open question must cover and be compared with.
@@ -800,6 +803,7 @@ impl CatchUpController {
             older_left_out: facts.older_left_out,
             first_ms: built.times.iter().flatten().copied().min(),
             last_ms: built.times.iter().flatten().copied().max(),
+            addressed_to_you: built.request.addressed_to_you,
         };
         // A re-read that finds something other than what the question counted
         // (a message edited, deleted or cut since) is asked about again, even
@@ -1406,7 +1410,14 @@ fn build_request(
     bounds: &Bounds,
     fence: Option<u64>,
 ) -> BuiltRequest {
-    let mut kept: Vec<(Option<i64>, Option<u64>, String, TranscriptEntry)> = span
+    let readers_messages: HashSet<&str> = span
+        .entries
+        .iter()
+        .filter(|entry| is_the_reader(span, entry))
+        .map(|entry| entry.record.id.0.as_str())
+        .collect();
+    type Kept = (Option<i64>, Option<u64>, String, TranscriptEntry, bool);
+    let mut kept: Vec<Kept> = span
         .entries
         .iter()
         .filter(|entry| inside_window(window, bounds, entry))
@@ -1414,11 +1425,13 @@ fn build_request(
         .filter(|entry| may_travel(conversation, entry))
         .filter_map(|entry| {
             transcript_entry(entry).map(|item| {
+                let addressed = addresses_the_reader(span, entry, &item, &readers_messages);
                 (
                     entry.record.timestamp_ms,
                     entry.record.id.0.parse::<u64>().ok(),
                     entry.record.id.0.clone(),
                     item,
+                    addressed,
                 )
             })
         })
@@ -1429,17 +1442,19 @@ fn build_request(
     }
     let mut text_len: usize = kept
         .iter()
-        .map(|(_, _, _, entry)| entry_characters(entry))
+        .map(|(_, _, _, entry, _)| entry_characters(entry))
         .sum();
     while text_len > CHARACTER_CAP && kept.len() > 1 {
         text_len -= entry_characters(&kept[0].3);
         kept.remove(0);
     }
-    let newest_id = kept.iter().filter_map(|(_, id, _, _)| *id).max();
-    let ids: Vec<String> = kept.iter().map(|(_, _, id, _)| id.clone()).collect();
+    let newest_id = kept.iter().filter_map(|(_, id, _, _, _)| *id).max();
+    let ids: Vec<String> = kept.iter().map(|(_, _, id, _, _)| id.clone()).collect();
+    // True when any message that travels addresses the reader.
+    let addressed_to_you = kept.iter().any(|(_, _, _, _, addressed)| *addressed);
     let (times, entries): (Vec<_>, Vec<_>) = kept
         .into_iter()
-        .map(|(time, _, _, entry)| (time, entry))
+        .map(|(time, _, _, entry, _)| (time, entry))
         .unzip();
     // Counted over what leaves, after the cuts, so the confirm step's
     // "from P people" names only people whose messages are sent.
@@ -1448,6 +1463,7 @@ fn build_request(
         request: SummaryRequest {
             viewer_username: span.viewer_username.clone(),
             entries,
+            addressed_to_you,
         },
         times,
         ids,
@@ -1455,6 +1471,70 @@ fn build_request(
         people,
         newest_id,
     }
+}
+
+/// Whether a message of the span was written by the reader.
+fn is_the_reader(span: &LoadedSpan, entry: &SpanEntry) -> bool {
+    !span.viewer_username.is_empty()
+        && entry
+            .author_username
+            .eq_ignore_ascii_case(&span.viewer_username)
+}
+
+/// Whether a message (written by someone else) addresses the reader: it
+/// @mentions them, names their username as a whole word in any case, replies
+/// to one of their messages, or uses @here or @channel.
+fn addresses_the_reader(
+    span: &LoadedSpan,
+    entry: &SpanEntry,
+    item: &TranscriptEntry,
+    readers_messages: &HashSet<&str>,
+) -> bool {
+    if is_the_reader(span, entry) {
+        return false;
+    }
+    let record = &entry.record;
+    let replies_to_reader = [record.reply_to.as_ref(), record.thread_root_id.as_ref()]
+        .into_iter()
+        .flatten()
+        .any(|id| readers_messages.contains(id.0.as_str()));
+    if replies_to_reader {
+        return true;
+    }
+    let text = item.text.to_lowercase();
+    contains_whole_word(&text, &span.viewer_username.to_lowercase())
+        || contains_whole_word(&text, "@here")
+        || contains_whole_word(&text, "@channel")
+}
+
+fn is_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Whether `needle` occurs in `haystack` with no letter, digit or underscore
+/// touching either end of it. Both are already lowercase.
+fn contains_whole_word(haystack: &str, needle: &str) -> bool {
+    let Some(first) = needle.chars().next() else {
+        return false;
+    };
+    let mut start = 0;
+    while let Some(found) = haystack[start..].find(needle) {
+        let at = start + found;
+        let end = at + needle.len();
+        let before_ok = haystack[..at]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word_char(c));
+        let after_ok = haystack[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !is_word_char(c));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = at + first.len_utf8();
+    }
+    false
 }
 
 #[cfg(test)]
@@ -1779,6 +1859,65 @@ mod tests {
         ));
     }
 
+    fn addressed(entries: Vec<SpanEntry>) -> bool {
+        let built = build_request(
+            &conv(),
+            &span(entries),
+            &Window::SinceLastRead,
+            &NO_BOUNDS,
+            None,
+        );
+        built.request.addressed_to_you
+    }
+
+    #[test]
+    fn the_reader_naming_themselves_or_using_here_does_not_address_them() {
+        assert!(!addressed(vec![entry(1, "robin", "robin here, @robin")]));
+        assert!(!addressed(vec![entry(1, "alice", "here is the plan")]));
+        assert!(addressed(vec![entry(1, "alice", "@here standup")]));
+        assert!(addressed(vec![entry(1, "alice", "Thanks, ROBIN!")]));
+        assert!(!addressed(vec![entry(1, "alice", "robinson shipped it")]));
+    }
+
+    #[test]
+    fn a_reply_in_a_thread_the_reader_started_addresses_them() {
+        let own = entry(1, "robin", "Shall we ship Friday?");
+        let mut reply = entry(2, "alice", "Yes");
+        reply.record.thread_root_id = Some(MessageId::new("1"));
+        assert!(addressed(vec![own.clone(), reply]));
+        let mut elsewhere = entry(2, "alice", "Yes");
+        elsewhere.record.thread_root_id = Some(MessageId::new("9"));
+        assert!(!addressed(vec![own, elsewhere]));
+    }
+
+    #[test]
+    fn a_message_cut_by_the_caps_no_longer_addresses_the_reader() {
+        // The fact is worked out over what travels, after the cuts.
+        let mut entries = vec![entry(1, "alice", "@robin please review")];
+        for n in 2..=(MESSAGE_CAP as u64 + 1) {
+            entries.push(entry(n, "alice", "plain"));
+        }
+        assert!(!addressed(entries));
+    }
+
+    #[test]
+    fn the_recut_keeps_the_fact_of_what_was_confirmed() {
+        let request = SummaryRequest {
+            viewer_username: "robin".into(),
+            entries: (0..4)
+                .map(|n| TranscriptEntry {
+                    from: "alice".into(),
+                    time: String::new(),
+                    text: format!("{n}"),
+                    attachments: Vec::new(),
+                    reply: false,
+                })
+                .collect(),
+            addressed_to_you: true,
+        };
+        assert!(newest_half(request).0.addressed_to_you);
+    }
+
     #[test]
     fn the_recut_also_halves_the_characters() {
         let long = "x".repeat(CHARACTER_CAP / 4);
@@ -1793,6 +1932,7 @@ mod tests {
                     reply: false,
                 })
                 .collect(),
+            addressed_to_you: false,
         };
         let (cut, dropped) = newest_half(request);
         assert_eq!(dropped, 3);

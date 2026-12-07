@@ -12,11 +12,12 @@
 //! (`claude_code`), the swappable summarizer (`summarizer`), `service`, the one
 //! place that names which assistant is in use, the per-conversation state
 //! machine (`controller`) and the text-only rows a summary is drawn as
-//! (`render`), the custom range's typed start and end (`picker`), the window a summary covers and its arithmetic (`window`) and the
+//! (`render`), what the Copy buttons put on the clipboard (`copy`), the custom range's typed start and end (`picker`), the window a summary covers and its arithmetic (`window`) and the
 //! words that name it (`words`).
 
 pub mod claude_code;
 pub mod controller;
+pub mod copy;
 #[cfg(any(test, feature = "demo-fixtures"))]
 pub mod fixture;
 pub mod picker;
@@ -36,5 +37,10 @@ mod refusal_tests;
 mod refusal_tests_m5;
 #[cfg(test)]
 mod refusal_tests_m6;
+// The frozen file builds two answer lists with vec!; clippy's useless_vec lint
+// is allowed here so the frozen file stays untouched.
+#[cfg(test)]
+#[allow(clippy::useless_vec)]
+mod refusal_tests_m7;
 #[cfg(test)]
 mod refusal_tests_send_gate;

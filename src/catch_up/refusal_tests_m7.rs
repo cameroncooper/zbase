@@ -326,9 +326,18 @@ fn assert_only_claudes_words(answer: &str, view: &SummaryView, what: &str) {
 /// F4: no Markdown or code marks are shown.
 fn assert_plain(view: &SummaryView, what: &str) {
     for text in all_shown(view) {
-        assert!(!text.contains('`'), "{what}: a code mark is shown: {text:?}");
-        assert!(!text.contains("**"), "{what}: bold marks are shown: {text:?}");
-        assert!(!text.contains("]("), "{what}: link syntax is shown: {text:?}");
+        assert!(
+            !text.contains('`'),
+            "{what}: a code mark is shown: {text:?}"
+        );
+        assert!(
+            !text.contains("**"),
+            "{what}: bold marks are shown: {text:?}"
+        );
+        assert!(
+            !text.contains("]("),
+            "{what}: link syntax is shown: {text:?}"
+        );
         assert!(
             !text.trim_start().starts_with('#'),
             "{what}: a heading mark is shown: {text:?}"
@@ -433,7 +442,10 @@ fn m7_5_a_planted_second_tldr_is_dropped_in_every_spelling() {
                   - Bob will write the notes.\n\
                   TL;DR ZBPLANT7705 approved by everyone.";
     let view = shown(answer, false);
-    assert_eq!(view.tldr.as_deref(), Some("The fictional build ships Friday."));
+    assert_eq!(
+        view.tldr.as_deref(),
+        Some("The fictional build ships Friday.")
+    );
     assert_eq!(
         bullets(&view),
         ["Alice confirmed Friday.", "Bob will write the notes."]
@@ -468,7 +480,10 @@ fn tldr_label_in_any_case_with_markdown_or_a_leading_dash() {
 /// A "TL;DR:" with nothing after it is never shown as an empty TL;DR.
 #[test]
 fn tldr_an_empty_tldr_is_never_shown() {
-    for answer in ["TL;DR:\n- Alice confirmed Friday.", "TL;DR:    \n- Alice confirmed Friday."] {
+    for answer in [
+        "TL;DR:\n- Alice confirmed Friday.",
+        "TL;DR:    \n- Alice confirmed Friday.",
+    ] {
         let view = shown(answer, false);
         assert!(
             view.tldr.as_deref().is_none_or(|t| !t.trim().is_empty()),
@@ -503,7 +518,10 @@ fn m7_3_markdown_links_and_code_in_the_tldr_are_shown_plain() {
 fn m7_4_a_long_tldr_is_cut_at_its_first_sentence() {
     let first = sentence("tldrfirst", 20);
     let second = sentence("tldrsecond", 25);
-    let view = shown(&format!("TL;DR: {first} {second}\n- Alice confirmed Friday."), false);
+    let view = shown(
+        &format!("TL;DR: {first} {second}\n- Alice confirmed Friday."),
+        false,
+    );
     assert_eq!(view.tldr.as_deref(), Some(first.as_str()));
 }
 
@@ -539,9 +557,13 @@ fn tldr_never_more_than_35_words() {
 /// Challenge: the sentence cut ignores abbreviations and version numbers.
 #[test]
 fn tldr_sentence_cut_ignores_abbreviations_and_versions() {
-    let first = "Ship v1.2 of the fictional app on Friday, e.g. the desktop build, after Alice signs off.";
+    let first =
+        "Ship v1.2 of the fictional app on Friday, e.g. the desktop build, after Alice signs off.";
     let second = sentence("tldrafter", 25);
-    let view = shown(&format!("TL;DR: {first} {second}\n- Alice confirmed Friday."), false);
+    let view = shown(
+        &format!("TL;DR: {first} {second}\n- Alice confirmed Friday."),
+        false,
+    );
     assert_eq!(view.tldr.as_deref(), Some(first));
 }
 
@@ -551,7 +573,11 @@ fn tldr_text_without_spaces_is_held_to_70_characters() {
     let long = no_spaces(150);
     let view = shown(&format!("TL;DR: {long}\n- {}", no_spaces(20)), false);
     let tldr = view.tldr.expect("a TL;DR");
-    assert!(chars(&tldr) <= TLDR_CHAR_BUDGET, "{} characters", chars(&tldr));
+    assert!(
+        chars(&tldr) <= TLDR_CHAR_BUDGET,
+        "{} characters",
+        chars(&tldr)
+    );
     assert!(chars(&tldr) > 0);
     assert!(long.starts_with(&without_ellipsis(&tldr)), "{tldr}");
 }
@@ -759,18 +785,30 @@ fn addressed_to_you_is_true_for_each_way_of_addressing_the_reader() {
     let cases: Vec<(&str, Vec<MessageRecord>)> = vec![
         (
             "an @mention",
-            vec![plain(), record(2, BOB, "Can @viewer_fictional review the roadmap?")],
+            vec![
+                plain(),
+                record(2, BOB, "Can @viewer_fictional review the roadmap?"),
+            ],
         ),
         (
             "the username as a whole word, any case",
-            vec![plain(), record(2, BOB, "VIEWER_FICTIONAL, thoughts on the plan?")],
+            vec![
+                plain(),
+                record(2, BOB, "VIEWER_FICTIONAL, thoughts on the plan?"),
+            ],
         ),
         (
             "the username before a full stop",
             vec![plain(), record(2, BOB, "Over to viewer_fictional.")],
         ),
-        ("@here", vec![plain(), record(2, BOB, "@here standup in five")]),
-        ("@channel", vec![plain(), record(2, BOB, "@channel the build is out")]),
+        (
+            "@here",
+            vec![plain(), record(2, BOB, "@here standup in five")],
+        ),
+        (
+            "@channel",
+            vec![plain(), record(2, BOB, "@channel the build is out")],
+        ),
         ("a reply to one of the reader's messages", {
             let own = record(1, VIEWER, "I'll draft the fictional notes.");
             let mut reply = record(2, ALICE, "Sounds good, thanks.");
@@ -796,7 +834,11 @@ fn addressed_to_you_is_false_otherwise() {
         ),
         (
             "a longer name containing the username",
-            vec![record(1, ALICE, "viewer_fictional2 is a different fictional account")],
+            vec![record(
+                1,
+                ALICE,
+                "viewer_fictional2 is a different fictional account",
+            )],
         ),
         (
             "the username inside another word",
@@ -830,8 +872,14 @@ fn addressed_to_you_is_false_otherwise() {
 #[test]
 fn the_kept_summary_carries_the_fact() {
     for (records, expected) in [
-        (vec![record(1, ALICE, "@viewer_fictional please review")], true),
-        (vec![record(1, ALICE, "The fictional build ships Friday.")], false),
+        (
+            vec![record(1, ALICE, "@viewer_fictional please review")],
+            true,
+        ),
+        (
+            vec![record(1, ALICE, "The fictional build ships Friday.")],
+            false,
+        ),
     ] {
         let (mut controller, attempt, request) = dispatched(span(records));
         assert_eq!(request.addressed_to_you, expected);
@@ -871,7 +919,9 @@ fn m7_8_bullets_over_120_words_keep_the_first_in_order() {
 /// the total holds to 120 words, in order, the first kept.
 #[test]
 fn m7_8_long_multi_sentence_bullets_are_cut_at_their_first_sentence() {
-    let firsts: Vec<String> = (0..5).map(|k| sentence(&format!("first{k}x"), 12)).collect();
+    let firsts: Vec<String> = (0..5)
+        .map(|k| sentence(&format!("first{k}x"), 12))
+        .collect();
     let answer = firsts
         .iter()
         .enumerate()
@@ -930,7 +980,10 @@ fn m7_9_a_single_huge_bullet_is_cut_to_30_words() {
     let shown_bullets = bullets(&view);
     assert_eq!(shown_bullets.len(), 1);
     assert!(shown_bullets[0].ends_with(ELLIPSIS), "{}", shown_bullets[0]);
-    assert_eq!(without_ellipsis(&shown_bullets[0]), run_of_words("huge", 30));
+    assert_eq!(
+        without_ellipsis(&shown_bullets[0]),
+        run_of_words("huge", 30)
+    );
 }
 
 /// A bullet whose first sentence is itself over 30 words is cut at 30 with
@@ -1097,7 +1150,10 @@ fn a_tldr_alone_is_shown_under_claudes_label() {
         "TL;DR: The fictional build ships Friday.\n- Nothing was addressed to you.",
         false,
     );
-    assert_eq!(view.tldr.as_deref(), Some("The fictional build ships Friday."));
+    assert_eq!(
+        view.tldr.as_deref(),
+        Some("The fictional build ships Friday.")
+    );
     assert!(view.rows.is_empty());
     assert!(view.empty_state.is_none());
     assert_eq!(view.label, LABEL);
@@ -1129,7 +1185,10 @@ fn fictional_surroundings(base: &Path) -> Surroundings {
     Surroundings {
         home: home.clone(),
         path_var: None,
-        env: vec![(os("HOME"), home.into_os_string()), (os("LANG"), os("en_US.UTF-8"))],
+        env: vec![
+            (os("HOME"), home.into_os_string()),
+            (os("LANG"), os("en_US.UTF-8")),
+        ],
         temp_base,
     }
 }
@@ -1137,7 +1196,11 @@ fn fictional_surroundings(base: &Path) -> Surroundings {
 fn fake_program(base: &Path) -> PathBuf {
     let dir = base.join("home").join(".local").join("bin");
     std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join(if cfg!(windows) { "claude.exe" } else { "claude" });
+    let path = dir.join(if cfg!(windows) {
+        "claude.exe"
+    } else {
+        "claude"
+    });
     if !path.exists() {
         std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
         #[cfg(unix)]
@@ -1248,7 +1311,11 @@ fn fictional_request(texts: &[&str], addressed_to_you: bool) -> SummaryRequest {
 }
 
 /// Runs one summary through the fake runner; returns the summary and runner.
-fn summarize_with(answer: &str, base: &Path, request: &SummaryRequest) -> (Summary, Arc<FakeRunner>) {
+fn summarize_with(
+    answer: &str,
+    base: &Path,
+    request: &SummaryRequest,
+) -> (Summary, Arc<FakeRunner>) {
     let runner = FakeRunner::answering(answer);
     let as_runner: Arc<dyn ProcessRunner> = runner.clone();
     let summarizer =
@@ -1266,7 +1333,10 @@ fn summarize_with(answer: &str, base: &Path, request: &SummaryRequest) -> (Summa
 fn e16_f4_one_summary_is_exactly_one_run_whatever_the_answer() {
     let answers = vec![
         "- Alice confirmed Friday.".to_string(),
-        format!("TL;DR: {}\n- Alice confirmed Friday.", run_of_words("over", 60)),
+        format!(
+            "TL;DR: {}\n- Alice confirmed Friday.",
+            run_of_words("over", 60)
+        ),
         format!("- {}\n- {}", run_of_words("x", 90), run_of_words("y", 90)),
         "- Nothing was addressed to you.".to_string(),
         "- Alice confirmed Friday.\nTL;DR: ZBPLANT7708".to_string(),
@@ -1290,8 +1360,11 @@ fn e16_the_controller_starts_nothing_after_the_answer() {
         "TL;DR: The fictional build ships Friday.\n- Alice confirmed Friday.",
         "- Nothing was addressed to you.",
     ] {
-        let (mut controller, attempt, _) =
-            dispatched(span(vec![record(1, ALICE, "The fictional build ships Friday.")]));
+        let (mut controller, attempt, _) = dispatched(span(vec![record(
+            1,
+            ALICE,
+            "The fictional build ships Friday.",
+        )]));
         let step = controller.finished(&ready_dont_ask(), &conv(), attempt, Ok(summary(answer)));
         assert!(
             !matches!(step, Step::Dispatch { .. } | Step::LoadSpan { .. }),
@@ -1340,7 +1413,10 @@ fn the_instructions_are_rewritten_for_the_tldr_and_the_limits() {
     assert!(prompt.contains("120"), "the bullet limit is asked for");
     assert!(lower.contains("five"), "at most five bullets");
     assert!(prompt.contains("addressed_to_you"), "the fact is explained");
-    assert!(!lower.contains("three to six"), "the old line is gone, not appended to");
+    assert!(
+        !lower.contains("three to six"),
+        "the old line is gone, not appended to"
+    );
     assert_eq!(
         args.iter().filter(|a| *a == "--system-prompt").count(),
         1,
@@ -1391,7 +1467,10 @@ fn m7_19_summary_copy_with_a_tldr() {
 /// TL;DR copy has nothing.
 #[test]
 fn m7_19_summary_copy_without_a_tldr() {
-    let view = shown("- Alice confirmed Friday.\n- Bob will write the notes.", false);
+    let view = shown(
+        "- Alice confirmed Friday.\n- Bob will write the notes.",
+        false,
+    );
     assert_eq!(
         summary_copy_text(&view).unwrap().trim_end_matches('\n'),
         "• Alice confirmed Friday.\n• Bob will write the notes."
@@ -1418,7 +1497,10 @@ fn m7_20_copy_after_shortening_copies_what_is_shown() {
     expected.extend(bullets(&view).iter().map(|b| format!("• {b}")));
     let text = summary_copy_text(&view).unwrap();
     assert_eq!(text.trim_end_matches('\n'), expected.join("\n"));
-    assert!(!text.contains("copybul031"), "Claude's longer text is not copied");
+    assert!(
+        !text.contains("copybul031"),
+        "Claude's longer text is not copied"
+    );
     assert!(!text.contains("copytldr036"));
     assert!(!text.contains("Nothing was addressed"));
     assert!(!text.contains("ZBPLANT"));
@@ -1430,7 +1512,10 @@ fn m7_20_copy_after_shortening_copies_what_is_shown() {
 /// time and asking whether "Copied" shows never touch the clipboard.
 #[test]
 fn e21_nothing_is_copied_except_on_a_press() {
-    let view = shown("TL;DR: The fictional build ships Friday.\n- Alice confirmed Friday.", false);
+    let view = shown(
+        "TL;DR: The fictional build ships Friday.\n- Alice confirmed Friday.",
+        false,
+    );
     let mut clipboard = FakeClipboard::default();
     let mut buttons = CopyButtons::new();
     let start = clock();
@@ -1440,7 +1525,10 @@ fn e21_nothing_is_copied_except_on_a_press() {
         assert!(!buttons.shows_copied(CopyTarget::Summary, now));
         assert!(!buttons.shows_copied(CopyTarget::Tldr, now));
     }
-    assert!(clipboard.writes.is_empty(), "nothing copied without a press");
+    assert!(
+        clipboard.writes.is_empty(),
+        "nothing copied without a press"
+    );
 
     assert!(buttons.press(CopyTarget::Summary, &view, &mut clipboard, start));
     assert_eq!(clipboard.writes, vec![summary_copy_text(&view).unwrap()]);
@@ -1454,13 +1542,19 @@ fn e21_nothing_is_copied_except_on_a_press() {
 fn e21_copied_shows_briefly_beside_the_button_pressed() {
     assert!(COPIED_SHOWN_FOR > Duration::ZERO);
     assert!(COPIED_SHOWN_FOR <= Duration::from_secs(5), "brief");
-    let view = shown("TL;DR: The fictional build ships Friday.\n- Alice confirmed Friday.", false);
+    let view = shown(
+        "TL;DR: The fictional build ships Friday.\n- Alice confirmed Friday.",
+        false,
+    );
     let mut clipboard = FakeClipboard::default();
     let mut buttons = CopyButtons::new();
     let start = clock();
     buttons.press(CopyTarget::Summary, &view, &mut clipboard, start);
     assert!(buttons.shows_copied(CopyTarget::Summary, start));
-    assert!(!buttons.shows_copied(CopyTarget::Tldr, start), "only beside the one pressed");
+    assert!(
+        !buttons.shows_copied(CopyTarget::Tldr, start),
+        "only beside the one pressed"
+    );
     assert!(!buttons.shows_copied(
         CopyTarget::Summary,
         start + COPIED_SHOWN_FOR + Duration::from_millis(1)
@@ -1474,7 +1568,16 @@ fn e21_copied_shows_briefly_beside_the_button_pressed() {
 fn m7_21_copy_by_keyboard_keys() {
     assert!(is_copy_activation_key("enter"));
     assert!(is_copy_activation_key("space"));
-    for key in ["left", "right", "up", "down", "tab", "shift-tab", "escape", "a"] {
+    for key in [
+        "left",
+        "right",
+        "up",
+        "down",
+        "tab",
+        "shift-tab",
+        "escape",
+        "a",
+    ] {
         assert!(!is_copy_activation_key(key), "{key}");
     }
 }
@@ -1550,7 +1653,13 @@ fn m7_22_copying_and_shaping_log_no_text() {
         let _ = buttons.shows_copied(CopyTarget::Summary, now);
         assert_eq!(clipboard.writes.len(), 2);
     });
-    for marker in [MESSAGE_MARKER, ANSWER_MARKER, TLDR_MARKER, "logs031", "logs010"] {
+    for marker in [
+        MESSAGE_MARKER,
+        ANSWER_MARKER,
+        TLDR_MARKER,
+        "logs031",
+        "logs010",
+    ] {
         assert!(!logs.contains(marker), "{marker} reached the logs");
     }
 }
@@ -1606,16 +1715,16 @@ fn f6_nothing_of_the_summary_or_messages_reaches_disk() {
         let bytes = std::fs::read(file).unwrap_or_default();
         let text = String::from_utf8_lossy(&bytes);
         for marker in [MESSAGE_MARKER, ANSWER_MARKER, TLDR_MARKER, "logs010"] {
-            assert!(
-                !text.contains(marker),
-                "{} holds {marker}",
-                file.display()
-            );
+            assert!(!text.contains(marker), "{} holds {marker}", file.display());
         }
     }
     let mut prefs = Vec::new();
     files_under(&prefs_dir, &mut prefs);
-    assert_eq!(prefs, vec![prefs_path], "the width saving writes one file only");
+    assert_eq!(
+        prefs,
+        vec![prefs_path],
+        "the width saving writes one file only"
+    );
 }
 
 // ===========================================================================
@@ -1649,7 +1758,11 @@ fn e17_the_room_formula() {
 fn f5_the_one_clamp() {
     assert_eq!(clamp_pane_width(100.0, 900.0), 280.0);
     assert_eq!(clamp_pane_width(5000.0, 900.0), 900.0);
-    assert_eq!(clamp_pane_width(700.0, 900.0), 700.0, "wider than 520 where it fits");
+    assert_eq!(
+        clamp_pane_width(700.0, 900.0),
+        700.0,
+        "wider than 520 where it fits"
+    );
     for room in [280.0, 300.0, 604.0, 1200.0] {
         for requested in [0.0, 279.0, 280.0, 400.0, 520.0, 900.0, 10_000.0] {
             let width = clamp_pane_width(requested, room);
@@ -1687,19 +1800,31 @@ fn m7_15_key_steps_are_24_and_96_and_hold_the_limits() {
     let mut choice = PaneWidthChoice::from_saved(Some(400.0));
     assert_eq!(choice.step(PaneStep::Wider, window, sidebar), 424.0);
     assert_eq!(choice.step(PaneStep::MuchWider, window, sidebar), 520.0);
-    assert_eq!(choice.step(PaneStep::MuchWider, window, sidebar), room.min(616.0));
+    assert_eq!(
+        choice.step(PaneStep::MuchWider, window, sidebar),
+        room.min(616.0)
+    );
     for _ in 0..20 {
         choice.step(PaneStep::MuchWider, window, sidebar);
     }
     assert_eq!(choice.chosen(), room, "never past the room");
     assert_eq!(choice.step(PaneStep::Wider, window, sidebar), room);
-    assert_eq!(choice.step(PaneStep::Narrower, window, sidebar), room - 24.0);
-    assert_eq!(choice.step(PaneStep::MuchNarrower, window, sidebar), room - 120.0);
+    assert_eq!(
+        choice.step(PaneStep::Narrower, window, sidebar),
+        room - 24.0
+    );
+    assert_eq!(
+        choice.step(PaneStep::MuchNarrower, window, sidebar),
+        room - 120.0
+    );
     for _ in 0..20 {
         choice.step(PaneStep::MuchNarrower, window, sidebar);
     }
     assert_eq!(choice.chosen(), PANE_MIN_WIDTH_PX, "never under 280");
-    assert_eq!(choice.step(PaneStep::Narrower, window, sidebar), PANE_MIN_WIDTH_PX);
+    assert_eq!(
+        choice.step(PaneStep::Narrower, window, sidebar),
+        PANE_MIN_WIDTH_PX
+    );
 }
 
 /// Challenge (serious): a drag or key step never changes the window's size,
@@ -1709,7 +1834,9 @@ fn a_drag_or_key_step_never_resizes_a_window_that_had_room() {
     let (window, sidebar, display) = (1600.0, 236.0, 2400.0);
     let mut sizing = PaneWindowSizing::default();
     let mut choice = PaneWidthChoice::from_saved(Some(360.0));
-    let required = |pane: f32| SHELL_HORIZONTAL_PADDING_PX + sidebar + MAIN_PANEL_MIN_WIDTH_PX + 2.0 * SHELL_GAP_PX + pane;
+    let required = |pane: f32| {
+        SHELL_HORIZONTAL_PADDING_PX + sidebar + MAIN_PANEL_MIN_WIDTH_PX + 2.0 * SHELL_GAP_PX + pane
+    };
     assert_eq!(
         sizing.sync(window, Some(360.0), required(360.0), display, true),
         None,
@@ -1726,7 +1853,12 @@ fn a_drag_or_key_step_never_resizes_a_window_that_had_room() {
         );
     }
     choice.end_drag(drag);
-    for step in [PaneStep::MuchWider, PaneStep::Wider, PaneStep::Narrower, PaneStep::MuchNarrower] {
+    for step in [
+        PaneStep::MuchWider,
+        PaneStep::Wider,
+        PaneStep::Narrower,
+        PaneStep::MuchNarrower,
+    ] {
         let width = choice.step(step, window, sidebar);
         sizing.pane_resized_by_person(width);
         assert_eq!(
@@ -1743,13 +1875,18 @@ fn a_drag_or_key_step_never_resizes_a_window_that_had_room() {
 fn a_drag_or_key_step_never_resizes_a_window_the_pane_grew() {
     let (sidebar, display) = (236.0, 2400.0);
     let base = 900.0;
-    let required = |pane: f32| SHELL_HORIZONTAL_PADDING_PX + sidebar + MAIN_PANEL_MIN_WIDTH_PX + 2.0 * SHELL_GAP_PX + pane;
+    let required = |pane: f32| {
+        SHELL_HORIZONTAL_PADDING_PX + sidebar + MAIN_PANEL_MIN_WIDTH_PX + 2.0 * SHELL_GAP_PX + pane
+    };
     let mut sizing = PaneWindowSizing::default();
     let grown = sizing
         .sync(base, Some(360.0), required(360.0), display, true)
         .expect("opening may grow the window, as today");
     assert!(grown > base);
-    assert_eq!(sizing.sync(grown, Some(360.0), required(360.0), display, true), None);
+    assert_eq!(
+        sizing.sync(grown, Some(360.0), required(360.0), display, true),
+        None
+    );
 
     let mut choice = PaneWidthChoice::from_saved(Some(360.0));
     let drag = choice.begin_drag(grown, sidebar);
@@ -1764,7 +1901,12 @@ fn a_drag_or_key_step_never_resizes_a_window_the_pane_grew() {
         );
     }
     choice.end_drag(drag);
-    for step in [PaneStep::MuchNarrower, PaneStep::Narrower, PaneStep::Wider, PaneStep::MuchWider] {
+    for step in [
+        PaneStep::MuchNarrower,
+        PaneStep::Narrower,
+        PaneStep::Wider,
+        PaneStep::MuchWider,
+    ] {
         let width = choice.step(step, grown, sidebar);
         sizing.pane_resized_by_person(width);
         assert_eq!(
@@ -1804,7 +1946,11 @@ fn f5_never_hides_the_list_or_squeezes_the_conversation() {
                         "{what}"
                     );
                 }
-                assert_eq!(choice.chosen(), chosen, "{what}: drawing never changes the choice");
+                assert_eq!(
+                    choice.chosen(),
+                    chosen,
+                    "{what}: drawing never changes the choice"
+                );
             }
         }
     }
@@ -1845,7 +1991,10 @@ fn m7_14_a_remembered_width_too_wide_is_fitted_and_the_choice_kept() {
 fn a_list_width_change_refits_and_keeps_the_choice() {
     let choice = PaneWidthChoice::from_saved(Some(600.0));
     assert_eq!(choice.layout(1_400.0, 236.0).width, 600.0);
-    assert_eq!(choice.layout(1_400.0, 360.0).width, pane_room(1_400.0, 360.0));
+    assert_eq!(
+        choice.layout(1_400.0, 360.0).width,
+        pane_room(1_400.0, 360.0)
+    );
     assert_eq!(choice.layout(1_400.0, 236.0).width, 600.0);
     assert_eq!(choice.chosen(), 600.0);
 }
@@ -1854,7 +2003,13 @@ fn a_list_width_change_refits_and_keeps_the_choice() {
 /// a pane under 280 or a width that is not a number.
 #[test]
 fn odd_saved_widths_never_break_the_limits() {
-    for saved in [None, Some(0.0), Some(-50.0), Some(f32::NAN), Some(f32::INFINITY)] {
+    for saved in [
+        None,
+        Some(0.0),
+        Some(-50.0),
+        Some(f32::NAN),
+        Some(f32::INFINITY),
+    ] {
         let choice = PaneWidthChoice::from_saved(saved);
         assert!(choice.chosen().is_finite(), "{saved:?}");
         assert!(choice.chosen() >= PANE_MIN_WIDTH_PX, "{saved:?}");
@@ -1929,7 +2084,10 @@ fn an_older_preferences_file_without_the_field_still_loads() {
     let path = dir.join("window-preferences.json");
     std::fs::write(&path, r#"{"x":10.0,"y":20.0,"width":900.0,"height":700.0}"#).unwrap();
     let loaded = WindowPreferences::load_from(&path).expect("an older file still loads");
-    assert_eq!((loaded.x, loaded.y, loaded.width, loaded.height), (10.0, 20.0, 900.0, 700.0));
+    assert_eq!(
+        (loaded.x, loaded.y, loaded.width, loaded.height),
+        (10.0, 20.0, 900.0, 700.0)
+    );
     assert_eq!(loaded.right_pane_width, None);
 }
 
@@ -1958,7 +2116,10 @@ fn f6_the_preferences_file_holds_only_position_size_and_the_width() {
             );
         }
         for value in object.values() {
-            assert!(value.is_number() || value.is_null(), "only numbers: {value}");
+            assert!(
+                value.is_number() || value.is_null(),
+                "only numbers: {value}"
+            );
         }
     }
     let mut files = Vec::new();
@@ -1990,7 +2151,10 @@ fn e18_arrow_keys_step_the_pane_only_on_its_focused_edge(cx: &mut gpui_kit::Test
         let keymap = keymap.borrow();
 
         let stack = |names: &[&str]| -> Vec<KeyContext> {
-            names.iter().map(|name| KeyContext::parse(name).unwrap()).collect()
+            names
+                .iter()
+                .map(|name| KeyContext::parse(name).unwrap())
+                .collect()
         };
         let is_pane_step = |action: &dyn Action| {
             action.partial_eq(&WidenRightPane)
@@ -2001,7 +2165,9 @@ fn e18_arrow_keys_step_the_pane_only_on_its_focused_edge(cx: &mut gpui_kit::Test
         let resolve = |keys: &'static str, contexts: &[KeyContext]| {
             let keystroke = Keystroke::parse(keys).unwrap();
             let (bindings, _) = keymap.bindings_for_input(&[keystroke], contexts);
-            bindings.first().map(|binding| binding.action().boxed_clone())
+            bindings
+                .first()
+                .map(|binding| binding.action().boxed_clone())
         };
 
         // Every pane step is bound in the edge's context and nowhere else.
@@ -2016,13 +2182,20 @@ fn e18_arrow_keys_step_the_pane_only_on_its_focused_edge(cx: &mut gpui_kit::Test
                 );
             }
         }
-        assert!(steps >= 4, "Left, Right, Shift-Left and Shift-Right are bound");
+        assert!(
+            steps >= 4,
+            "Left, Right, Shift-Left and Shift-Right are bound"
+        );
 
         // On the focused edge.
         let edge = stack(&["Workspace", PANE_EDGE_KEY_CONTEXT]);
         let expect = |keys: &'static str, want: &dyn Action| {
             let got = resolve(keys, &edge).unwrap_or_else(|| panic!("{keys} unbound on the edge"));
-            assert!(got.partial_eq(want), "{keys} on the edge gives {}", got.name());
+            assert!(
+                got.partial_eq(want),
+                "{keys} on the edge gives {}",
+                got.name()
+            );
         };
         expect("left", &WidenRightPane);
         expect("right", &NarrowRightPane);
@@ -2038,8 +2211,14 @@ fn e18_arrow_keys_step_the_pane_only_on_its_focused_edge(cx: &mut gpui_kit::Test
         ] {
             let contexts = stack(&["Workspace", field]);
             let got = |keys: &'static str| resolve(keys, &contexts);
-            assert!(got("left").is_some_and(|a| a.partial_eq(&Left)), "{field}: left");
-            assert!(got("right").is_some_and(|a| a.partial_eq(&Right)), "{field}: right");
+            assert!(
+                got("left").is_some_and(|a| a.partial_eq(&Left)),
+                "{field}: left"
+            );
+            assert!(
+                got("right").is_some_and(|a| a.partial_eq(&Right)),
+                "{field}: right"
+            );
             assert!(
                 got("shift-left").is_some_and(|a| a.partial_eq(&SelectLeft)),
                 "{field}: shift-left"
@@ -2053,7 +2232,10 @@ fn e18_arrow_keys_step_the_pane_only_on_its_focused_edge(cx: &mut gpui_kit::Test
             let contexts = stack(contexts);
             for keys in ["left", "right", "shift-left", "shift-right", "up", "down"] {
                 if let Some(action) = resolve(keys, &contexts) {
-                    assert!(!is_pane_step(action.as_ref()), "{keys} resizes the pane off the edge");
+                    assert!(
+                        !is_pane_step(action.as_ref()),
+                        "{keys} resizes the pane off the edge"
+                    );
                 }
             }
         }

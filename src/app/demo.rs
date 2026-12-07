@@ -133,10 +133,21 @@ pub enum DemoScene {
     /// Catch me up: a window with more than 1,000 messages, cut to the newest
     /// 1,000.
     CatchUpOverCap,
+    /// Catch me up: a summary with a TL;DR in its tinted box above the bullets.
+    CatchUpTldr,
+    /// Catch me up: a long answer, shortened (TL;DR to its first sentence,
+    /// bullets to 120 words, a bullet saying nothing was addressed dropped).
+    CatchUpLongAnswer,
+    /// Catch me up: the right-hand panel dragged wide (640 points).
+    CatchUpPaneWide,
+    /// Catch me up: the right-hand panel at its narrowest (280 points).
+    CatchUpPaneNarrow,
+    /// Catch me up: the panel's edge focused, with its focus ring.
+    CatchUpEdgeFocused,
 }
 
 impl DemoScene {
-    pub const ALL: [Self; 69] = [
+    pub const ALL: [Self; 74] = [
         Self::Chat,
         Self::ChatGrouped,
         Self::TeamDetails,
@@ -206,6 +217,11 @@ impl DemoScene {
         Self::CatchUpPicker,
         Self::CatchUpPickerRefused,
         Self::CatchUpOverCap,
+        Self::CatchUpTldr,
+        Self::CatchUpLongAnswer,
+        Self::CatchUpPaneWide,
+        Self::CatchUpPaneNarrow,
+        Self::CatchUpEdgeFocused,
     ];
 
     pub fn slug(self) -> &'static str {
@@ -279,6 +295,11 @@ impl DemoScene {
             Self::CatchUpPicker => "catch-up-picker",
             Self::CatchUpPickerRefused => "catch-up-picker-refused",
             Self::CatchUpOverCap => "catch-up-over-cap",
+            Self::CatchUpTldr => "catch-up-tldr",
+            Self::CatchUpLongAnswer => "catch-up-long-answer",
+            Self::CatchUpPaneWide => "catch-up-pane-wide",
+            Self::CatchUpPaneNarrow => "catch-up-pane-narrow",
+            Self::CatchUpEdgeFocused => "catch-up-edge-focused",
         }
     }
 
@@ -320,6 +341,30 @@ impl DemoScene {
                 | Self::ChatGroupedUnreadOnlyEmpty
                 | Self::ChatGroupedUnreadOnlyTeams
         )
+    }
+
+    /// The scene is about the TL;DR, the shortening or the panel's width: the
+    /// demo's canned answer then starts with a TL;DR line, as the real
+    /// instructions ask for. Other Catch me up scenes keep a bullets-only
+    /// answer, which is also a case that must draw (no TL;DR).
+    pub fn answer_has_tldr(self) -> bool {
+        matches!(
+            self,
+            Self::CatchUpTldr
+                | Self::CatchUpLongAnswer
+                | Self::CatchUpPaneWide
+                | Self::CatchUpPaneNarrow
+                | Self::CatchUpEdgeFocused
+        )
+    }
+
+    /// The width the scene sets the right-hand panel to, in points.
+    pub fn right_pane_width(self) -> Option<f32> {
+        match self {
+            Self::CatchUpPaneWide => Some(640.),
+            Self::CatchUpPaneNarrow => Some(280.),
+            _ => None,
+        }
     }
 
     /// The scene's conversations are all read.

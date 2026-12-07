@@ -35,6 +35,11 @@ pub struct TranscriptEntry {
 pub struct SummaryRequest {
     pub viewer_username: String,
     pub entries: Vec<TranscriptEntry>,
+    /// Whether any message in the span is addressed to the reader (an
+    /// @mention, their username as a whole word, a reply to one of their
+    /// messages, @here or @channel). Worked out by Zbase before sending; sent
+    /// as one true-or-false field.
+    pub addressed_to_you: bool,
 }
 
 impl SummaryRequest {
@@ -255,6 +260,7 @@ mod tests {
                 attachments: vec!["plan.pdf".into()],
                 reply: false,
             }],
+            addressed_to_you: false,
         };
         let shown = format!("{request:?}");
         assert!(!shown.contains("private sentence"));
