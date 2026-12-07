@@ -40,6 +40,9 @@ pub enum BackendCommand {
         request: u64,
         /// Since last read: stop at (and leave out) this message.
         after: Option<MessageId>,
+        /// Since last read, on a re-read: the newest message the question
+        /// counted. A newer one is neither read nor counted against the cap.
+        at_or_before: Option<MessageId>,
         /// A time window: its start. A message older than this is not in it.
         since_ms: Option<i64>,
         /// A time window: its end. A message at or after this is not in it.

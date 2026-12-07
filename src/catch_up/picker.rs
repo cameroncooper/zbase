@@ -163,6 +163,54 @@ pub fn step_field(field: Field, text: &str, up: bool) -> String {
     .unwrap_or_else(|| text.to_string())
 }
 
+/// One step up or down in a field of the range. A time steps a minute and,
+/// when that crosses midnight (Up on 11:59 PM, Down on 12:00 AM), the date
+/// beside it steps a day with it, so the moment keeps moving the same way.
+/// Text that cannot be read is left as it is.
+pub fn step_range(fields: &RangeFields, field: Field, up: bool) -> RangeFields {
+    let mut stepped = fields.clone();
+    let text = match field {
+        Field::StartDate => &mut stepped.start_date,
+        Field::StartTime => &mut stepped.start_time,
+        Field::EndDate => &mut stepped.end_date,
+        Field::EndTime => &mut stepped.end_time,
+    };
+    *text = step_field(field, text, up);
+    let (before, date_slot, date_field) = match field {
+        Field::StartTime => (
+            &fields.start_time,
+            &mut stepped.start_date,
+            Field::StartDate,
+        ),
+        Field::EndTime => (&fields.end_time, &mut stepped.end_date, Field::EndDate),
+        Field::StartDate | Field::EndDate => return stepped,
+    };
+    let sign = if up { 1 } else { -1 };
+    if let Some(time) = parse_time(before) {
+        let (_, crossed) = time.overflowing_add_signed(chrono::Duration::minutes(sign));
+        if crossed != 0 {
+            *date_slot = step_field(date_field, date_slot, up);
+        }
+    }
+    stepped
+}
+
+/// What Summarize on the custom range does with the typed texts at `now_ms`:
+/// start that window, or refuse the range with the reason to show. A start
+/// that has not happened yet is not refused: the panel says it has no
+/// messages.
+pub fn apply_range(
+    fields: &RangeFields,
+    now_ms: i64,
+    zone: &dyn LocalZone,
+) -> Result<Window, RangeError> {
+    match parse_range(fields, now_ms, zone) {
+        Ok((window, _)) => Ok(window),
+        Err(error) if !error.blocks_summarize() => typed_window(fields, zone),
+        Err(error) => Err(error),
+    }
+}
+
 /// The custom window the typed texts name, before it is checked against the
 /// clock, or which text cannot be read.
 pub fn typed_window(fields: &RangeFields, zone: &dyn LocalZone) -> Result<Window, RangeError> {
@@ -290,6 +338,52 @@ mod tests {
         assert_eq!(step_field(Field::StartTime, "3:30 PM", true), "3:31 PM");
         assert_eq!(step_field(Field::EndTime, "12:00 AM", false), "11:59 PM");
         assert_eq!(step_field(Field::EndTime, "nonsense", true), "nonsense");
+    }
+
+    #[test]
+    fn stepping_a_time_across_midnight_moves_the_date_too() {
+        let typed = fields("12/6/2026", "11:59 PM", "12/7/2026", "12:00 AM");
+        let up = step_range(&typed, Field::StartTime, true);
+        assert_eq!(up, fields("12/7/2026", "12:00 AM", "12/7/2026", "12:00 AM"));
+        let down = step_range(&typed, Field::EndTime, false);
+        assert_eq!(
+            down,
+            fields("12/6/2026", "11:59 PM", "12/6/2026", "11:59 PM")
+        );
+        // Within the day, only the time moves; a date field only its date.
+        let within = step_range(&typed, Field::StartTime, false);
+        assert_eq!(within.start_date, "12/6/2026");
+        assert_eq!(within.start_time, "11:58 PM");
+        let day = step_range(&typed, Field::EndDate, true);
+        assert_eq!(day.end_date, "12/8/2026");
+        assert_eq!(day.end_time, "12:00 AM");
+        // Text that cannot be read is left alone.
+        let bad = fields("soon", "11:59 PM", "12/7/2026", "later");
+        assert_eq!(step_range(&bad, Field::EndTime, true), bad);
+        assert_eq!(step_range(&bad, Field::StartTime, true).start_date, "soon");
+    }
+
+    #[test]
+    fn a_summarize_click_on_a_refused_range_says_why() {
+        let now = at(2026, 12, 7, 15);
+        // End before start, with the start also in the future: the end is
+        // what is said.
+        let typed = fields("12/8/2026", "9:00 AM", "12/8/2026", "8:00 AM");
+        let error = apply_range(&typed, now, &SystemZone).unwrap_err();
+        assert_eq!(error, RangeError::Refused(WindowError::EndNotAfterStart));
+        assert_eq!(error.words(), "The end must be after the start.");
+        let unreadable = fields("12/8/2026", "9:00 AM", "x", "8:00 AM");
+        assert_eq!(
+            apply_range(&unreadable, now, &SystemZone).unwrap_err(),
+            RangeError::Unreadable(Field::EndDate)
+        );
+        // A start that has not happened yet still starts: the panel says
+        // there are no messages.
+        let future = fields("12/8/2026", "9:00 AM", "12/8/2026", "5:00 PM");
+        assert!(matches!(
+            apply_range(&future, now, &SystemZone),
+            Ok(Window::Custom { .. })
+        ));
     }
 
     #[test]

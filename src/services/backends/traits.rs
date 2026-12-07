@@ -57,6 +57,7 @@ pub enum RoutedBackendCommand {
         conversation: ProviderConversationRef,
         request: u64,
         after: Option<crate::domain::ids::MessageId>,
+        at_or_before: Option<crate::domain::ids::MessageId>,
         since_ms: Option<i64>,
         until_ms: Option<i64>,
         limit: usize,

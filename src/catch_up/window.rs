@@ -164,11 +164,13 @@ pub fn resolve(window: Window, now_ms: i64, zone: &dyn LocalZone) -> Result<Boun
             Ok(span(local_moment(zone, yesterday, six_pm)))
         }
         Window::Custom { start_ms, end_ms } => {
-            if start_ms >= now_ms {
-                return Err(WindowError::StartInFuture);
-            }
+            // An end that is not after the start is said first: it is wrong
+            // however the start compares with now.
             if end_ms <= start_ms {
                 return Err(WindowError::EndNotAfterStart);
+            }
+            if start_ms >= now_ms {
+                return Err(WindowError::StartInFuture);
             }
             Ok(Bounds {
                 since_ms: Some(start_ms),
@@ -441,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn a_start_in_the_future_is_checked_before_the_end() {
+    fn an_end_not_after_the_start_is_said_even_when_the_start_is_in_the_future() {
         let zone = TestZone::fixed(0);
         let now = utc_ms("2026-12-07 12:00");
         let start = utc_ms("2026-12-07 13:00");
@@ -454,7 +456,7 @@ mod tests {
                 now,
                 &zone
             ),
-            Err(WindowError::StartInFuture)
+            Err(WindowError::EndNotAfterStart)
         );
     }
 

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 
 use chrono::{Local, TimeZone};
 
-use crate::domain::ids::ConversationId;
+use crate::domain::ids::{ConversationId, MessageId};
 use crate::domain::message::{MessageRecord, MessageSendState};
 use crate::domain::message_preview::message_text;
 
@@ -163,6 +163,24 @@ pub struct SummaryDetails {
     pub last_ms: Option<i64>,
 }
 
+/// What a re-read of an open question must cover and be compared with.
+#[derive(Clone, Debug)]
+struct Reread {
+    /// The newest message number the question counted (since last read).
+    newest: Option<u64>,
+    /// What the question was about to send, and how many messages it counted.
+    request: SummaryRequest,
+    count: usize,
+}
+
+/// The range a re-read must cover: the read point the question counted from
+/// and the newest message it counted. Both are `None` on a first read.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SpanRange {
+    pub point: Option<MessageId>,
+    pub at_or_before: Option<MessageId>,
+}
+
 /// How long gathered messages stay fresh enough to send from the confirm step.
 const CONFIRM_FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -174,10 +192,13 @@ enum State {
         window: Window,
         bounds: Bounds,
         facts: SpanFacts,
-        /// The newest message number a re-read may include: set when an
-        /// open question is read again, so nothing newer than what the person
-        /// was asked about is added.
-        fence: Option<u64>,
+        /// The read point this attempt reads from (since last read): the
+        /// current one on a first read, the one stored with the question on a
+        /// re-read.
+        point: Option<MessageId>,
+        /// Set when an open question is read again: exactly the range it
+        /// counted, and what it counted.
+        reread: Option<Reread>,
     },
     Confirming {
         attempt: u64,
@@ -185,6 +206,8 @@ enum State {
         /// The time of each message of the request, in the same order.
         times: Vec<Option<i64>>,
         details: SummaryDetails,
+        /// The read point the question counted from (since last read).
+        point: Option<MessageId>,
         /// When the messages were gathered; a Send long after reads them again.
         gathered: std::time::Instant,
     },
@@ -285,7 +308,8 @@ impl CatchUpController {
         conversation: &ConversationId,
         window: Window,
         bounds: Bounds,
-        fence: Option<u64>,
+        point: Option<MessageId>,
+        reread: Option<Reread>,
     ) -> Step {
         let attempt = self.take_attempt();
         self.last_window
@@ -297,7 +321,8 @@ impl CatchUpController {
                 window,
                 bounds,
                 facts: SpanFacts::default(),
-                fence,
+                point,
+                reread,
             },
         );
         Step::LoadSpan { attempt }
@@ -309,7 +334,7 @@ impl CatchUpController {
     /// is read.
     fn begin(&mut self, conversation: &ConversationId, window: Window, now_ms: i64) -> Step {
         match resolve(window, now_ms, &SystemZone) {
-            Ok(bounds) => self.start(conversation, window, bounds, None),
+            Ok(bounds) => self.start(conversation, window, bounds, None, None),
             Err(WindowError::StartInFuture) => {
                 self.set(conversation, State::Empty { window });
                 Step::Nothing
@@ -333,7 +358,7 @@ impl CatchUpController {
             | State::Ready { .. }
             | State::Empty { .. } => Step::Nothing,
             State::Idle | State::Failed(_) => {
-                self.start(conversation, Window::SinceLastRead, NO_BOUNDS, None)
+                self.start(conversation, Window::SinceLastRead, NO_BOUNDS, None, None)
             }
         }
     }
@@ -359,7 +384,7 @@ impl CatchUpController {
                     .get(conversation)
                     .copied()
                     .unwrap_or((Window::SinceLastRead, NO_BOUNDS));
-                self.start(conversation, window, bounds, None)
+                self.start(conversation, window, bounds, None, None)
             }
             _ => self.click(settings, conversation),
         }
@@ -442,6 +467,47 @@ impl CatchUpController {
         }
     }
 
+    /// The range the attempt being gathered must cover. A first read has no
+    /// stored range (the window uses the current read point); a re-read of an
+    /// open question has the read point the question counted from and the
+    /// newest message it counted, and nothing outside them is read.
+    pub fn span_range(&self, conversation: &ConversationId, attempt: u64) -> SpanRange {
+        match self.state(conversation) {
+            State::Gathering {
+                attempt: current,
+                point,
+                reread,
+                ..
+            } if *current == attempt => SpanRange {
+                point: point.clone(),
+                at_or_before: reread
+                    .as_ref()
+                    .and_then(|reread| reread.newest)
+                    .map(|newest| MessageId::new(newest.to_string())),
+            },
+            _ => SpanRange::default(),
+        }
+    }
+
+    /// The read point the attempt reads from, kept with the question so a
+    /// later re-read uses it and not whatever the point has become.
+    pub fn note_point(
+        &mut self,
+        conversation: &ConversationId,
+        attempt: u64,
+        read_point: Option<MessageId>,
+    ) {
+        if let Some(State::Gathering {
+            attempt: current,
+            point,
+            ..
+        }) = self.states.get_mut(conversation)
+            && *current == attempt
+        {
+            *point = read_point;
+        }
+    }
+
     /// What the window learned about the span, given before `span_loaded`.
     pub fn note_span_facts(
         &mut self,
@@ -472,16 +538,18 @@ impl CatchUpController {
         if !self.gate(settings, conversation) {
             return Step::Nothing;
         }
-        let (window, bounds, facts, fence) = match self.state(conversation) {
+        let (window, bounds, facts, point, reread) = match self.state(conversation) {
             State::Gathering {
                 attempt: current,
                 window,
                 bounds,
                 facts,
-                fence,
-            } if *current == attempt => (*window, *bounds, *facts, *fence),
+                point,
+                reread,
+            } if *current == attempt => (*window, *bounds, *facts, point.clone(), reread.clone()),
             _ => return Step::Nothing,
         };
+        let fence = reread.as_ref().and_then(|reread| reread.newest);
         let span = match span {
             Ok(span) if span.complete => span,
             Err(SpanError::TooFarBack) => {
@@ -512,7 +580,9 @@ impl CatchUpController {
             approximate: facts.approximate,
             // From the read point, the newest message read; in a time window,
             // the newest message inside it (a later one is not covered).
-            newest_message: if window.is_time_window() {
+            // After a re-read, the newest message actually sent: the loader's
+            // newest could be one the cap or the range left out.
+            newest_message: if window.is_time_window() || reread.is_some() {
                 built.newest_id
             } else {
                 facts.newest_message.or(built.newest_id)
@@ -523,7 +593,13 @@ impl CatchUpController {
             first_ms: built.times.iter().flatten().copied().min(),
             last_ms: built.times.iter().flatten().copied().max(),
         };
-        if settings.dont_ask.contains(&conversation.0) {
+        // A re-read that finds something other than what the question counted
+        // (a message edited, deleted or cut since) is asked about again, even
+        // with "Don't ask again": only what was counted leaves unasked.
+        let changed = reread
+            .as_ref()
+            .is_some_and(|reread| reread.request != built.request || reread.count != built.count);
+        if settings.dont_ask.contains(&conversation.0) && !changed {
             let request = built.request;
             self.set(
                 conversation,
@@ -544,6 +620,7 @@ impl CatchUpController {
                     request: built.request,
                     times: built.times,
                     details,
+                    point,
                     gathered: std::time::Instant::now(),
                 },
             );
@@ -566,6 +643,7 @@ impl CatchUpController {
             request,
             times,
             details,
+            point,
             gathered,
         } = self.state(conversation).clone()
         else {
@@ -576,15 +654,28 @@ impl CatchUpController {
         }
         // The question sat open a while (the panel hidden behind a thread, say):
         // messages may have been edited or deleted since, so they are read again
-        // before anything leaves, over the same start and end; from the read
-        // point, a message number fence (the newest the question counted)
-        // keeps anything that arrived since out. Without "don't ask again"
-        // the question comes back with the fresh count.
+        // before anything leaves, over exactly the range the question counted:
+        // the same start and end, and from the read point the read point the
+        // question counted from up to the newest message it counted, so
+        // anything that arrived (or was marked unread) since is neither read
+        // nor counted against the cap. If what would be sent differs from
+        // what was counted, the question comes back, whatever the tick.
         if gathered.elapsed() > CONFIRM_FRESH_FOR {
-            let fence = (!details.window.is_time_window())
+            let newest = (!details.window.is_time_window())
                 .then_some(details.newest_message)
                 .flatten();
-            return self.start(conversation, details.window, details.bounds, fence);
+            let reread = Reread {
+                newest,
+                request,
+                count: details.count,
+            };
+            return self.start(
+                conversation,
+                details.window,
+                details.bounds,
+                point,
+                Some(reread),
+            );
         }
         self.set(
             conversation,
@@ -1595,6 +1686,126 @@ mod tests {
                 .map(|entry| entry.text.as_str())
                 .collect();
             assert_eq!(texts, ["hi", "yo"], "{noted:?}");
+        }
+    }
+
+    fn ask_since_last_read(
+        controller: &mut CatchUpController,
+        settings: &CatchUpSettings,
+        point: &str,
+        loader_newest: u64,
+        entries: Vec<SpanEntry>,
+    ) {
+        let Step::LoadSpan { attempt } = controller.click(settings, &conv()) else {
+            panic!()
+        };
+        controller.note_point(&conv(), attempt, Some(MessageId::new(point)));
+        controller.note_span_facts(
+            &conv(),
+            attempt,
+            SpanFacts {
+                newest_message: Some(loader_newest),
+                ..SpanFacts::default()
+            },
+        );
+        controller.span_loaded(settings, &conv(), attempt, Ok(span(entries)));
+        assert!(matches!(controller.panel(&conv()), Panel::Confirm(_)));
+        controller.expire_question_for_test(&conv());
+    }
+
+    /// A stale Send reads exactly the range the question counted: the read
+    /// point stored with it (not the current one) up to the newest message it
+    /// counted, so messages that arrived or were marked unread since are
+    /// neither read nor counted against the cap.
+    #[test]
+    fn a_stale_send_reads_the_range_the_question_counted() {
+        let mut controller = CatchUpController::new("Claude");
+        let mut settings = ready_dont_ask();
+        settings.dont_ask.clear();
+        ask_since_last_read(
+            &mut controller,
+            &settings,
+            "10",
+            12,
+            vec![entry(11, "alice", "hi"), entry(12, "bob", "yo")],
+        );
+        let Step::LoadSpan { attempt } = controller.send(&mut settings, &conv(), true) else {
+            panic!("the messages are read again")
+        };
+        assert_eq!(
+            controller.span_range(&conv(), attempt),
+            SpanRange {
+                point: Some(MessageId::new("10")),
+                at_or_before: Some(MessageId::new("12")),
+            }
+        );
+        // A first read has no stored range.
+        assert_eq!(
+            controller.span_range(&conv(), attempt + 1),
+            SpanRange::default()
+        );
+    }
+
+    /// After a re-read, "new since this summary" counts from the newest
+    /// message actually sent, not the loader's newest; and what was counted
+    /// and found again unchanged goes out unasked with "Don't ask again".
+    #[test]
+    fn a_stale_re_read_marks_the_newest_message_sent() {
+        let mut controller = CatchUpController::new("Claude");
+        let mut settings = ready_dont_ask();
+        settings.dont_ask.clear();
+        // Message 13 (a reaction, say) was the loader's newest but not sent.
+        let sent = vec![entry(11, "alice", "hi"), entry(12, "bob", "yo")];
+        ask_since_last_read(&mut controller, &settings, "10", 13, sent.clone());
+        let Step::LoadSpan { attempt } = controller.send(&mut settings, &conv(), true) else {
+            panic!()
+        };
+        controller.note_span_facts(
+            &conv(),
+            attempt,
+            SpanFacts {
+                newest_message: Some(13),
+                ..SpanFacts::default()
+            },
+        );
+        let step = controller.span_loaded(&settings, &conv(), attempt, Ok(span(sent)));
+        assert!(matches!(step, Step::Dispatch { .. }), "{step:?}");
+        assert_eq!(
+            controller.details(&conv()).unwrap().newest_message,
+            Some(12)
+        );
+    }
+
+    /// If the re-read finds something other than what the question counted,
+    /// the question is asked again, even with "Don't ask again" ticked.
+    #[test]
+    fn a_stale_re_read_that_differs_is_asked_again() {
+        for changed in [
+            vec![entry(11, "alice", "hi")],
+            vec![entry(11, "alice", "hi"), entry(12, "bob", "edited")],
+            vec![
+                entry(9, "carol", "older"),
+                entry(11, "alice", "hi"),
+                entry(12, "bob", "yo"),
+            ],
+        ] {
+            let mut controller = CatchUpController::new("Claude");
+            let mut settings = ready_dont_ask();
+            settings.dont_ask.clear();
+            ask_since_last_read(
+                &mut controller,
+                &settings,
+                "10",
+                12,
+                vec![entry(11, "alice", "hi"), entry(12, "bob", "yo")],
+            );
+            let Step::LoadSpan { attempt } = controller.send(&mut settings, &conv(), true) else {
+                panic!()
+            };
+            assert!(settings.dont_ask.contains(CONV));
+            let step = controller.span_loaded(&settings, &conv(), attempt, Ok(span(changed)));
+            assert!(matches!(step, Step::Nothing), "asked again, got {step:?}");
+            assert!(matches!(controller.panel(&conv()), Panel::Confirm(_)));
         }
     }
 

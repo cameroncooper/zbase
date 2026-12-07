@@ -286,9 +286,22 @@ impl AppWindow {
             .catch_up_points
             .get(&conversation)
             .cloned();
-        let (after, since_ms, until_ms) = match window {
-            CatchUpWindow::SinceLastRead => match &point {
-                Some(point) => (Some(point.message_id.clone()), None, None),
+        // A re-read of an open question covers exactly the range the question
+        // counted: its own read point (not the current one, which may have
+        // moved since) up to the newest message it counted.
+        let range = self.catch_up.controller.span_range(&conversation, attempt);
+        let used_point = range
+            .point
+            .clone()
+            .or_else(|| point.as_ref().map(|point| point.message_id.clone()));
+        let (after, at_or_before, since_ms, until_ms) = match window {
+            CatchUpWindow::SinceLastRead => match used_point {
+                Some(used) => {
+                    self.catch_up
+                        .controller
+                        .note_point(&conversation, attempt, Some(used.clone()));
+                    (Some(used), range.at_or_before, None, None)
+                }
                 // No point: nothing missed, so nothing is read.
                 None => {
                     self.catch_up_span_arrived(
@@ -302,7 +315,7 @@ impl AppWindow {
                     return;
                 }
             },
-            _ => (None, bounds.since_ms, bounds.until_ms),
+            _ => (None, None, bounds.since_ms, bounds.until_ms),
         };
         let approximate =
             window == CatchUpWindow::SinceLastRead && point.is_some_and(|point| point.approximate);
@@ -312,6 +325,7 @@ impl AppWindow {
                 conversation_id: conversation,
                 request: attempt,
                 after,
+                at_or_before,
                 since_ms,
                 until_ms,
                 limit: MESSAGE_CAP,
@@ -858,16 +872,13 @@ impl AppWindow {
         let Some(fields) = self.catch_up_range_fields(cx) else {
             return;
         };
-        match picker::parse_range(&fields, current_ms(), &SystemZone) {
-            Ok((window, _)) => self.catch_up_choose_window(window, cx),
-            // The start has not happened yet: nothing is read, and the panel
-            // says there are no messages in the window.
-            Err(error) if !error.blocks_summarize() => {
-                if let Ok(window) = picker::typed_window(&fields, &SystemZone) {
-                    self.catch_up_choose_window(window, cx);
-                }
-            }
-            Err(_) => {}
+        match picker::apply_range(&fields, current_ms(), &SystemZone) {
+            // A start that has not happened yet also starts: nothing is read,
+            // and the panel says there are no messages in the window.
+            Ok(window) => self.catch_up_choose_window(window, cx),
+            // Refused at this moment: the picker is drawn again so the
+            // refusal shows under the fields, never nothing.
+            Err(_) => self.refresh(cx),
         }
     }
 
@@ -1026,11 +1037,31 @@ impl AppWindow {
                             // a date, a minute for a time.
                             key @ ("up" | "down") => {
                                 if let Some(index) = focused {
-                                    let text = keyed[index].read(cx).text();
+                                    let [start_date, start_time, end_date, end_time] =
+                                        keyed.each_ref().map(|field| field.read(cx).text());
+                                    let typed = RangeFields {
+                                        start_date,
+                                        start_time,
+                                        end_date,
+                                        end_time,
+                                    };
+                                    // A time stepped across midnight moves
+                                    // its date too.
                                     let stepped =
-                                        picker::step_field(FIELD_ORDER[index], &text, key == "up");
-                                    keyed[index]
-                                        .update(cx, |field, cx| field.set_text(stepped, cx));
+                                        picker::step_range(&typed, FIELD_ORDER[index], key == "up");
+                                    let texts = [
+                                        stepped.start_date,
+                                        stepped.start_time,
+                                        stepped.end_date,
+                                        stepped.end_time,
+                                    ];
+                                    for (field, text) in keyed.iter().zip(texts) {
+                                        field.update(cx, |field, cx| {
+                                            if field.text() != text {
+                                                field.set_text(text, cx);
+                                            }
+                                        });
+                                    }
                                     cx.stop_propagation();
                                     cx.notify();
                                 }

@@ -28,11 +28,14 @@ pub(crate) enum PageAnswer {
     PastDeadline,
 }
 
+// One argument per field of the `LoadCatchUpSpan` command it answers.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run(
     sender: Sender<BackendEvent>,
     conversation: ProviderConversationRef,
     request: u64,
     after: Option<MessageId>,
+    at_or_before: Option<MessageId>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
     limit: usize,
@@ -45,6 +48,7 @@ pub(super) fn run(
             &conversation,
             &conversation_id,
             after,
+            at_or_before,
             since_ms,
             until_ms,
             limit,
@@ -65,6 +69,7 @@ fn read_span(
     conversation: &ProviderConversationRef,
     conversation_id: &ConversationId,
     after: Option<MessageId>,
+    at_or_before: Option<MessageId>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
     limit: usize,
@@ -112,9 +117,10 @@ fn read_span(
             Err(_) => PageAnswer::PastDeadline,
         }
     };
-    read_span_from(
+    read_span_range(
         conversation_id,
         after,
+        at_or_before,
         since_ms,
         until_ms,
         limit,
@@ -135,14 +141,48 @@ pub(crate) fn read_span_from(
     limit: usize,
     next_page: &mut dyn FnMut(Option<&[u8]>) -> PageAnswer,
 ) -> Result<SpanPage, SpanError> {
+    read_span_range(
+        conversation_id,
+        after,
+        None,
+        since_ms,
+        until_ms,
+        limit,
+        next_page,
+    )
+}
+
+/// `read_span_from`, also stopping a read of the messages since the read
+/// point at an upper bound: a message newer than `at_or_before` is neither
+/// taken nor counted against the cap, so a re-read covers exactly the range
+/// a question counted.
+pub(crate) fn read_span_range(
+    conversation_id: &ConversationId,
+    after: Option<MessageId>,
+    at_or_before: Option<MessageId>,
+    since_ms: Option<i64>,
+    until_ms: Option<i64>,
+    limit: usize,
+    next_page: &mut dyn FnMut(Option<&[u8]>) -> PageAnswer,
+) -> Result<SpanPage, SpanError> {
     // A point that is not a message number would read as "no point" and send
     // the latest messages as if they were what was missed: refuse it instead.
     let after = match after {
         Some(id) => Some(id.0.parse::<u64>().map_err(|_| SpanError::CouldNotLoad)?),
         None => None,
     };
-    let mut collector =
-        SpanCollector::new(conversation_id.clone(), after, since_ms, until_ms, limit);
+    let at_or_before = match at_or_before {
+        Some(id) => Some(id.0.parse::<u64>().map_err(|_| SpanError::CouldNotLoad)?),
+        None => None,
+    };
+    let mut collector = SpanCollector::new(
+        conversation_id.clone(),
+        after,
+        at_or_before,
+        since_ms,
+        until_ms,
+        limit,
+    );
     let mut cursor: Option<Vec<u8>> = None;
     for _ in 0..SPAN_MAX_PAGES {
         let value = match next_page(cursor.as_deref()) {
@@ -395,6 +435,8 @@ enum Taken {
 struct SpanCollector {
     conversation: ConversationId,
     after: Option<u64>,
+    /// Newer messages than this are skipped, not counted.
+    at_or_before: Option<u64>,
     since_ms: Option<i64>,
     until_ms: Option<i64>,
     limit: usize,
@@ -410,6 +452,7 @@ impl SpanCollector {
     fn new(
         conversation: ConversationId,
         after: Option<u64>,
+        at_or_before: Option<u64>,
         since_ms: Option<i64>,
         until_ms: Option<i64>,
         limit: usize,
@@ -417,6 +460,7 @@ impl SpanCollector {
         Self {
             conversation,
             after,
+            at_or_before,
             since_ms,
             until_ms,
             limit,
@@ -445,6 +489,14 @@ impl SpanCollector {
         read.items
             .sort_by_key(|item| std::cmp::Reverse(item.server_id));
         for item in read.items {
+            // Arrived after the range a question counted: not read, not
+            // counted against the cap.
+            if self
+                .at_or_before
+                .is_some_and(|newest| item.server_id > newest)
+            {
+                continue;
+            }
             if self.page.newest_message.is_none() {
                 self.page.newest_message = Some(item.server_id);
             }
@@ -592,7 +644,7 @@ mod tests {
     }
 
     fn collector(after: Option<u64>, since: Option<i64>, limit: usize) -> SpanCollector {
-        SpanCollector::new(conv(), after, since, None, limit)
+        SpanCollector::new(conv(), after, None, since, None, limit)
     }
 
     fn done(taken: Taken) -> bool {
@@ -616,6 +668,33 @@ mod tests {
         assert!(page.complete);
         assert_eq!(page.newest_message, Some(17));
         assert_eq!(page.total_about, None);
+    }
+
+    /// A re-read of an open question covers exactly the range it counted:
+    /// messages newer than its newest are neither taken nor counted against
+    /// the cap, and the gap is measured inside the range.
+    #[test]
+    fn an_upper_bound_keeps_newer_messages_out_of_the_cap() {
+        let mut collector = SpanCollector::new(conv(), Some(100), Some(130), None, None, 5);
+        // 200 messages arrived after the question; 130 was its newest.
+        assert!(done(
+            collector.take(page((101..=330).map(|id| item(id, 0)).collect(), true))
+        ));
+        let page = collector.finish();
+        assert_eq!(ids(&page), ["126", "127", "128", "129", "130"]);
+        assert_eq!(page.newest_message, Some(130));
+        assert_eq!(page.total_about, Some(30));
+        assert!(page.complete);
+    }
+
+    #[test]
+    fn a_range_with_nothing_newer_reads_as_before() {
+        let mut bounded = SpanCollector::new(conv(), Some(2), Some(9), None, None, 400);
+        let mut plain = collector(Some(2), None, 400);
+        for collector in [&mut bounded, &mut plain] {
+            collector.take(page((1..=9).map(|id| item(id, 0)).collect(), false));
+        }
+        assert_eq!(ids(&bounded.finish()), ids(&plain.finish()));
     }
 
     #[test]
@@ -702,7 +781,7 @@ mod tests {
     /// counting against the cap.
     #[test]
     fn a_time_window_leaves_out_messages_at_or_after_its_end() {
-        let mut collector = SpanCollector::new(conv(), None, Some(50), Some(70), 2);
+        let mut collector = SpanCollector::new(conv(), None, None, Some(50), Some(70), 2);
         let items = vec![
             item(5, 90),
             item(4, 70),
