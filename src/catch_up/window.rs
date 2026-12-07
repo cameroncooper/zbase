@@ -20,6 +20,9 @@ pub enum Window {
     /// From 6 PM on the previous calendar day, local time.
     SinceLastNight,
     Last24Hours,
+    /// The latest 1,000 messages of the conversation, whenever they were
+    /// written (M8: for questions about the whole conversation).
+    WholeConversation,
     /// A start and an end chosen by the person, in milliseconds since the epoch.
     Custom {
         start_ms: i64,
@@ -29,11 +32,12 @@ pub enum Window {
 
 impl Window {
     /// The fixed choices, in menu order ("Custom range…" follows them).
-    pub const FIXED: [Window; 4] = [
+    pub const FIXED: [Window; 5] = [
         Window::SinceLastRead,
         Window::LastHour,
         Window::SinceLastNight,
         Window::Last24Hours,
+        Window::WholeConversation,
     ];
 
     /// The menu's words for this choice.
@@ -43,12 +47,21 @@ impl Window {
             Window::LastHour => "Last hour",
             Window::SinceLastNight => "Since last night",
             Window::Last24Hours => "Last 24 hours",
+            Window::WholeConversation => "Whole conversation",
             Window::Custom { .. } => "Custom range…",
         }
     }
 
+    /// A window bounded by times. The whole conversation has none (it reads
+    /// the newest messages up to the cap), like a read from the read point.
     pub fn is_time_window(&self) -> bool {
-        !matches!(self, Window::SinceLastRead)
+        !matches!(self, Window::SinceLastRead | Window::WholeConversation)
+    }
+
+    /// The whole conversation always asks first, with its count, whatever
+    /// "Don't ask again" says.
+    pub fn is_whole_conversation(&self) -> bool {
+        matches!(self, Window::WholeConversation)
     }
 }
 
@@ -151,7 +164,7 @@ pub fn resolve(window: Window, now_ms: i64, zone: &dyn LocalZone) -> Result<Boun
         until_ms: Some(now_ms),
     };
     match window {
-        Window::SinceLastRead => Ok(Bounds {
+        Window::SinceLastRead | Window::WholeConversation => Ok(Bounds {
             since_ms: None,
             until_ms: None,
         }),
@@ -515,7 +528,8 @@ mod tests {
                 "Since your last read",
                 "Last hour",
                 "Since last night",
-                "Last 24 hours"
+                "Last 24 hours",
+                "Whole conversation"
             ]
         );
         assert_eq!(

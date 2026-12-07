@@ -3443,7 +3443,12 @@ impl AppWindow {
             | DemoScene::CatchUpLongAnswer
             | DemoScene::CatchUpPaneWide
             | DemoScene::CatchUpPaneNarrow
-            | DemoScene::CatchUpEdgeFocused => {
+            | DemoScene::CatchUpEdgeFocused
+            | DemoScene::CatchUpSuggestions
+            | DemoScene::CatchUpAnswerSearch
+            | DemoScene::CatchUpAnswerNoSearch
+            | DemoScene::CatchUpQuestionLimit
+            | DemoScene::CatchUpQuestionsOff => {
                 // The panel's width as the scene asks, chosen the way a drag
                 // chooses it; opening the panel may grow the window.
                 if let Some(width) = scene.right_pane_width() {
@@ -3673,7 +3678,8 @@ impl AppWindow {
             }
             DemoScene::PreferencesCatchUp
             | DemoScene::PreferencesCatchUpNotInstalled
-            | DemoScene::PreferencesCatchUpNotSignedIn => {
+            | DemoScene::PreferencesCatchUpNotSignedIn
+            | DemoScene::PreferencesCatchUpQuestions => {
                 // Catch me up on, with Claude Code in the state the scene is
                 // about; nothing is looked for or run.
                 use crate::catch_up::service::AssistantStatus;
@@ -3683,6 +3689,9 @@ impl AppWindow {
                     _ => AssistantStatus::Ready,
                 };
                 self.models.settings.catch_up.set_enabled(true);
+                let (questions, search) = scene.question_switches();
+                self.models.settings.catch_up.set_questions(questions);
+                self.models.settings.catch_up.set_web_search(search);
                 self.pin_demo_assistant(status);
                 self.open_settings_window_at(
                     Some(crate::views::preferences::SettingsSection::CatchUp),
@@ -7512,6 +7521,30 @@ impl AppWindow {
         if enabled {
             self.catch_up_detect();
         }
+        self.persist_settings();
+        self.refresh(cx);
+    }
+
+    /// Settings › Ask questions about messages. Turning it off turns web
+    /// search off too and ends a question in progress.
+    pub(crate) fn set_catch_up_questions(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.models.settings.catch_up.questions == on {
+            return;
+        }
+        self.models.settings.catch_up.set_questions(on);
+        self.catch_up_settings_changed(cx);
+        self.persist_settings();
+        self.refresh(cx);
+    }
+
+    /// Settings › Let Claude search the web for context. Refused while
+    /// questions are off.
+    pub(crate) fn set_catch_up_web_search(&mut self, on: bool, cx: &mut Context<Self>) {
+        if self.models.settings.catch_up.web_search == on {
+            return;
+        }
+        self.models.settings.catch_up.set_web_search(on);
+        self.catch_up_settings_changed(cx);
         self.persist_settings();
         self.refresh(cx);
     }

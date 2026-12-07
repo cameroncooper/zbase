@@ -3,6 +3,7 @@
 //! its own window (see `settings_window`); every control writes back through the
 //! main window, which owns and persists the settings.
 use crate::catch_up::service::{ASSISTANT_NAME, AssistantStatus, INSTALL_URL, SERVICE_NAME};
+use crate::catch_up::settings::web_search_available;
 use crate::services::notifications_service::{self, NotificationPermission};
 use crate::views::typography;
 use crate::{
@@ -403,7 +404,66 @@ fn catch_up_rows(
         .on_click(update_app(app, |this, cx| this.catch_up_look_again(cx)))
         .into_any_element(),
     ));
+    let questions = settings.catch_up.questions;
+    rows.push(setting_row(
+        "Ask questions about messages",
+        format!(
+            "Adds a question box to the Catch me up panel. A question, with the earlier questions of that panel and the messages its summary covered, is sent to {ASSISTANT_NAME} through {SERVICE_NAME}, as a summary is. Up to 10 questions while the panel is open; questions and answers disappear when you close it."
+        ),
+        toggle(
+            "preferences-catch-up-questions",
+            questions,
+            app,
+            move |this, cx| this.set_catch_up_questions(!questions, cx),
+        ),
+    ));
+    let web_search = settings.catch_up.web_search;
+    let available = web_search_available(&settings.catch_up);
+    rows.push(setting_row(
+        "Let Claude search the web for context",
+        format!(
+            "Lets {SERVICE_NAME} search the web to give an answer context. It is told never to put names or quotes from the messages into a search, but that can't be guaranteed: each answer lists every search made. Only the search tool is allowed; no page is opened. Needs \"Ask questions about messages\"."
+        ),
+        if available {
+            toggle(
+                "preferences-catch-up-web-search",
+                web_search,
+                app,
+                move |this, cx| this.set_catch_up_web_search(!web_search, cx),
+            )
+        } else {
+            toggle_greyed("preferences-catch-up-web-search", web_search)
+        },
+    ));
     rows
+}
+
+/// A switch that cannot be used now: drawn dimmed, and a click does nothing.
+fn toggle_greyed(id: &'static str, on: bool) -> AnyElement {
+    div()
+        .id(id)
+        .w(px(32.))
+        .h(px(18.))
+        .p(px(2.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .opacity(0.4)
+        .when(on, |track| track.justify_end().bg(rgb(accent_strong())))
+        .when(!on, |track| {
+            track.bg(tint(
+                text_primary(),
+                if is_dark_theme() { 0.24 } else { 0.18 },
+            ))
+        })
+        .child(
+            div()
+                .size(px(14.))
+                .rounded_full()
+                .bg(rgb(0xffffff))
+                .shadow(raised_shadow()),
+        )
+        .into_any_element()
 }
 
 /// The sample uses the same inherited scale as the rest of Settings.

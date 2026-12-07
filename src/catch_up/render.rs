@@ -22,7 +22,18 @@ use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 use crate::domain::message::MessageFragment;
 
+use super::question::{Answer, ReadingLink};
 use super::summarizer::Summary;
+
+/// Shown under an answer made with search on when no search was made.
+pub const NO_SEARCH_WORDS: &str = "No web search was needed.";
+/// Beside a query that holds a participant's username or five or more words in
+/// a row from the messages: the person sees what left.
+pub const LEAK_NOTE: &str = "includes words from the messages";
+/// The marker of a suggested question after a summary's bullets.
+const SUGGESTION_MARK: &str = "Q:";
+/// The most suggested questions shown.
+const MAX_SUGGESTIONS: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct SummaryView {
@@ -76,8 +87,10 @@ pub fn render_summary(summary: &Summary) -> SummaryView {
 /// and Zbase does not judge Claude's wording with it.
 pub fn render_summary_for(summary: &Summary, _addressed_to_you: bool) -> SummaryView {
     let text = allowed_characters(&summary.text);
+    // "Q:" lines are suggested questions, never summary rows.
     let mut rows: Vec<String> = text
         .split('\n')
+        .filter(|line| !line.trim_start().starts_with(SUGGESTION_MARK))
         .map(row_text)
         .filter(|row| !row.is_empty())
         .collect();
@@ -150,6 +163,116 @@ pub fn render_summary_for(summary: &Summary, _addressed_to_you: bool) -> Summary
         tldr,
         empty_state: None,
     }
+}
+
+/// The suggested questions at the end of a summary: at most three, each from a
+/// line that starts "Q:" and holds a question after it. A line with nothing
+/// after the marker is dropped. Shaped by the same allowed characters as any
+/// answer.
+pub fn suggested_questions(summary_text: &str) -> Vec<String> {
+    allowed_characters(summary_text)
+        .split('\n')
+        .filter_map(|line| line.trim_start().strip_prefix(SUGGESTION_MARK))
+        .map(|rest| rest.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|question| question.chars().any(char::is_alphanumeric))
+        .map(|question| {
+            if question.chars().count() > ROW_CHARS {
+                cut_chars(&question, ROW_CHARS)
+            } else {
+                question
+            }
+        })
+        .take(MAX_SUGGESTIONS)
+        .collect()
+}
+
+/// At most `limit` characters of `text`, then "…".
+fn cut_chars(text: &str, limit: usize) -> String {
+    let end = text
+        .char_indices()
+        .nth(limit)
+        .map_or(text.len(), |(at, _)| at);
+    format!("{}{CUT_MARK}", text[..end].trim_end())
+}
+
+/// What the panel draws under a question: the answer as plain rows (shaped by
+/// the same allowed characters as a summary, no wording filter), and, with
+/// search on, what it read and what it searched for.
+#[derive(Clone, Debug)]
+pub struct AnswerView {
+    /// "Answer by Claude Code. It may be wrong."
+    pub label: String,
+    /// One row per line of the answer; every fragment is text, never a link
+    /// or a mention.
+    pub rows: Vec<Vec<MessageFragment>>,
+    /// The links the search results returned, for "Further reading". The only
+    /// thing in an answer that opens an address, and only on a click.
+    pub further_reading: Vec<ReadingLink>,
+    /// Every query made, with a note when it holds words from the messages.
+    pub searched_for: Vec<SearchedLine>,
+    /// "No web search was needed." when search was on and none was made.
+    pub no_search_words: Option<String>,
+}
+
+/// One query under "Searched for".
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchedLine {
+    pub query: String,
+    pub note: Option<String>,
+}
+
+pub fn answer_label(service_name: &str) -> String {
+    format!("Answer by {service_name}. It may be wrong.")
+}
+
+/// The one place an answer is shaped for the panel and for Copy.
+pub fn render_answer(answer: &Answer) -> AnswerView {
+    let text = allowed_characters(&answer.text);
+    let rows: Vec<Vec<MessageFragment>> = text
+        .split('\n')
+        .map(row_text)
+        .filter(|row| !row.is_empty())
+        .map(|row| vec![MessageFragment::Text(row)])
+        .collect();
+    let searched = answer.search_on && !answer.queries.is_empty();
+    AnswerView {
+        label: answer_label(&answer.service_name),
+        rows,
+        further_reading: if answer.search_on {
+            answer.reading.clone()
+        } else {
+            Vec::new()
+        },
+        searched_for: if answer.search_on {
+            answer
+                .queries
+                .iter()
+                .map(|searched| SearchedLine {
+                    query: searched.query.clone(),
+                    note: searched.from_messages.then(|| LEAK_NOTE.to_string()),
+                })
+                .collect()
+        } else {
+            Vec::new()
+        },
+        no_search_words: (answer.search_on && !searched).then(|| NO_SEARCH_WORDS.to_string()),
+    }
+}
+
+/// Where an address is opened: the person's browser in the app, a fake in
+/// tests.
+pub trait LinkOpener {
+    fn open(&mut self, url: &str);
+}
+
+/// The one way an address from an answer is opened: the person's click on a
+/// "Further reading" link. False when there is no such link.
+pub fn open_further_reading(view: &AnswerView, index: usize, opener: &mut dyn LinkOpener) -> bool {
+    let Some(link) = view.further_reading.get(index) else {
+        return false;
+    };
+    opener.open(&link.url);
+    true
 }
 
 /// Only letters, marks, numbers, punctuation, symbols and spaces are kept

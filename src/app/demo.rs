@@ -75,6 +75,8 @@ pub enum DemoScene {
     PreferencesCatchUpNotInstalled,
     /// Settings with Catch me up on and Claude Code installed, not signed in.
     PreferencesCatchUpNotSignedIn,
+    /// Settings with Catch me up on and both question switches on.
+    PreferencesCatchUpQuestions,
     QuickSwitcher,
     QuickSwitcherSearch,
     Search,
@@ -144,10 +146,22 @@ pub enum DemoScene {
     CatchUpPaneNarrow,
     /// Catch me up: the panel's edge focused, with its focus ring.
     CatchUpEdgeFocused,
+    /// Catch me up: a summary made with questions on, with its suggested
+    /// questions and the question box.
+    CatchUpSuggestions,
+    /// Catch me up: one question answered with web search on (the amber
+    /// "Searched for" strip and "Further reading").
+    CatchUpAnswerSearch,
+    /// Catch me up: one question answered with web search off.
+    CatchUpAnswerNoSearch,
+    /// Catch me up: ten questions asked, the box at its limit.
+    CatchUpQuestionLimit,
+    /// Catch me up: a summary with the questions switch off.
+    CatchUpQuestionsOff,
 }
 
 impl DemoScene {
-    pub const ALL: [Self; 74] = [
+    pub const ALL: [Self; 80] = [
         Self::Chat,
         Self::ChatGrouped,
         Self::TeamDetails,
@@ -182,6 +196,7 @@ impl DemoScene {
         Self::PreferencesCatchUp,
         Self::PreferencesCatchUpNotInstalled,
         Self::PreferencesCatchUpNotSignedIn,
+        Self::PreferencesCatchUpQuestions,
         Self::QuickSwitcher,
         Self::QuickSwitcherSearch,
         Self::Search,
@@ -222,6 +237,11 @@ impl DemoScene {
         Self::CatchUpPaneWide,
         Self::CatchUpPaneNarrow,
         Self::CatchUpEdgeFocused,
+        Self::CatchUpSuggestions,
+        Self::CatchUpAnswerSearch,
+        Self::CatchUpAnswerNoSearch,
+        Self::CatchUpQuestionLimit,
+        Self::CatchUpQuestionsOff,
     ];
 
     pub fn slug(self) -> &'static str {
@@ -260,6 +280,7 @@ impl DemoScene {
             Self::PreferencesCatchUp => "preferences-catch-up",
             Self::PreferencesCatchUpNotInstalled => "preferences-catch-up-not-installed",
             Self::PreferencesCatchUpNotSignedIn => "preferences-catch-up-not-signed-in",
+            Self::PreferencesCatchUpQuestions => "preferences-catch-up-questions",
             Self::QuickSwitcher => "quick-switcher",
             Self::QuickSwitcherSearch => "quick-switcher-search",
             Self::Search => "search",
@@ -300,6 +321,11 @@ impl DemoScene {
             Self::CatchUpPaneWide => "catch-up-pane-wide",
             Self::CatchUpPaneNarrow => "catch-up-pane-narrow",
             Self::CatchUpEdgeFocused => "catch-up-edge-focused",
+            Self::CatchUpSuggestions => "catch-up-suggestions",
+            Self::CatchUpAnswerSearch => "catch-up-answer-search",
+            Self::CatchUpAnswerNoSearch => "catch-up-answer-no-search",
+            Self::CatchUpQuestionLimit => "catch-up-question-limit",
+            Self::CatchUpQuestionsOff => "catch-up-questions-off",
         }
     }
 
@@ -356,6 +382,27 @@ impl DemoScene {
                 | Self::CatchUpPaneNarrow
                 | Self::CatchUpEdgeFocused
         )
+    }
+
+    /// The scene turns the questions switch on, and so does the web search
+    /// switch where it is `true` in the second place.
+    pub fn question_switches(self) -> (bool, bool) {
+        match self {
+            Self::PreferencesCatchUpQuestions
+            | Self::CatchUpSuggestions
+            | Self::CatchUpAnswerSearch => (true, true),
+            Self::CatchUpAnswerNoSearch | Self::CatchUpQuestionLimit => (true, false),
+            _ => (false, false),
+        }
+    }
+
+    /// How many questions the scene asks by itself once its summary is ready.
+    pub fn questions_to_ask(self) -> usize {
+        match self {
+            Self::CatchUpAnswerSearch | Self::CatchUpAnswerNoSearch => 1,
+            Self::CatchUpQuestionLimit => 10,
+            _ => 0,
+        }
     }
 
     /// The width the scene sets the right-hand panel to, in points.
@@ -494,5 +541,19 @@ mod tests {
             Some(DemoScene::QuickSwitcher)
         );
         assert_eq!(DemoScene::parse("nope"), None);
+    }
+
+    #[test]
+    fn question_scenes_never_turn_search_on_without_questions() {
+        for scene in DemoScene::ALL {
+            let (questions, search) = scene.question_switches();
+            assert!(questions || !search, "{}", scene.slug());
+            // A scene that asks by itself has the questions switch on.
+            assert!(
+                questions || scene.questions_to_ask() == 0,
+                "{}",
+                scene.slug()
+            );
+        }
     }
 }

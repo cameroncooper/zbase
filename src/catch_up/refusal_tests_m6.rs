@@ -1236,6 +1236,7 @@ fn e14_try_again_after_a_failed_summary_reuses_the_same_bounds() {
             assert_eq!(texts(&request), sorted(&["m6-in-original"]));
         }
         Step::Nothing => panic!("Try again does something"),
+        Step::Ask { .. } => panic!("Try again never asks a question"),
     }
 }
 

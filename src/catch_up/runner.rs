@@ -277,6 +277,41 @@ pub trait ProcessRunner: Send + Sync {
     /// Runs the request. Never starts the program if `cancel` is already set;
     /// ends it when `cancel` becomes set or the time is up.
     fn run(&self, request: RunRequest, cancel: &AtomicBool) -> Result<RunOutput, RunError>;
+
+    /// The same, giving each output line (without its line end) to `watch` as
+    /// it arrives. When `watch` returns false the program is ended at once and
+    /// the run returns `Ok` with no exit code and what was read so far. The
+    /// default runs to the end and feeds the lines afterward, so a runner
+    /// that only knows `run` still works.
+    fn run_watched(
+        &self,
+        request: RunRequest,
+        cancel: &AtomicBool,
+        watch: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<RunOutput, RunError> {
+        let output = self.run(request, cancel)?;
+        Ok(feed_lines(output, watch))
+    }
+}
+
+/// Gives every line of a finished output to `watch`; stops at the first line
+/// it refuses, returning what was read up to and including that line.
+fn feed_lines(output: RunOutput, watch: &mut dyn FnMut(&[u8]) -> bool) -> RunOutput {
+    let mut read: Vec<u8> = Vec::new();
+    for line in output.stdout.split(|byte| *byte == b'\n') {
+        if line.is_empty() {
+            continue;
+        }
+        read.extend_from_slice(line);
+        read.push(b'\n');
+        if !watch(line) {
+            return RunOutput {
+                exit_code: None,
+                stdout: read,
+            };
+        }
+    }
+    output
 }
 
 /// The real runner.
@@ -284,6 +319,29 @@ pub struct SystemRunner;
 
 impl ProcessRunner for SystemRunner {
     fn run(&self, request: RunRequest, cancel: &AtomicBool) -> Result<RunOutput, RunError> {
+        run_program(request, cancel, None)
+    }
+
+    fn run_watched(
+        &self,
+        request: RunRequest,
+        cancel: &AtomicBool,
+        watch: &mut dyn FnMut(&[u8]) -> bool,
+    ) -> Result<RunOutput, RunError> {
+        run_program(request, cancel, Some(watch))
+    }
+}
+
+/// A watch over a run's output lines: false stops the run.
+type LineWatch<'a> = &'a mut dyn FnMut(&[u8]) -> bool;
+
+/// The one real run, with or without a watch over its output lines.
+fn run_program(
+    request: RunRequest,
+    cancel: &AtomicBool,
+    mut watch: Option<LineWatch<'_>>,
+) -> Result<RunOutput, RunError> {
+    {
         if cancel.load(Ordering::SeqCst) {
             return Err(RunError::Cancelled);
         }
@@ -352,16 +410,29 @@ impl ProcessRunner for SystemRunner {
 
         let overflow = Arc::new(AtomicBool::new(false));
         let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>();
+        // Each complete output line, for a watched run, as it arrives.
+        let (line_tx, line_rx) = mpsc::channel::<Vec<u8>>();
+        let watched = watch.is_some();
         if let Some(mut stdout) = stdout {
             let overflow = overflow.clone();
             thread::spawn(move || {
                 let mut collected: Vec<u8> = Vec::new();
+                let mut line: Vec<u8> = Vec::new();
                 let mut chunk = [0u8; 16 * 1024];
                 loop {
                     match stdout.read(&mut chunk) {
                         Ok(0) | Err(_) => break,
                         Ok(read) => {
                             collected.extend_from_slice(&chunk[..read]);
+                            if watched {
+                                for byte in &chunk[..read] {
+                                    if *byte == b'\n' {
+                                        let _ = line_tx.send(std::mem::take(&mut line));
+                                    } else {
+                                        line.push(*byte);
+                                    }
+                                }
+                            }
                             if collected.len() > MAX_OUTPUT_BYTES {
                                 overflow.store(true, Ordering::SeqCst);
                                 break;
@@ -369,11 +440,17 @@ impl ProcessRunner for SystemRunner {
                         }
                     }
                 }
+                if watched && !line.is_empty() {
+                    let _ = line_tx.send(line);
+                }
                 let _ = output_tx.send(collected);
             });
         } else {
             let _ = output_tx.send(Vec::new());
         }
+        // What the watch has been given, and whether it ended the run.
+        let mut fed: Vec<u8> = Vec::new();
+        let mut stopped = false;
         let started = Instant::now();
         let mut exit_code: Option<Option<i32>> = None;
         let mut exited_at: Option<Instant> = None;
@@ -411,6 +488,22 @@ impl ProcessRunner for SystemRunner {
                     Err(mpsc::TryRecvError::Disconnected) => stdout = Some(Vec::new()),
                 }
             }
+            if let Some(watch) = watch.as_mut() {
+                while let Ok(line) = line_rx.try_recv() {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    fed.extend_from_slice(&line);
+                    fed.push(b'\n');
+                    if !watch(&line) {
+                        stopped = true;
+                        break;
+                    }
+                }
+                if stopped {
+                    break None;
+                }
+            }
             if exit_code.is_some() && stdout.is_some() {
                 break None;
             }
@@ -436,6 +529,13 @@ impl ProcessRunner for SystemRunner {
         if let Some(error) = failure {
             return Err(error);
         }
+        // The watch ended the run: what it was given is what was read.
+        if stopped {
+            return Ok(RunOutput {
+                exit_code: None,
+                stdout: fed,
+            });
+        }
         // Waits only a moment for the last output; a process outside the group
         // that still holds the pipe cannot hold this run up.
         let stdout = match stdout {
@@ -445,10 +545,28 @@ impl ProcessRunner for SystemRunner {
         if overflow.load(Ordering::SeqCst) || stdout.len() > MAX_OUTPUT_BYTES {
             return Err(RunError::TooMuchOutput);
         }
-        Ok(RunOutput {
+        let output = RunOutput {
             exit_code: exit_code.flatten(),
             stdout,
-        })
+        };
+        // The lines that arrived after the last look are given to the watch
+        // too, so it sees every line of a run that finished by itself.
+        if let Some(watch) = watch.as_mut() {
+            while let Ok(line) = line_rx.try_recv() {
+                if line.is_empty() {
+                    continue;
+                }
+                fed.extend_from_slice(&line);
+                fed.push(b'\n');
+                if !watch(&line) {
+                    return Ok(RunOutput {
+                        exit_code: None,
+                        stdout: fed,
+                    });
+                }
+            }
+        }
+        Ok(output)
     }
 }
 

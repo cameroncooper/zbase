@@ -4,6 +4,8 @@
 //! running anything.
 use std::{fmt, sync::atomic::AtomicBool};
 
+use super::question::{Answer, QuestionError, QuestionRequest};
+
 /// An assistant installed on the person's computer that writes the summary.
 pub trait Summarizer: Send + Sync {
     /// The name people read ("Claude Code").
@@ -15,6 +17,31 @@ pub trait Summarizer: Send + Sync {
         request: &SummaryRequest,
         cancel: &AtomicBool,
     ) -> Result<Summary, SummarizeError>;
+
+    /// The same, asking for up to three suggested questions after the
+    /// bullets when `suggest` is true (only while questions are on). The
+    /// default ignores the request for suggestions.
+    fn summarize_suggesting(
+        &self,
+        request: &SummaryRequest,
+        suggest: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Summary, SummarizeError> {
+        let _ = suggest;
+        self.summarize(request, cancel)
+    }
+
+    /// Answers one question about the messages of a summary (M8). The default
+    /// answers nothing.
+    fn answer_question(
+        &self,
+        request: &QuestionRequest,
+        search: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Answer, QuestionError> {
+        let _ = (request, search, cancel);
+        Err(QuestionError::Other)
+    }
 }
 
 /// One message as it travels: who, when, the text, attachment names and

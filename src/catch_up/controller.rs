@@ -13,9 +13,19 @@ use crate::domain::ids::{ConversationId, MessageId};
 use crate::domain::message::{MessageRecord, MessageSendState};
 use crate::domain::message_preview::message_text;
 
-use super::settings::CatchUpSettings;
+use super::question::{Answer, EarlierExchange, QUESTION_LIMIT, QuestionError, QuestionRequest};
+use super::render::suggested_questions;
+use super::settings::{CatchUpSettings, questions_allowed, search_allowed};
 use super::summarizer::{SummarizeError, Summary, SummaryRequest, TranscriptEntry};
 use super::window::{Bounds, SystemZone, Window, WindowError, resolve};
+
+/// The line under the question box.
+pub const QUESTIONS_FOOTNOTE: &str = "Questions and answers disappear when you close the panel.";
+/// The box's words when the limit is reached.
+pub const QUESTION_LIMIT_WORDS: &str = "10 questions reached. Close the panel to start over.";
+/// Shown in place of the box while questions are off.
+pub const QUESTIONS_SETTINGS_HINT: &str =
+    "Turn on \"Ask questions about messages\" in Settings to ask about these messages.";
 
 /// The newest messages one summary carries.
 pub const MESSAGE_CAP: usize = 1_000;
@@ -120,6 +130,89 @@ pub enum Step {
         attempt: u64,
         request: SummaryRequest,
     },
+    /// Send this question to the asker. Built only by the gate, and only for
+    /// the frozen set of messages a summary already covered.
+    Ask {
+        attempt: u64,
+        request: QuestionRequest,
+        search: bool,
+    },
+}
+
+/// The messages a panel's last completed summary actually covered (after any
+/// too-large cut), frozen when that summary finished: the only set a question
+/// may send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SentSet {
+    pub attempt: u64,
+    pub window: Window,
+    pub ids: Vec<String>,
+}
+
+/// A question waiting to go through the gate, with the earlier answers of
+/// this panel (as data) and whether the run may search.
+#[derive(Clone, Debug)]
+pub struct PendingQuestion {
+    pub text: String,
+    pub earlier: Vec<EarlierExchange>,
+    pub search: bool,
+}
+
+/// What became of one question in this panel.
+#[derive(Clone, Debug)]
+pub enum QaOutcome {
+    Waiting,
+    Answered(Answer),
+    Failed(QuestionError),
+}
+
+/// One question in this panel and its outcome.
+#[derive(Clone, Debug)]
+pub struct QaEntry {
+    pub question: String,
+    pub outcome: QaOutcome,
+}
+
+/// What the panel draws for questions.
+#[derive(Clone, Debug)]
+pub struct QuestionsView {
+    /// The box (with its count and line) is drawn.
+    pub box_shown: bool,
+    /// The box takes a question now.
+    pub box_enabled: bool,
+    /// "n/10".
+    pub count_words: String,
+    pub footnote: String,
+    /// The box's words at the limit.
+    pub limit_words: Option<String>,
+    /// Shown instead of the box while questions are off.
+    pub settings_hint: Option<String>,
+    pub suggestions: Vec<String>,
+    /// A tapped suggestion waiting in the box.
+    pub draft: String,
+    pub asked: usize,
+    pub entries: Vec<QaEntry>,
+}
+
+/// The questions of one open panel. Forgotten when the panel closes.
+#[derive(Clone, Debug, Default)]
+struct QaState {
+    entries: Vec<QaEntry>,
+    draft: String,
+    /// The attempt of the question being answered, and whether its run may
+    /// search.
+    running: Option<(u64, bool)>,
+}
+
+/// What a completed summary froze: the set and what a question needs to send
+/// it again (never read again from Keybase).
+#[derive(Clone, Debug)]
+struct SentRecord {
+    set: SentSet,
+    request: SummaryRequest,
+    times: Vec<Option<i64>>,
+    details: SummaryDetails,
+    point: Option<MessageId>,
 }
 
 /// What the confirm step says before anything is sent.
@@ -245,6 +338,12 @@ pub(crate) enum Basis {
     /// "Don't ask again": the count is recorded now, when the run starts, and
     /// is the one the panel then shows.
     Recorded,
+    /// A question on the sent set: the frozen ids of this panel's last
+    /// completed summary for the current window, and the question.
+    SentSet {
+        frozen: SentSet,
+        question: PendingQuestion,
+    },
 }
 
 /// How long gathered messages stay fresh enough to send from the confirm step.
@@ -348,6 +447,16 @@ pub struct CatchUpController {
     send_after: std::time::Duration,
     /// Added to the clock, so tests can move time without waiting.
     skew: std::time::Duration,
+    /// What each conversation's last completed summary froze.
+    sent: HashMap<ConversationId, SentRecord>,
+    /// The questions of each open panel.
+    qa: HashMap<ConversationId, QaState>,
+    /// Whether the summary of an attempt was made with questions on (so it
+    /// asked for suggested questions).
+    suggested: HashMap<ConversationId, (u64, bool)>,
+    /// The two switches as last seen (read at every gate).
+    questions_on: bool,
+    search_on: bool,
 }
 
 /// A window from the read point has no time bounds.
@@ -371,7 +480,19 @@ impl CatchUpController {
             send_after: initial_send_after(cfg!(test)),
             skew: std::time::Duration::ZERO,
             next_attempt: 1,
+            sent: HashMap::new(),
+            qa: HashMap::new(),
+            suggested: HashMap::new(),
+            questions_on: false,
+            search_on: false,
         }
+    }
+
+    /// Reads the two switches (at every gate, and again when an answer
+    /// arrives).
+    fn note_switches(&mut self, settings: &CatchUpSettings) {
+        self.questions_on = questions_allowed(settings);
+        self.search_on = search_allowed(settings);
     }
 
     /// Tests that drive the controller alone opt down to no wait, or back up.
@@ -452,6 +573,7 @@ impl CatchUpController {
     /// a click that was already on its way). Returns true when the caller may
     /// go on.
     fn gate(&mut self, settings: &CatchUpSettings, conversation: &ConversationId) -> bool {
+        self.note_switches(settings);
         if !settings.enabled {
             self.set(conversation, State::Idle);
             return false;
@@ -818,7 +940,10 @@ impl CatchUpController {
         let changed = reread.as_ref().is_some_and(|reread| {
             reread.request != built.request || reread.counted.ids != built.ids
         });
-        let dont_ask = settings.dont_ask.contains(&conversation.0);
+        // The whole conversation always asks, with its count, whatever a saved
+        // "Don't ask again" says.
+        let dont_ask =
+            settings.dont_ask.contains(&conversation.0) && !window.is_whole_conversation();
         let set = Gathered {
             attempt,
             request: built.request,
@@ -839,7 +964,9 @@ impl CatchUpController {
             // (Frozen test e14 requires a stale Send without the tick to ask
             // again even when unchanged, so only a tick, or a saved
             // "Don't ask again", goes without asking.)
-            (Some(reread), false) if reread.from_send && (dont_ask || tick) => {
+            (Some(reread), false)
+                if reread.from_send && (dont_ask || tick) && !window.is_whole_conversation() =>
+            {
                 Some(Basis::Reread(reread.counted))
             }
             _ => None,
@@ -914,6 +1041,10 @@ impl CatchUpController {
         basis: Basis,
         retried: bool,
     ) -> Step {
+        // A question goes only on the frozen set of a summary already made.
+        if let Basis::SentSet { frozen, question } = basis {
+            return self.dispatch_question(conversation, set, frozen, question);
+        }
         // The person must be there, by the facts the window gave at this
         // moment: this conversation open and the panel showing it. Otherwise
         // the set becomes nothing (no run, no question); the panel offers it
@@ -980,6 +1111,12 @@ impl CatchUpController {
             point,
             ..
         } = set;
+        // Whether this summary asks for suggested questions is fixed when it
+        // first goes (a retry or recut of the same attempt keeps it).
+        if self.suggested.get(conversation).map(|(made, _)| *made) != Some(attempt) {
+            self.suggested
+                .insert(conversation.clone(), (attempt, self.questions_on));
+        }
         self.set(
             conversation,
             State::Loading {
@@ -1071,8 +1208,15 @@ impl CatchUpController {
             Basis::Question(counted),
             false,
         );
-        // "Don't ask again" is saved only when something is dispatched.
-        if dont_ask_again && matches!(step, Step::Dispatch { .. }) {
+        // "Don't ask again" is saved only when something is dispatched, and
+        // never for the whole conversation, which always asks.
+        if dont_ask_again
+            && matches!(step, Step::Dispatch { .. })
+            && !self
+                .last_window
+                .get(conversation)
+                .is_some_and(|(window, _)| window.is_whole_conversation())
+        {
             settings.dont_ask.insert(conversation.0.clone());
         }
         step
@@ -1110,6 +1254,7 @@ impl CatchUpController {
         attempt: u64,
         result: Result<Summary, SummarizeError>,
     ) -> Step {
+        self.note_switches(settings);
         if !settings.enabled || !settings.assistant_ready {
             self.set(conversation, State::Idle);
             return Step::Nothing;
@@ -1133,7 +1278,27 @@ impl CatchUpController {
             Ok(summary) if summary.text.trim().is_empty() => {
                 self.set(conversation, State::Failed(SummarizeError::Empty));
             }
-            Ok(summary) => self.set(conversation, State::Ready { summary, details }),
+            Ok(summary) => {
+                // The summary's set is frozen now: exactly the ids that were
+                // sent (after any too-large cut). Questions never re-read.
+                self.sent.insert(
+                    conversation.clone(),
+                    SentRecord {
+                        set: SentSet {
+                            attempt,
+                            window: details.window,
+                            ids: counted.ids.clone(),
+                        },
+                        request,
+                        times,
+                        details: details.clone(),
+                        point,
+                    },
+                );
+                // A new summary starts the panel's questions afresh.
+                self.qa.remove(conversation);
+                self.set(conversation, State::Ready { summary, details });
+            }
             // One automatic resend per attempt, so a summary is sent at most
             // twice without the person asking again.
             Err(SummarizeError::Unreachable | SummarizeError::ServiceError) if !retried => {
@@ -1193,8 +1358,31 @@ impl CatchUpController {
     /// The settings changed: off, or Claude Code no longer found signed in, stops everything in
     /// progress. Off also forgets kept summaries.
     pub fn settings_changed(&mut self, settings: &CatchUpSettings) {
+        self.note_switches(settings);
+        // A switch turned off cancels a question on its way and drops its
+        // answer; questions off (or Catch me up off) forgets them all.
+        if !settings.enabled || !settings.questions {
+            self.qa.clear();
+        } else {
+            for state in self.qa.values_mut() {
+                let cancel = match state.running {
+                    Some((_, searching)) => {
+                        !questions_allowed(settings) || (searching && !search_allowed(settings))
+                    }
+                    None => false,
+                };
+                if cancel {
+                    state.running = None;
+                    state
+                        .entries
+                        .retain(|entry| !matches!(entry.outcome, QaOutcome::Waiting));
+                }
+            }
+        }
         if !settings.enabled {
             self.states.clear();
+            self.sent.clear();
+            self.suggested.clear();
             self.pending_tick.clear();
             self.retry.clear();
             return;
@@ -1207,9 +1395,16 @@ impl CatchUpController {
         }
     }
 
+    /// The panel was closed: every question and answer is forgotten, and a
+    /// question still being answered is cancelled.
+    pub fn panel_closed(&mut self, conversation: &ConversationId) {
+        self.qa.remove(conversation);
+    }
+
     /// Leaving a conversation drops a question or an answer not yet given; a
-    /// kept summary stays.
+    /// kept summary stays. Its questions and answers go.
     pub fn left(&mut self, conversation: &ConversationId) {
+        self.qa.remove(conversation);
         // Gathering is dropped too, so a span that arrives after leaving finds
         // no attempt waiting and never becomes a question asked while away.
         self.pending_tick.remove(conversation);
@@ -1284,6 +1479,254 @@ impl CatchUpController {
             .filter_map(|id| all.iter().find(|item| item.id == *id).cloned())
             .collect();
         addressed_among(&among)
+    }
+
+    /// The messages the panel's last completed summary covered, frozen when
+    /// it finished.
+    pub fn sent_set(&self, conversation: &ConversationId) -> Option<&SentSet> {
+        self.sent.get(conversation).map(|record| &record.set)
+    }
+
+    /// The person's question, through the one gate, on the frozen set of the
+    /// kept summary for the current window. Nothing when the switch is off,
+    /// there is no summary to ask about, a question is already running, the
+    /// limit is reached or the question is empty. Never reads again.
+    pub fn ask_question(
+        &mut self,
+        settings: &CatchUpSettings,
+        conversation: &ConversationId,
+        text: &str,
+    ) -> Step {
+        self.note_switches(settings);
+        if !questions_allowed(settings) {
+            return Step::Nothing;
+        }
+        let text = text.trim();
+        if text.is_empty() || !matches!(self.state(conversation), State::Ready { .. }) {
+            return Step::Nothing;
+        }
+        let Some(record) = self.sent.get(conversation) else {
+            return Step::Nothing;
+        };
+        if self.last_window(conversation) != Some(record.set.window) {
+            return Step::Nothing;
+        }
+        let qa = self.qa.get(conversation);
+        if qa.is_some_and(|qa| qa.running.is_some() || qa.entries.len() >= QUESTION_LIMIT) {
+            return Step::Nothing;
+        }
+        let earlier: Vec<EarlierExchange> = qa
+            .map(|qa| {
+                qa.entries
+                    .iter()
+                    .filter_map(|entry| match &entry.outcome {
+                        QaOutcome::Answered(answer) => Some(EarlierExchange {
+                            question: entry.question.clone(),
+                            answer: answer.text.clone(),
+                        }),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let frozen = record.set.clone();
+        let set = Gathered {
+            attempt: frozen.attempt,
+            request: record.request.clone(),
+            times: record.times.clone(),
+            ids: frozen.ids.clone(),
+            details: record.details.clone(),
+            point: record.point.clone(),
+            begun_in_view: true,
+        };
+        let question = PendingQuestion {
+            text: text.to_string(),
+            earlier,
+            search: search_allowed(settings),
+        };
+        self.dispatch_counted(
+            conversation,
+            set,
+            Basis::SentSet { frozen, question },
+            false,
+        )
+    }
+
+    /// The gate's side of a question: the same checks as any run (the person
+    /// is here, the set is consistent) and, for a question, that the frozen
+    /// record is the controller's own for the current window and the set is
+    /// exactly its ids. Refusals change nothing on screen.
+    fn dispatch_question(
+        &mut self,
+        conversation: &ConversationId,
+        set: Gathered,
+        frozen: SentSet,
+        question: PendingQuestion,
+    ) -> Step {
+        let own = self.sent.get(conversation).map(|record| &record.set);
+        let allowed = self.present(conversation)
+            && self.questions_on
+            && matches!(self.state(conversation), State::Ready { .. })
+            && own == Some(&frozen)
+            && self.last_window(conversation) == Some(frozen.window)
+            && !set.ids.is_empty()
+            && set.ids.len() == set.request.entries.len()
+            && set.ids.len() == set.times.len()
+            && set.attempt == frozen.attempt
+            && set.ids == frozen.ids
+            && self
+                .qa
+                .get(conversation)
+                .is_none_or(|qa| qa.running.is_none() && qa.entries.len() < QUESTION_LIMIT);
+        if !allowed {
+            return Step::Nothing;
+        }
+        // Search only when both switches are on right now, whatever was asked.
+        let search = question.search && self.search_on;
+        let attempt = self.take_attempt();
+        let qa = self.qa.entry(conversation.clone()).or_default();
+        qa.entries.push(QaEntry {
+            question: question.text.clone(),
+            outcome: QaOutcome::Waiting,
+        });
+        qa.running = Some((attempt, search));
+        qa.draft.clear();
+        Step::Ask {
+            attempt,
+            request: QuestionRequest {
+                transcript: set.request,
+                earlier: question.earlier,
+                question: question.text,
+            },
+            search,
+        }
+    }
+
+    /// An answer (or a failure) for a question. Both switches are read again:
+    /// an answer that arrives after either went off, or after the run was
+    /// cancelled, is discarded.
+    pub fn question_answered(
+        &mut self,
+        settings: &CatchUpSettings,
+        conversation: &ConversationId,
+        attempt: u64,
+        result: Result<Answer, QuestionError>,
+    ) -> Step {
+        self.note_switches(settings);
+        let Some(qa) = self.qa.get_mut(conversation) else {
+            return Step::Nothing;
+        };
+        let Some((running, searching)) = qa.running else {
+            return Step::Nothing;
+        };
+        if running != attempt {
+            return Step::Nothing;
+        }
+        let searched = searching || result.as_ref().is_ok_and(|answer| answer.search_on);
+        let discard = !questions_allowed(settings) || (searched && !search_allowed(settings));
+        qa.running = None;
+        if discard {
+            qa.entries
+                .retain(|entry| !matches!(entry.outcome, QaOutcome::Waiting));
+            return Step::Nothing;
+        }
+        if let Some(entry) = qa
+            .entries
+            .iter_mut()
+            .rev()
+            .find(|entry| matches!(entry.outcome, QaOutcome::Waiting))
+        {
+            entry.outcome = match result {
+                Ok(answer) => QaOutcome::Answered(answer),
+                Err(error) => QaOutcome::Failed(error),
+            };
+        }
+        Step::Nothing
+    }
+
+    /// True while this question's run should go on: false once a switch went
+    /// off, the panel closed or the person left.
+    pub fn is_asking(&self, conversation: &ConversationId, attempt: u64) -> bool {
+        self.qa
+            .get(conversation)
+            .is_some_and(|qa| qa.running.is_some_and(|(running, _)| running == attempt))
+    }
+
+    /// Whether the summary dispatched for this attempt was made with the
+    /// questions switch on (so it asked for suggested questions).
+    pub fn wants_suggestions(&self, conversation: &ConversationId, attempt: u64) -> bool {
+        self.suggested
+            .get(conversation)
+            .is_some_and(|(made, suggest)| *made == attempt && *suggest)
+    }
+
+    /// The suggested questions of the kept summary, if it asked for them.
+    fn kept_suggestions(&self, conversation: &ConversationId) -> Vec<String> {
+        let State::Ready { summary, .. } = self.state(conversation) else {
+            return Vec::new();
+        };
+        let asked_for = match (
+            self.sent.get(conversation),
+            self.suggested.get(conversation),
+        ) {
+            (Some(record), Some((made, suggest))) => *suggest && *made == record.set.attempt,
+            _ => false,
+        };
+        if asked_for {
+            suggested_questions(&summary.text)
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Tapping a suggested question only fills the box; it never sends.
+    pub fn tap_suggestion(&mut self, conversation: &ConversationId, index: usize) -> Step {
+        if let Some(question) = self.kept_suggestions(conversation).get(index).cloned() {
+            self.qa.entry(conversation.clone()).or_default().draft = question;
+        }
+        Step::Nothing
+    }
+
+    /// The suggestion waiting in the box, taken once by the window to fill it.
+    pub fn take_draft(&mut self, conversation: &ConversationId) -> Option<String> {
+        let qa = self.qa.get_mut(conversation)?;
+        (!qa.draft.is_empty()).then(|| std::mem::take(&mut qa.draft))
+    }
+
+    /// What the panel draws for questions.
+    pub fn questions(
+        &self,
+        settings: &CatchUpSettings,
+        conversation: &ConversationId,
+    ) -> QuestionsView {
+        let ready = matches!(self.state(conversation), State::Ready { .. });
+        let qa = self.qa.get(conversation);
+        let asked = qa.map_or(0, |qa| qa.entries.len());
+        let running = qa.is_some_and(|qa| qa.running.is_some());
+        let box_shown = ready && settings.enabled && settings.questions;
+        let at_limit = asked >= QUESTION_LIMIT;
+        let box_enabled = box_shown
+            && settings.assistant_ready
+            && !running
+            && !at_limit
+            && self.sent.contains_key(conversation);
+        QuestionsView {
+            box_shown,
+            box_enabled,
+            count_words: format!("{asked}/{QUESTION_LIMIT}"),
+            footnote: QUESTIONS_FOOTNOTE.to_string(),
+            limit_words: (box_shown && at_limit).then(|| QUESTION_LIMIT_WORDS.to_string()),
+            settings_hint: (ready && settings.enabled && !settings.questions)
+                .then(|| QUESTIONS_SETTINGS_HINT.to_string()),
+            suggestions: if box_shown && asked == 0 {
+                self.kept_suggestions(conversation)
+            } else {
+                Vec::new()
+            },
+            draft: qa.map(|qa| qa.draft.clone()).unwrap_or_default(),
+            asked,
+            entries: qa.map(|qa| qa.entries.clone()).unwrap_or_default(),
+        }
     }
 
     pub fn details(&self, conversation: &ConversationId) -> Option<&SummaryDetails> {

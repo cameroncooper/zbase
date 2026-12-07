@@ -31,6 +31,7 @@ mod real {
         AssistantStatus, ClaudeCodeSummarizer, RealFiles, SERVICE_NAME, Surroundings,
         check_status_with, find_program, process_run_lock,
     };
+    use super::super::question::{Answer, QuestionError, QuestionRequest};
     use super::super::runner::{ProcessRunner, SystemRunner};
     use super::super::summarizer::{SummarizeError, Summarizer, Summary, SummaryRequest};
 
@@ -85,6 +86,27 @@ mod real {
         pub runner: Arc<dyn ProcessRunner>,
     }
 
+    impl InstalledAssistant {
+        /// A runner for the program that passed the last check.
+        fn checked_summarizer(&self) -> Option<ClaudeCodeSummarizer> {
+            let program = checked_program()?;
+            Some(ClaudeCodeSummarizer::with_lock(
+                program,
+                Arc::clone(&self.runner),
+                Surroundings::current(),
+                process_run_lock(),
+            ))
+        }
+
+        fn note_finding(summarizer: &ClaudeCodeSummarizer) {
+            if let Some(finding) = summarizer.last_sign_in_finding() {
+                *LAST_FINDING
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(finding);
+            }
+        }
+    }
+
     impl Summarizer for InstalledAssistant {
         fn service_name(&self) -> &str {
             SERVICE_NAME
@@ -95,21 +117,34 @@ mod real {
             request: &SummaryRequest,
             cancel: &AtomicBool,
         ) -> Result<Summary, SummarizeError> {
-            let Some(program) = checked_program() else {
+            self.summarize_suggesting(request, false, cancel)
+        }
+
+        fn summarize_suggesting(
+            &self,
+            request: &SummaryRequest,
+            suggest: bool,
+            cancel: &AtomicBool,
+        ) -> Result<Summary, SummarizeError> {
+            let Some(summarizer) = self.checked_summarizer() else {
                 return Err(SummarizeError::NotInstalled);
             };
-            let summarizer = ClaudeCodeSummarizer::with_lock(
-                program,
-                Arc::clone(&self.runner),
-                Surroundings::current(),
-                process_run_lock(),
-            );
-            let result = summarizer.summarize(request, cancel);
-            if let Some(finding) = summarizer.last_sign_in_finding() {
-                *LAST_FINDING
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(finding);
-            }
+            let result = summarizer.summarize_suggesting(request, suggest, cancel);
+            Self::note_finding(&summarizer);
+            result
+        }
+
+        fn answer_question(
+            &self,
+            request: &QuestionRequest,
+            search: bool,
+            cancel: &AtomicBool,
+        ) -> Result<Answer, QuestionError> {
+            let Some(summarizer) = self.checked_summarizer() else {
+                return Err(QuestionError::NotInstalled);
+            };
+            let result = summarizer.answer_question(request, search, cancel);
+            Self::note_finding(&summarizer);
             result
         }
     }

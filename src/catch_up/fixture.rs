@@ -4,6 +4,7 @@
 //! backend is in use (see `service::summarizer_for_this_run`).
 use std::{sync::atomic::AtomicBool, time::Duration};
 
+use super::question::{Answer, QuestionError, QuestionRequest, ReadingLink, SearchedFor};
 use super::summarizer::{SummarizeError, Summarizer, Summary, SummaryRequest};
 
 /// What the demo's summarizer does, from `ZBASE_DEMO_CATCH_UP`.
@@ -83,9 +84,77 @@ fn looks_spanish(request: &SummaryRequest) -> bool {
     spanish * 2 > request.entries.len()
 }
 
+/// Three suggested questions, in the form the real instructions ask for.
+const SUGGESTED_LINES: &str = "\nQ: What is the smoke test, and who runs it?\nQ: Which icons were added?\nQ: When is Priya out?";
+
 impl Summarizer for FixtureSummarizer {
     fn service_name(&self) -> &str {
         &self.service_name
+    }
+
+    fn summarize_suggesting(
+        &self,
+        request: &SummaryRequest,
+        suggest: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Summary, SummarizeError> {
+        let mut summary = self.summarize(request, cancel)?;
+        if suggest {
+            summary.text.push_str(SUGGESTED_LINES);
+        }
+        Ok(summary)
+    }
+
+    fn answer_question(
+        &self,
+        _request: &QuestionRequest,
+        search: bool,
+        _cancel: &AtomicBool,
+    ) -> Result<Answer, QuestionError> {
+        match self.mode {
+            FixtureMode::Loading => {
+                std::thread::sleep(Duration::from_secs(3600));
+                Err(QuestionError::TimedOut)
+            }
+            FixtureMode::Failed => {
+                std::thread::sleep(self.delay);
+                Err(QuestionError::Other)
+            }
+            FixtureMode::NotSignedIn => Err(QuestionError::NotSignedIn),
+            FixtureMode::Ready => {
+                std::thread::sleep(self.delay);
+                let (queries, reading) = if search {
+                    (
+                        vec![SearchedFor {
+                            query: "what is a release smoke test".to_string(),
+                            from_messages: false,
+                        }],
+                        vec![
+                            ReadingLink {
+                                title: "Smoke testing, explained".to_string(),
+                                url: "https://docs.example.com/smoke-testing".to_string(),
+                                domain: "docs.example.com".to_string(),
+                            },
+                            ReadingLink {
+                                title: "A release checklist".to_string(),
+                                url: "https://guides.example.org/release-checklist".to_string(),
+                                domain: "guides.example.org".to_string(),
+                            },
+                        ],
+                    )
+                } else {
+                    (Vec::new(), Vec::new())
+                };
+                Ok(Answer {
+                    text: "Devon will run the smoke test once the build is up. It is a short check that the main paths still work before the release goes out.".to_string(),
+                    queries,
+                    reading,
+                    search_on: search,
+                    cost_usd: None,
+                    service_name: self.service_name.clone(),
+                })
+            }
+        }
     }
 
     fn summarize(

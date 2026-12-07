@@ -13,7 +13,9 @@
 //! place that names which assistant is in use, the per-conversation state
 //! machine (`controller`) and the text-only rows a summary is drawn as
 //! (`render`), what the Copy buttons put on the clipboard (`copy`), the custom range's typed start and end (`picker`), the window a summary covers and its arithmetic (`window`) and the
-//! words that name it (`words`).
+//! words that name it (`words`), and questions about the messages a summary
+//! covered, with web search for context when its own switch is on
+//! (`question`).
 
 pub mod claude_code;
 pub mod controller;
@@ -21,6 +23,7 @@ pub mod copy;
 #[cfg(any(test, feature = "demo-fixtures"))]
 pub mod fixture;
 pub mod picker;
+pub mod question;
 pub mod render;
 pub mod runner;
 pub mod service;
@@ -45,5 +48,11 @@ mod refusal_tests_m7;
 // The fix pass: Zbase removes nothing from Claude's words for what they say.
 #[cfg(test)]
 mod refusal_tests_m7b;
+// M8: questions about the messages, with web search for context. The frozen
+// file has one `match` with an empty arm; clippy's single_match is allowed
+// here so the frozen file stays untouched.
+#[cfg(test)]
+#[allow(clippy::single_match)]
+mod refusal_tests_m8;
 #[cfg(test)]
 mod refusal_tests_send_gate;

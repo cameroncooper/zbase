@@ -6,11 +6,18 @@ use std::collections::HashSet;
 
 const ENABLED_KEY: &str = "catch_up.enabled";
 const DONT_ASK_KEY: &str = "catch_up.dont_ask";
+const QUESTIONS_KEY: &str = "catch_up.questions";
+const WEB_SEARCH_KEY: &str = "catch_up.web_search";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct CatchUpSettings {
     /// Off for everyone until turned on in Settings.
     pub enabled: bool,
+    /// "Ask questions about messages": off until turned on.
+    pub questions: bool,
+    /// "Let Claude search the web for context": off until turned on, and only
+    /// while `questions` is on.
+    pub web_search: bool,
     /// Claude Code was found installed and signed in by the latest check. Held
     /// only while Zbase runs: never written to or read from the settings file.
     pub assistant_ready: bool,
@@ -26,6 +33,26 @@ impl CatchUpSettings {
         if !enabled {
             self.dont_ask.clear();
         }
+    }
+
+    /// Turns questions on or off. Turning them off turns web search off too.
+    pub fn set_questions(&mut self, on: bool) {
+        self.questions = on;
+        if !on {
+            self.web_search = false;
+        }
+    }
+
+    /// Turns web search on or off. Turning it on is refused (and it stays
+    /// off) while questions are off; says whether the switch now holds the
+    /// asked value.
+    pub fn set_web_search(&mut self, on: bool) -> bool {
+        if on && !self.questions {
+            self.web_search = false;
+            return false;
+        }
+        self.web_search = on;
+        true
     }
 
     /// Records what the latest check of Claude Code found.
@@ -48,6 +75,8 @@ impl CatchUpSettings {
                     .map(str::to_string)
                     .collect();
             }
+            QUESTIONS_KEY => self.questions = value == "true",
+            WEB_SEARCH_KEY => self.web_search = value == "true",
             other if other.starts_with("catch_up.") => {}
             _ => return false,
         }
@@ -62,11 +91,21 @@ impl CatchUpSettings {
         if !self.enabled {
             self.dont_ask.clear();
         }
+        // Search is only ever kept while questions are on.
+        if !self.questions {
+            self.web_search = false;
+        }
     }
 
     /// Appends this feature's lines to the settings file text.
     pub(crate) fn serialize_into(&self, content: &mut String) {
         content.push_str(&format!("{ENABLED_KEY}={}\n", self.enabled));
+        if self.questions {
+            content.push_str(&format!("{QUESTIONS_KEY}=true\n"));
+            if self.web_search {
+                content.push_str(&format!("{WEB_SEARCH_KEY}=true\n"));
+            }
+        }
         if self.enabled && !self.dont_ask.is_empty() {
             let mut ids = self.dont_ask.iter().cloned().collect::<Vec<_>>();
             ids.sort();
@@ -79,6 +118,24 @@ impl CatchUpSettings {
 /// entry all use: the feature is on and Claude Code was found signed in.
 pub fn catch_up_commands_available(settings: &CatchUpSettings) -> bool {
     settings.enabled && settings.assistant_ready
+}
+
+/// Whether the "Let Claude search the web for context" switch can be used
+/// (false: it is drawn greyed).
+pub fn web_search_available(settings: &CatchUpSettings) -> bool {
+    settings.questions
+}
+
+/// The one way a run gets web search: Catch me up on, Claude Code ready, and
+/// both switches on.
+pub fn search_allowed(settings: &CatchUpSettings) -> bool {
+    settings.enabled && settings.assistant_ready && settings.questions && settings.web_search
+}
+
+/// Whether questions may be asked: Catch me up on, Claude Code ready and the
+/// questions switch on.
+pub fn questions_allowed(settings: &CatchUpSettings) -> bool {
+    settings.enabled && settings.assistant_ready && settings.questions
 }
 
 #[cfg(test)]
@@ -178,6 +235,57 @@ mod tests {
         assert!(!catch_up_commands_available(&settings));
         settings.assistant_ready = true;
         assert!(catch_up_commands_available(&settings));
+    }
+
+    #[test]
+    fn both_question_switches_are_off_by_default_and_not_written_while_off() {
+        let settings = CatchUpSettings::default();
+        assert!(!settings.questions && !settings.web_search);
+        let text = serialized(&settings);
+        assert!(!text.contains("questions") && !text.contains("web_search"));
+    }
+
+    #[test]
+    fn the_question_switches_round_trip_and_search_needs_questions() {
+        let mut settings = CatchUpSettings::default();
+        settings.set_enabled(true);
+        settings.set_questions(true);
+        assert!(settings.set_web_search(true));
+        let text = serialized(&settings);
+        assert!(text.contains("catch_up.questions=true\n"));
+        assert!(text.contains("catch_up.web_search=true\n"));
+        let mut back = parsed(&text);
+        back.finish_parse();
+        assert!(back.questions && back.web_search);
+
+        // Turning questions off turns search off with it.
+        settings.set_questions(false);
+        assert!(!settings.web_search);
+        // Search cannot be turned on while questions are off.
+        assert!(!settings.set_web_search(true));
+        assert!(!settings.web_search);
+        assert!(!web_search_available(&settings));
+
+        // A file that says search without questions does not keep it.
+        let mut stray = parsed("catch_up.web_search=true\n");
+        stray.finish_parse();
+        assert!(!stray.web_search);
+    }
+
+    #[test]
+    fn questions_and_search_are_allowed_only_with_everything_on_and_signed_in() {
+        let mut settings = CatchUpSettings {
+            questions: true,
+            web_search: true,
+            ..CatchUpSettings::default()
+        };
+        assert!(!questions_allowed(&settings) && !search_allowed(&settings));
+        settings.enabled = true;
+        assert!(!questions_allowed(&settings));
+        settings.assistant_ready = true;
+        assert!(questions_allowed(&settings) && search_allowed(&settings));
+        settings.web_search = false;
+        assert!(questions_allowed(&settings) && !search_allowed(&settings));
     }
 
     #[test]

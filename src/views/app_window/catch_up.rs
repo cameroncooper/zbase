@@ -10,14 +10,15 @@ use std::sync::{
 
 use super::*;
 use crate::catch_up::controller::{
-    CatchUpController, LoadedSpan, MESSAGE_CAP, Panel, SpanError, SpanFacts, SpanPage, Step,
-    SummaryDetails,
+    CatchUpController, LoadedSpan, MESSAGE_CAP, Panel, QaOutcome, SpanError, SpanFacts, SpanPage,
+    Step, SummaryDetails,
 };
 use crate::catch_up::copy::{
     COPIED_SHOWN_FOR, ClipboardSink, CopyButtons, CopyTarget, is_copy_activation_key,
 };
 use crate::catch_up::picker::{self, RangeFields};
-use crate::catch_up::render::render_summary;
+use crate::catch_up::question::{Answer, QuestionError, QuestionRequest};
+use crate::catch_up::render::{LinkOpener, open_further_reading, render_answer, render_summary};
 use crate::catch_up::service::{AssistantStatus, detect_assistant};
 use crate::catch_up::settings::catch_up_commands_available;
 use crate::catch_up::summarizer::{SummarizeError, Summarizer, Summary, SummaryRequest};
@@ -41,12 +42,26 @@ const IN_FLIGHT_WAIT: Duration = Duration::from_secs(1);
 const DETECT_ON_ACTIVATION_EVERY: Duration = Duration::from_secs(30);
 
 type Finished = (ConversationId, u64, Result<Summary, SummarizeError>);
+type Answered = (ConversationId, u64, Result<Answer, QuestionError>);
 
 pub(super) struct CatchUpUi {
     controller: CatchUpController,
     summarizer: Arc<dyn Summarizer>,
     finished_tx: Sender<Finished>,
     finished_rx: Receiver<Finished>,
+    /// Answers to questions, from the threads that asked.
+    answered_tx: Sender<Answered>,
+    answered_rx: Receiver<Answered>,
+    /// The question running for each conversation: its attempt and the flag
+    /// that ends its run.
+    asks: HashMap<ConversationId, (u64, Arc<AtomicBool>)>,
+    /// The conversation whose panel was showing at the last tick: a panel
+    /// that stops showing forgets its questions and answers.
+    panel_showing: Option<ConversationId>,
+    /// The question box, made the first time it is drawn.
+    question_field: Option<Entity<TextField>>,
+    /// Which answer's Copy was pressed last (its position), and when.
+    answer_copied: Option<(ConversationId, usize, Instant)>,
     /// Automatic resends waiting out their pause.
     resends: Vec<Resend>,
     /// Whether the point an attempt reads from was approximate.
@@ -93,6 +108,10 @@ pub(super) struct CatchUpUi {
     /// the state stays on screen and nothing is asked of any summarizer.
     #[cfg(any(test, feature = "demo-fixtures"))]
     demo_hold_sends: bool,
+    /// Demo scenes about answers ask this many questions by themselves once
+    /// the summary is ready.
+    #[cfg(any(test, feature = "demo-fixtures"))]
+    demo_questions_left: usize,
 }
 
 struct Resend {
@@ -108,11 +127,18 @@ impl CatchUpUi {
             Arc::from(crate::catch_up::service::summarizer_for_this_run());
         let (finished_tx, finished_rx) = mpsc::channel();
         let (detect_tx, detect_rx) = mpsc::channel();
+        let (answered_tx, answered_rx) = mpsc::channel();
         Self {
             controller: CatchUpController::new(summarizer.service_name()),
             summarizer,
             finished_tx,
             finished_rx,
+            answered_tx,
+            answered_rx,
+            asks: HashMap::new(),
+            panel_showing: None,
+            question_field: None,
+            answer_copied: None,
             resends: Vec::new(),
             approximate: HashMap::new(),
             dont_ask_again: false,
@@ -135,6 +161,8 @@ impl CatchUpUi {
             demo_pinned: false,
             #[cfg(any(test, feature = "demo-fixtures"))]
             demo_hold_sends: false,
+            #[cfg(any(test, feature = "demo-fixtures"))]
+            demo_questions_left: 0,
         }
     }
 }
@@ -155,7 +183,7 @@ const FIELD_ORDER: [picker::Field; 4] = [
 ];
 
 /// The window menu's choices, in order; the last opens the custom range.
-const MENU_CHOICES: [CatchUpWindow; 4] = CatchUpWindow::FIXED;
+const MENU_CHOICES: [CatchUpWindow; 5] = CatchUpWindow::FIXED;
 const CUSTOM_CHOICE: usize = MENU_CHOICES.len();
 
 fn menu_labels() -> Vec<SharedString> {
@@ -231,6 +259,168 @@ impl AppWindow {
             .then(|| self.models.conversation.summary.id.clone());
         let showing = self.models.navigation.right_pane == RightPaneMode::CatchUp;
         self.catch_up.controller.note_presence(open, showing);
+        // A panel that stopped showing (closed, or replaced by another side
+        // panel) forgets its questions and answers and ends a question on its
+        // way.
+        if !showing && let Some(closed) = self.catch_up.panel_showing.take() {
+            self.catch_up.controller.panel_closed(&closed);
+            self.catch_up_end_stale_questions();
+        }
+        if showing && self.catch_up.panel_showing.is_none() {
+            let here = self.models.conversation.summary.id.clone();
+            self.catch_up.panel_showing = Some(here);
+        }
+    }
+
+    /// Ends every question run the controller no longer wants (the panel
+    /// closed, a switch went off, the person left). The run's own flag ends
+    /// its process, so its answer never arrives.
+    fn catch_up_end_stale_questions(&mut self) {
+        let controller = &self.catch_up.controller;
+        self.catch_up.asks.retain(|conversation, (attempt, flag)| {
+            let wanted = controller.is_asking(conversation, *attempt);
+            if !wanted {
+                flag.store(true, Ordering::SeqCst);
+            }
+            wanted
+        });
+    }
+
+    /// Ends every question run at once.
+    fn catch_up_end_all_questions(&mut self) {
+        for (_, (_, flag)) in self.catch_up.asks.drain() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The person asks a question: the box's text goes through the gate.
+    fn catch_up_ask(&mut self, cx: &mut Context<Self>) {
+        self.catch_up_note_presence();
+        let Some(field) = self.catch_up.question_field.clone() else {
+            return;
+        };
+        let text = field.read(cx).text();
+        let conversation = self.models.conversation.summary.id.clone();
+        let step = self.catch_up.controller.ask_question(
+            &self.models.settings.catch_up,
+            &conversation,
+            &text,
+        );
+        if matches!(step, Step::Ask { .. }) {
+            field.update(cx, |field, cx| field.set_text(String::new(), cx));
+        }
+        self.run_catch_up_step(conversation, step, false);
+        self.refresh(cx);
+    }
+
+    /// A tapped suggested question fills the box; it is never sent by the tap.
+    fn catch_up_tap_suggestion(&mut self, index: usize, cx: &mut Context<Self>) {
+        let conversation = self.models.conversation.summary.id.clone();
+        self.catch_up
+            .controller
+            .tap_suggestion(&conversation, index);
+        self.refresh(cx);
+    }
+
+    /// Where a question leaves: on its own thread, handed to the assistant on
+    /// this computer, only for the step the gate returned.
+    fn send_catch_up_question(
+        &mut self,
+        conversation: ConversationId,
+        attempt: u64,
+        request: QuestionRequest,
+        search: bool,
+    ) {
+        let settings = &self.models.settings.catch_up;
+        if !settings.assistant_ready || !self.catch_up.controller.is_asking(&conversation, attempt)
+        {
+            return;
+        }
+        #[cfg(any(test, feature = "demo-fixtures"))]
+        if self.catch_up.demo_hold_sends {
+            return;
+        }
+        let summarizer = Arc::clone(&self.catch_up.summarizer);
+        let sender = self.catch_up.answered_tx.clone();
+        let flag = Arc::new(AtomicBool::new(false));
+        let thread_flag = Arc::clone(&flag);
+        let thread_conversation = conversation.clone();
+        let spawned = std::thread::Builder::new()
+            .name("catch-up-question".into())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    summarizer.answer_question(&request, search, &thread_flag)
+                }))
+                .unwrap_or(Err(QuestionError::Other));
+                let _ = sender.send((thread_conversation, attempt, result));
+            });
+        if spawned.is_ok() {
+            self.catch_up.asks.insert(conversation, (attempt, flag));
+        } else {
+            let step = self.catch_up.controller.question_answered(
+                &self.models.settings.catch_up,
+                &conversation,
+                attempt,
+                Err(QuestionError::Other),
+            );
+            self.run_catch_up_step(conversation, step, false);
+        }
+    }
+
+    /// An answer's Copy button.
+    fn catch_up_copy_answer(&mut self, index: usize, cx: &mut Context<Self>) {
+        let conversation = self.models.conversation.summary.id.clone();
+        let questions = self
+            .catch_up
+            .controller
+            .questions(&self.models.settings.catch_up, &conversation);
+        let Some(QaOutcome::Answered(answer)) = questions
+            .entries
+            .get(index)
+            .map(|entry| entry.outcome.clone())
+        else {
+            return;
+        };
+        let text = crate::catch_up::copy::answer_copy_text(&render_answer(&answer));
+        let mut sink = WindowClipboard(&mut *cx);
+        sink.write_text(text);
+        self.catch_up.answer_copied = Some((conversation, index, Instant::now()));
+        cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let background = cx.background_executor().clone();
+            let mut async_app = cx.clone();
+            async move {
+                background
+                    .timer(COPIED_SHOWN_FOR + Duration::from_millis(50))
+                    .await;
+                let _ = this.update(&mut async_app, |_, cx| cx.notify());
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// A click on a "Further reading" link: the only way an address from an
+    /// answer is opened.
+    fn catch_up_open_link(&mut self, entry: usize, index: usize, cx: &mut Context<Self>) {
+        let conversation = self.models.conversation.summary.id.clone();
+        let questions = self
+            .catch_up
+            .controller
+            .questions(&self.models.settings.catch_up, &conversation);
+        let Some(QaOutcome::Answered(answer)) = questions
+            .entries
+            .get(entry)
+            .map(|entry| entry.outcome.clone())
+        else {
+            return;
+        };
+        struct Opener<'a>(&'a mut gpui_kit::App);
+        impl LinkOpener for Opener<'_> {
+            fn open(&mut self, url: &str) {
+                self.0.open_url(url);
+            }
+        }
+        open_further_reading(&render_answer(&answer), index, &mut Opener(&mut *cx));
     }
 
     fn catch_up_viewer(&self) -> String {
@@ -305,6 +495,11 @@ impl AppWindow {
             Step::Dispatch { attempt, request } => {
                 self.send_catch_up(conversation, attempt, request)
             }
+            Step::Ask {
+                attempt,
+                request,
+                search,
+            } => self.send_catch_up_question(conversation, attempt, request, search),
         }
     }
 
@@ -502,13 +697,18 @@ impl AppWindow {
         let sender = self.catch_up.finished_tx.clone();
         let cancel = Arc::clone(&self.catch_up.cancel);
         let thread_conversation = conversation.clone();
+        // With questions on, the summary also asks for suggested questions.
+        let suggest = self
+            .catch_up
+            .controller
+            .wants_suggestions(&conversation, attempt);
         let spawned = std::thread::Builder::new()
             .name("catch-up-summary".into())
             .spawn(move || {
                 // A panic still answers, so the panel never stays on
                 // "Summarizing…" with every later click refused.
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    summarizer.summarize(&request, &cancel)
+                    summarizer.summarize_suggesting(&request, suggest, &cancel)
                 }))
                 .unwrap_or(Err(SummarizeError::Other));
                 let _ = sender.send((thread_conversation, attempt, result));
@@ -622,6 +822,7 @@ impl AppWindow {
         self.catch_up.cancel.store(true, Ordering::SeqCst);
         self.catch_up.cancel = Arc::new(AtomicBool::new(false));
         self.catch_up.resends.clear();
+        self.catch_up_end_all_questions();
         crate::catch_up::runner::end_all_runs();
     }
 
@@ -699,6 +900,60 @@ impl AppWindow {
             self.run_catch_up_step(conversation, step, true);
             changed = true;
         }
+        while let Ok((conversation, attempt, result)) = self.catch_up.answered_rx.try_recv() {
+            if self
+                .catch_up
+                .asks
+                .get(&conversation)
+                .is_some_and(|(running, _)| *running == attempt)
+            {
+                self.catch_up.asks.remove(&conversation);
+            }
+            let signed_out = matches!(result, Err(QuestionError::NotSignedIn));
+            let step = self.catch_up.controller.question_answered(
+                &self.models.settings.catch_up,
+                &conversation,
+                attempt,
+                result,
+            );
+            if signed_out {
+                self.models.settings.catch_up.set_assistant_ready(false);
+                self.catch_up.assistant = None;
+                self.catch_up_stop_work();
+                self.catch_up_detect();
+            }
+            self.run_catch_up_step(conversation, step, false);
+            changed = true;
+        }
+        let asking = self.catch_up.asks.len();
+        self.catch_up_end_stale_questions();
+        changed |= self.catch_up.asks.len() != asking;
+        // Demo scenes about answers ask by themselves once the summary shows.
+        #[cfg(any(test, feature = "demo-fixtures"))]
+        if self.catch_up.demo_questions_left > 0 {
+            const DEMO_QUESTIONS: [&str; 3] = [
+                "What is the smoke test and who runs it?",
+                "Which icons were added?",
+                "When is Priya out?",
+            ];
+            let conversation = self.models.conversation.summary.id.clone();
+            let settings = self.models.settings.catch_up.clone();
+            let ready = matches!(
+                self.catch_up.controller.panel(&conversation),
+                Panel::Ready(_)
+            );
+            let view = self.catch_up.controller.questions(&settings, &conversation);
+            if ready && view.box_enabled {
+                self.catch_up.demo_questions_left -= 1;
+                let text = DEMO_QUESTIONS[view.asked % DEMO_QUESTIONS.len()];
+                let step = self
+                    .catch_up
+                    .controller
+                    .ask_question(&settings, &conversation, text);
+                self.run_catch_up_step(conversation, step, false);
+                changed = true;
+            }
+        }
         #[cfg(feature = "demo-fixtures")]
         if changed {
             let open = self.models.conversation.summary.id.clone();
@@ -751,6 +1006,9 @@ impl AppWindow {
             resends.clear();
             crate::catch_up::runner::end_all_runs();
         }
+        // A question whose switch went off stops now; its answer is dropped.
+        self.catch_up_end_stale_questions();
+        let settings = &self.models.settings.catch_up;
         // Off or not signed in: the panel is gone. A kept summary stays
         // in memory and shows again if the person opens the panel.
         if (!settings.enabled || !settings.assistant_ready)
@@ -1253,6 +1511,274 @@ impl AppWindow {
         )
     }
 
+    /// Makes the question box the first time it is drawn.
+    fn ensure_question_field(&mut self, cx: &mut Context<Self>) -> Entity<TextField> {
+        if let Some(field) = &self.catch_up.question_field {
+            return field.clone();
+        }
+        let field = cx
+            .new(|cx| TextField::new(cx.focus_handle(), "Ask about these messages", String::new()));
+        let subscription = cx.observe(&field, |_, _, cx| cx.notify());
+        self.subscriptions.push(subscription);
+        self.catch_up.question_field = Some(field.clone());
+        field
+    }
+
+    /// Suggested questions while none is asked, each question with its answer,
+    /// the box at the foot with its count, and the line about closing.
+    fn render_catch_up_questions(
+        &mut self,
+        conversation: &ConversationId,
+        service: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let view = self
+            .catch_up
+            .controller
+            .questions(&self.models.settings.catch_up, conversation);
+        if !view.box_shown {
+            return view.settings_hint.map(|hint| {
+                div()
+                    .id("catch-up-questions-hint")
+                    .child(caption(hint))
+                    .into_any_element()
+            });
+        }
+        let field = self.ensure_question_field(cx);
+        if let Some(draft) = self.catch_up.controller.take_draft(conversation) {
+            field.update(cx, |field, cx| field.set_text(draft, cx));
+        }
+        let now = Instant::now();
+        let mut column = div()
+            .id("catch-up-questions")
+            .flex()
+            .flex_col()
+            .gap_3()
+            .pt_2()
+            .border_t_1()
+            .border_color(crate::views::shell_border());
+        if !view.suggestions.is_empty() {
+            let mut chips = div().flex().flex_col().gap_1();
+            for (index, suggestion) in view.suggestions.iter().enumerate() {
+                chips = chips.child(
+                    secondary_button(
+                        SharedString::from(format!("catch-up-suggestion-{index}")),
+                        suggestion.clone(),
+                    )
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.catch_up_tap_suggestion(index, cx)),
+                    ),
+                );
+            }
+            column = column
+                .child(caption("Questions you could ask"))
+                .child(chips);
+        }
+        for (index, entry) in view.entries.iter().enumerate() {
+            let mut block = div()
+                .id(SharedString::from(format!("catch-up-qa-{index}")))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div()
+                        .text_size(typography::label())
+                        .text_color(rgb(text_primary()))
+                        .font_weight(gpui_kit::FontWeight::MEDIUM)
+                        .whitespace_normal()
+                        .child(entry.question.clone()),
+                );
+            block = match &entry.outcome {
+                QaOutcome::Waiting => block.child(body_text(format!("Asking {service}…"))),
+                QaOutcome::Failed(error) => block.child(
+                    div()
+                        .text_size(typography::label())
+                        .text_color(rgb(danger()))
+                        .child(error.words(service)),
+                ),
+                QaOutcome::Answered(answer) => {
+                    let answer_view = render_answer(answer);
+                    let mut rows = div().flex().flex_col().gap_1();
+                    for row in &answer_view.rows {
+                        let text: String = row
+                            .iter()
+                            .map(|fragment| match fragment {
+                                MessageFragment::Text(text) => text.as_str(),
+                                _ => "",
+                            })
+                            .collect();
+                        rows = rows.child(
+                            div()
+                                .text_size(typography::label())
+                                .text_color(rgb(text_primary()))
+                                .whitespace_normal()
+                                .child(text),
+                        );
+                    }
+                    let mut block = block.child(rows);
+                    if !answer_view.further_reading.is_empty() {
+                        let mut links = div().flex().flex_col().gap_1();
+                        for (link_index, link) in answer_view.further_reading.iter().enumerate() {
+                            links = links.child(
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "catch-up-link-{index}-{link_index}"
+                                    )))
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .cursor(CursorStyle::PointingHand)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.catch_up_open_link(index, link_index, cx)
+                                    }))
+                                    .child(
+                                        div()
+                                            .text_size(typography::label())
+                                            .text_color(rgb(crate::views::accent()))
+                                            .child(link.title.clone()),
+                                    )
+                                    .child(caption(link.domain.clone())),
+                            );
+                        }
+                        block = block.child(caption("Further reading")).child(links);
+                    }
+                    if !answer_view.searched_for.is_empty() {
+                        let mut strip = div()
+                            .id(SharedString::from(format!("catch-up-searched-{index}")))
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .p_2()
+                            .rounded_md()
+                            .bg(rgb(crate::views::warning_banner_bg()))
+                            .child(
+                                div()
+                                    .text_size(typography::caption())
+                                    .text_color(rgb(crate::views::warning_banner_fg()))
+                                    .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                    .child("Searched for"),
+                            );
+                        for line in &answer_view.searched_for {
+                            strip = strip.child(
+                                div()
+                                    .text_size(typography::label())
+                                    .text_color(rgb(crate::views::warning_banner_fg()))
+                                    .whitespace_normal()
+                                    .child(match &line.note {
+                                        Some(note) => format!("{} ({note})", line.query),
+                                        None => line.query.clone(),
+                                    }),
+                            );
+                        }
+                        block = block.child(strip);
+                    } else if let Some(words) = &answer_view.no_search_words {
+                        block = block.child(caption(words.clone()));
+                    }
+                    let copied = self.catch_up.answer_copied.as_ref().is_some_and(
+                        |(conversation_copied, copied_index, at)| {
+                            conversation_copied == conversation
+                                && *copied_index == index
+                                && now
+                                    .checked_duration_since(*at)
+                                    .is_some_and(|since| since < COPIED_SHOWN_FOR)
+                        },
+                    );
+                    block.child(caption(answer_view.label.clone())).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                secondary_button(
+                                    SharedString::from(format!("catch-up-copy-answer-{index}")),
+                                    "Copy",
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| this.catch_up_copy_answer(index, cx),
+                                )),
+                            )
+                            .when(copied, |row| row.child(caption("Copied"))),
+                    )
+                }
+            };
+            column = column.child(block);
+        }
+        let active = window.is_window_active();
+        let focused = active && field.focus_handle(cx).is_focused(window);
+        let target = field.clone();
+        let enabled = view.box_enabled;
+        let input = div()
+            .id("catch-up-question-box")
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(typography::font_px(32.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .rounded(px(8.))
+            .border_1()
+            .border_color(rgb(if focused {
+                crate::views::accent()
+            } else {
+                crate::views::field_border()
+            }))
+            .when(focused, |input| {
+                input.shadow(vec![crate::views::focus_ring()])
+            })
+            .bg(rgb(crate::views::field_bg()))
+            .cursor(CursorStyle::IBeam)
+            .text_size(typography::label())
+            .text_color(rgb(text_primary()))
+            .when(!enabled, |input| input.opacity(0.55))
+            .on_click(move |_, window, cx| window.focus(&Focusable::focus_handle(&target, cx), cx))
+            .child(field);
+        let ask = if enabled {
+            primary_button("catch-up-ask", "Ask")
+                .on_click(cx.listener(|this, _, _, cx| this.catch_up_ask(cx)))
+                .into_any_element()
+        } else {
+            div()
+                .id("catch-up-ask-off")
+                .min_h(typography::font_px(28.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .bg(rgb(crate::views::accent_strong()))
+                .opacity(0.4)
+                .text_size(typography::label())
+                .text_color(rgb(0xffffff))
+                .child("Ask")
+                .into_any_element()
+        };
+        column = match view.limit_words {
+            Some(words) => column
+                .child(body_text(words))
+                .child(caption(view.count_words.clone())),
+            None => column.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .on_key_down(cx.listener(|this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                        if event.keystroke.key.as_str() == "enter" {
+                            this.catch_up_ask(cx);
+                            cx.stop_propagation();
+                        }
+                    }))
+                    .child(div().flex().items_center().gap_2().child(input).child(ask))
+                    .child(caption(view.count_words.clone())),
+            ),
+        };
+        Some(
+            column
+                .child(caption(view.footnote.clone()))
+                .into_any_element(),
+        )
+    }
+
     pub(in crate::views::app_window) fn render_catch_up_panel(
         &mut self,
         window: &Window,
@@ -1468,6 +1994,11 @@ impl AppWindow {
                     .as_ref()
                     .map(|details| self.catch_up_new_since(&conversation, details))
                     .unwrap_or(0);
+                let questions = if view.empty_state.is_none() {
+                    self.render_catch_up_questions(&conversation, &service, window, cx)
+                } else {
+                    None
+                };
                 body.when_some(
                     details.as_ref().and_then(covered_times_words),
                     |body, words| body.child(caption(words)),
@@ -1508,6 +2039,7 @@ impl AppWindow {
                             )
                         }),
                 )
+                .when_some(questions, |body, questions| body.child(questions))
             }
             Panel::Failed(error) => {
                 let preferences = failure_needs_preferences(&error);
@@ -1716,6 +2248,10 @@ impl AppWindow {
             self.sync_timeline_list_state_len(rows);
         }
         self.models.settings.catch_up.set_enabled(true);
+        let (questions, search) = scene.question_switches();
+        self.models.settings.catch_up.set_questions(questions);
+        self.models.settings.catch_up.set_web_search(search);
+        self.catch_up.demo_questions_left = scene.questions_to_ask();
         if live {
             self.catch_up_detect();
         } else {
@@ -1743,6 +2279,11 @@ impl AppWindow {
                     | DemoScene::CatchUpPaneWide
                     | DemoScene::CatchUpPaneNarrow
                     | DemoScene::CatchUpEdgeFocused
+                    | DemoScene::CatchUpSuggestions
+                    | DemoScene::CatchUpAnswerSearch
+                    | DemoScene::CatchUpAnswerNoSearch
+                    | DemoScene::CatchUpQuestionLimit
+                    | DemoScene::CatchUpQuestionsOff
             )
         {
             settings.dont_ask.insert(conversation.0.clone());
@@ -1893,6 +2434,7 @@ mod tests {
                 "Last hour",
                 "Since last night",
                 "Last 24 hours",
+                "Whole conversation",
                 "Custom range…"
             ]
         );

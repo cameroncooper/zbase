@@ -66,6 +66,7 @@ pub fn window_words(window: &Window, bounds: &Bounds, now_ms: i64) -> String {
         Window::LastHour => "from the last hour".to_string(),
         Window::SinceLastNight => "since last night".to_string(),
         Window::Last24Hours => "in the last 24 hours".to_string(),
+        Window::WholeConversation => "in the whole conversation".to_string(),
         Window::Custom { start_ms, end_ms } => format!(
             "from {} to {}",
             moment_words(bounds.since_ms.unwrap_or(*start_ms), now_ms),

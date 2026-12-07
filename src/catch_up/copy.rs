@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use crate::domain::message::MessageFragment;
 
-use super::render::SummaryView;
+use super::render::{AnswerView, SummaryView};
 
 /// How long "Copied" stays beside the button that was pressed.
 pub const COPIED_SHOWN_FOR: Duration = Duration::from_millis(1500);
@@ -50,6 +50,33 @@ pub fn summary_copy_text(view: &SummaryView) -> Option<String> {
     }
     lines.extend(bullet_texts(view).into_iter().map(|b| format!("• {b}")));
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// An answer's text, one row per line, then (when the answer has any) the
+/// words "Further reading:" and each link's title and address.
+pub fn answer_copy_text(view: &AnswerView) -> String {
+    let mut lines: Vec<String> = view
+        .rows
+        .iter()
+        .map(|row| {
+            row.iter()
+                .filter_map(|fragment| match fragment {
+                    MessageFragment::Text(text) => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<String>()
+        })
+        .collect();
+    if !view.further_reading.is_empty() {
+        lines.push(String::new());
+        lines.push("Further reading:".to_string());
+        lines.extend(
+            view.further_reading
+                .iter()
+                .map(|link| format!("- {}: {}", link.title, link.url)),
+        );
+    }
+    lines.join("\n")
 }
 
 /// The TL;DR sentence alone. None when there is none.
@@ -160,6 +187,35 @@ mod tests {
         buttons.press(CopyTarget::Summary, &view, &mut clipboard, later);
         assert!(buttons.shows_copied(CopyTarget::Summary, later + Duration::from_secs(1)));
         assert_eq!(clipboard.0.len(), 2);
+    }
+
+    #[test]
+    fn an_answer_copies_its_text_then_its_further_reading() {
+        use crate::catch_up::{
+            question::{Answer, ReadingLink},
+            render::render_answer,
+        };
+        let answer = |search_on: bool| Answer {
+            text: "Devon runs it.\nIt is a short check.".into(),
+            queries: Vec::new(),
+            reading: vec![ReadingLink {
+                title: "Smoke testing".into(),
+                url: "https://docs.example.com/smoke".into(),
+                domain: "docs.example.com".into(),
+            }],
+            search_on,
+            cost_usd: None,
+            service_name: "Claude Code".into(),
+        };
+        assert_eq!(
+            answer_copy_text(&render_answer(&answer(true))),
+            "Devon runs it.\nIt is a short check.\n\nFurther reading:\n- Smoke testing: https://docs.example.com/smoke"
+        );
+        // Without a search there is no further reading, whatever came back.
+        assert_eq!(
+            answer_copy_text(&render_answer(&answer(false))),
+            "Devon runs it.\nIt is a short check."
+        );
     }
 
     #[test]
