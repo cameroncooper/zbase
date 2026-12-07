@@ -111,6 +111,8 @@ open /Applications/zBase.app
 
 View › Sort by Recent / Group by Team switches the sidebar order. Opening a profile or thread adds space to a compact window when needed; closing the panel restores its base width.
 
+Right-click text (or Control-click on macOS) for clipboard actions. Editable fields offer Cut, Copy, Paste and Select All; message text also offers Copy All Text and Copy Link when you click a link. Existing selections are preserved while the menu is open.
+
 ### Environment variables
 
 | Variable | Description |

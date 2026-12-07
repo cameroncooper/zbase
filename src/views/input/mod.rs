@@ -16,7 +16,7 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
-use crate::views::selection;
+use crate::views::{selection, text_menu::TextMenu};
 
 const DEFAULT_TEXT_FIELD_PROFILE_MIN_MS: u128 = 2;
 const PLACEHOLDER_OPACITY: f32 = 0.70;
@@ -204,6 +204,7 @@ enum UndoEditKind {
 
 pub struct TextField {
     focus_handle: FocusHandle,
+    text_menu: Option<TextMenu>,
     content: String,
     placeholder: String,
     selected_range: Range<usize>,
@@ -306,6 +307,7 @@ impl TextField {
 
         Self {
             focus_handle,
+            text_menu: None,
             content,
             placeholder: placeholder.into(),
             selected_range: cursor..cursor,
@@ -802,6 +804,10 @@ impl TextField {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if cfg!(target_os = "macos") && event.modifiers.control {
+            self.open_text_menu(event, window, cx);
+            return;
+        }
         self.stop_selection_drag();
         self.is_selecting = true;
         self.selection_pointer = Some(event.position);
@@ -875,6 +881,42 @@ impl TextField {
         _: &mut Context<Self>,
     ) {
         window.show_character_palette();
+    }
+
+    fn open_text_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.stop_selection_drag();
+        window.focus(&self.focus_handle, cx);
+        let offset = self.index_for_mouse_position(event.position);
+        if self.selected_range.is_empty() || !self.selected_range.contains(&offset) {
+            self.move_to(offset, cx);
+        }
+        let selected = !self.selected_range.is_empty();
+        let has_text = !self.content.is_empty();
+        let can_paste = cx.read_from_clipboard().is_some();
+        self.text_menu = Some(TextMenu::new(
+            event.position,
+            self.focus_handle.clone(),
+            window,
+            cx,
+            move |menu| {
+                menu.menu_with_enable("Cut", Box::new(Cut), selected)
+                    .menu_with_enable("Copy", Box::new(Copy), selected)
+                    .menu_with_enable("Paste", Box::new(Paste), can_paste)
+                    .separator()
+                    .menu_with_enable("Select All", Box::new(SelectAll), has_text)
+            },
+            |this, _, cx| {
+                this.text_menu = None;
+                cx.notify();
+            },
+        ));
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
@@ -1610,7 +1652,16 @@ impl Element for TextLineElement {
         };
         let paint_origin = point(bounds.origin.x, bounds.origin.y - scroll_y);
 
-        let selection = if !is_focused || selected_range.is_empty() || layout.is_placeholder {
+        let menu_focused = self
+            .input
+            .read(cx)
+            .text_menu
+            .as_ref()
+            .is_some_and(|menu| menu.is_focused(window, cx));
+        let selection = if !(is_focused || menu_focused)
+            || selected_range.is_empty()
+            || layout.is_placeholder
+        {
             Vec::new()
         } else {
             layout.selection_quads(selected_range, paint_origin)
@@ -1813,11 +1864,13 @@ impl Render for TextField {
             .on_action(cx.listener(Self::undo))
             .on_action(cx.listener(Self::redo))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::open_text_menu))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .on_scroll(cx.listener(Self::on_scroll))
             .child(TextLineElement { input: cx.entity() })
+            .children(self.text_menu.as_ref().map(TextMenu::render))
     }
 }
 

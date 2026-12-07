@@ -10,6 +10,7 @@ use crate::{
             SelectUp, Up,
         },
         link, selection,
+        text_menu::TextMenu,
     },
 };
 use gpui_kit::{
@@ -26,6 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 use unicode_segmentation::UnicodeSegmentation;
+
+gpui_kit::actions!(text_menu, [CopyAllText, CopyLink]);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinkRange {
@@ -72,6 +75,8 @@ pub struct InlineAttachment {
 
 pub struct SelectableText {
     focus_handle: FocusHandle,
+    text_menu: Option<TextMenu>,
+    context_link: Option<String>,
     blur_subscription: Option<Subscription>,
     debug_label: Option<String>,
     content: String,
@@ -109,6 +114,8 @@ impl SelectableText {
     pub fn new(focus_handle: FocusHandle, content: impl Into<String>) -> Self {
         Self {
             focus_handle,
+            text_menu: None,
+            context_link: None,
             blur_subscription: None,
             debug_label: None,
             content: content.into(),
@@ -356,6 +363,68 @@ impl SelectableText {
         )
     }
 
+    fn copy_all_text(&mut self, _: &CopyAllText, _: &mut Window, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text_for_copy(
+            &self.content,
+            0..self.content.len(),
+            &self.inline_attachments,
+            &self.styled_ranges,
+        )));
+    }
+
+    fn copy_link(&mut self, _: &CopyLink, _: &mut Window, cx: &mut Context<Self>) {
+        if let Some(url) = &self.context_link {
+            cx.write_to_clipboard(ClipboardItem::new_string(url.clone()));
+        }
+    }
+
+    fn open_text_menu(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.is_selecting = false;
+        window.focus(&self.focus_handle, cx);
+        let offset = self.index_for_mouse_position(event.position);
+        self.context_link = self.link_at_index(offset).map(|link| link.url.clone());
+        if self.selected_range.is_empty() || !self.selected_range.contains(&offset) {
+            self.select_word_at(offset, cx);
+        }
+        let selected = !self.selected_range.is_empty();
+        let has_text = !self.content.is_empty();
+        let has_link = self.context_link.is_some();
+        self.text_menu = Some(TextMenu::new(
+            event.position,
+            self.focus_handle.clone(),
+            window,
+            cx,
+            move |menu| {
+                let menu = menu
+                    .menu_with_enable("Copy", Box::new(Copy), selected)
+                    .menu_with_enable("Copy All Text", Box::new(CopyAllText), has_text);
+                let menu = if has_link {
+                    menu.menu("Copy Link", Box::new(CopyLink))
+                } else {
+                    menu
+                };
+                menu.separator()
+                    .menu_with_enable("Select All", Box::new(SelectAll), has_text)
+            },
+            |this, window, cx| {
+                this.text_menu = None;
+                if !this.focus_handle.is_focused(window) {
+                    this.selected_range = 0..0;
+                    this.selection_reversed = false;
+                }
+                cx.notify();
+                window.refresh();
+            },
+        ));
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     pub fn index_for_mouse_position(&self, position: Point<Pixels>) -> usize {
         let (Some(bounds), Some(layout)) = (self.last_bounds.as_ref(), self.last_layout.as_ref())
         else {
@@ -378,6 +447,10 @@ impl SelectableText {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if cfg!(target_os = "macos") && event.modifiers.control {
+            self.open_text_menu(event, window, cx);
+            return;
+        }
         self.is_selecting = true;
         window.focus(&self.focus_handle(cx), cx);
         let offset = self.index_for_mouse_position(event.position);
@@ -880,7 +953,11 @@ impl Element for SelectableTextElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         let view = self.view.read(cx);
-        let is_focused = view.focus_handle.is_focused(window);
+        let is_focused = view.focus_handle.is_focused(window)
+            || view
+                .text_menu
+                .as_ref()
+                .is_some_and(|menu| menu.is_focused(window, cx));
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
         let runs = view.build_text_runs(style.color, style.font());
@@ -1072,6 +1149,13 @@ impl Render for SelectableText {
         if self.blur_subscription.is_none() {
             self.blur_subscription =
                 Some(cx.on_blur(&self.focus_handle, window, |this, window, cx| {
+                    if this
+                        .text_menu
+                        .as_ref()
+                        .is_some_and(|menu| menu.is_focused(window, cx))
+                    {
+                        return;
+                    }
                     // Cached paragraphs outlive their visible selection. A hidden
                     // selection must not suppress quick reactions in other messages.
                     if this.has_selection() || this.is_selecting {
@@ -1106,11 +1190,15 @@ impl Render for SelectableText {
             .on_action(cx.listener(Self::home))
             .on_action(cx.listener(Self::end))
             .on_action(cx.listener(Self::copy))
+            .on_action(cx.listener(Self::copy_all_text))
+            .on_action(cx.listener(Self::copy_link))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::open_text_menu))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
             .child(SelectableTextElement { view: cx.entity() })
+            .children(self.text_menu.as_ref().map(TextMenu::render))
     }
 }
 
