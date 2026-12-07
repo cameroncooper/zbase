@@ -25,3 +25,13 @@ Taken 7 December 2026 on the same fictional messages, with `ZBASE_DEMO_CATCH_UP=
 |---|---|---|
 | `m5-confirm-light.jpg` | `catch-up-confirm`, light, live | The question before the first send: how many messages from how many people since when, sent to Claude through Claude Code on this computer, under your own Claude account, its terms and its privacy settings |
 | `m5-real-summary-light.jpg` | `catch-up`, light, live | The three missed messages summarized by the person's own Claude Code, plain text, the request addressed to the reader first, labelled "Summary by Claude Code. It may be wrong." |
+
+## Time windows, TL;DR and the wider panel
+
+Taken 7 December 2026 from the demo fixtures with the stand-in summarizer (no request leaves the computer).
+
+| File | Scene | What it shows |
+|---|---|---|
+| `m6-menu-light.jpg` | `catch-up-menu`, light | The time-window menu: Since your last read, Last hour, Since last night, Last 24 hours, Custom range… |
+| `m7-tldr-light.jpg` | `catch-up-tldr`, light | The TL;DR above the bullets, each with Copy, and the "Covers …" line |
+| `m7-wide-dark.jpg` | `catch-up-pane-wide`, dark | The shared right-hand panel dragged wide, with the conversation list still visible |
