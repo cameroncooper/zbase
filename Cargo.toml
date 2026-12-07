@@ -23,6 +23,10 @@ warnings = "deny"
 [dependencies]
 gpui-kit = "=0.9.1"
 unicode-segmentation = "1.12.0"
+# The category of each character of a summary (Claude Code's answer), to keep
+# only letters, marks, numbers, punctuation, symbols and spaces. Already in
+# Cargo.lock through other crates; pinned to the locked version.
+unicode-properties = "=0.1.3"
 tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["fmt"] }

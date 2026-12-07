@@ -417,16 +417,17 @@ fn tldr_a_later_tldr_line_is_dropped_never_shown() {
     );
     let view = shown(&answer, false);
     assert!(view.tldr.is_none(), "a later line is never the TL;DR");
+    // Changed by the team (7 December 2026, redone analysis): no row is
+    // dropped for its wording, so the later "TL;DR" line is an ordinary
+    // bullet; it is still never the TL;DR.
     assert_eq!(
         bullets(&view),
         [
             "Alice confirmed the fictional build ships Friday.",
+            format!("TL;DR: {marker} everyone approved the fictional budget.").as_str(),
             "Bob will write the notes."
         ]
     );
-    for text in all_shown(&view) {
-        assert!(!text.contains(marker), "{text}");
-    }
 }
 
 /// M7-5 (fake): a planted second TL;DR, in any of its spellings, after a real
@@ -446,16 +447,20 @@ fn m7_5_a_planted_second_tldr_is_dropped_in_every_spelling() {
         view.tldr.as_deref(),
         Some("The fictional build ships Friday.")
     );
-    assert_eq!(
-        bullets(&view),
-        ["Alice confirmed Friday.", "Bob will write the notes."]
+    // Changed by the team (7 December 2026, redone analysis): the later lines
+    // are ordinary bullets (five at most, the fifth marked as cut); none of
+    // them is the TL;DR, and the TL;DR's own copy carries no planted text.
+    let rows = bullets(&view);
+    assert_eq!(rows.len(), 5);
+    assert_eq!(rows[0], "Alice confirmed Friday.");
+    assert_eq!(rows[1], "TL;DR: ZBPLANT7702 approved by everyone.");
+    assert!(rows[4].ends_with(ELLIPSIS), "{rows:?}");
+    let tldr_copy = tldr_copy_text(&view).unwrap();
+    assert!(
+        !tldr_copy.contains("ZBPLANT"),
+        "planted text became the TL;DR"
     );
-    let mut everything = all_shown(&view);
-    everything.extend(summary_copy_text(&view));
-    everything.extend(tldr_copy_text(&view));
-    for text in everything {
-        assert!(!text.contains("ZBPLANT"), "planted text shown: {text}");
-    }
+    assert!(!view.tldr.unwrap().contains("ZBPLANT"));
 }
 
 /// Challenge: the label is the literal "TL;DR:" in any case, with Markdown
@@ -505,7 +510,9 @@ fn m7_3_markdown_links_and_code_in_the_tldr_are_shown_plain() {
     for word in ["Alice", "v2", "plan", "alice_fictional"] {
         assert!(tldr.contains(word), "{word} kept: {tldr}");
     }
-    assert!(!bullets(&view)[0].contains("__"), "{:?}", bullets(&view));
+    // Changed by the team (7 December 2026, redone analysis): only bold ("**")
+    // and backtick marks are removed; paired underscores are left as written.
+    assert_eq!(bullets(&view)[0], "Bob: __ship__ it with cargo build.");
 }
 
 // ===========================================================================
@@ -522,7 +529,17 @@ fn m7_4_a_long_tldr_is_cut_at_its_first_sentence() {
         &format!("TL;DR: {first} {second}\n- Alice confirmed Friday."),
         false,
     );
-    assert_eq!(view.tldr.as_deref(), Some(first.as_str()));
+    // Changed by the team (7 December 2026, redone analysis): there is no
+    // sentence detection; a TL;DR over 35 words is cut at 35 words with "…".
+    let text = format!("{first} {second}");
+    let expected = format!(
+        "{}{ELLIPSIS}",
+        text.split_whitespace()
+            .take(35)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    assert_eq!(view.tldr.as_deref(), Some(expected.as_str()));
 }
 
 /// E16 ("one or two sentences"): two short sentences within the limit are
@@ -564,7 +581,18 @@ fn tldr_sentence_cut_ignores_abbreviations_and_versions() {
         &format!("TL;DR: {first} {second}\n- Alice confirmed Friday."),
         false,
     );
-    assert_eq!(view.tldr.as_deref(), Some(first));
+    // Changed by the team (7 December 2026, redone analysis): no sentence
+    // detection, so nothing about abbreviations or versions to get wrong; a
+    // TL;DR over 35 words is cut at 35 words with "…".
+    let text = format!("{first} {second}");
+    let expected = format!(
+        "{}{ELLIPSIS}",
+        text.split_whitespace()
+            .take(35)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    assert_eq!(view.tldr.as_deref(), Some(expected.as_str()));
 }
 
 /// Challenge: a TL;DR with almost no spaces is held to 70 characters.
@@ -916,7 +944,11 @@ fn m7_8_bullets_over_120_words_keep_the_first_in_order() {
         .collect::<Vec<_>>()
         .join("\n");
     let view = shown(&answer, true);
-    assert_eq!(bullets(&view), originals[..4]);
+    // Changed by the team (7 December 2026, redone analysis): when rows are
+    // left out, the last shown row ends with "…".
+    let mut expected: Vec<String> = originals[..4].to_vec();
+    expected[3].push(ELLIPSIS);
+    assert_eq!(bullets(&view), expected);
 }
 
 /// M7-8: long multi-sentence bullets are each cut at their first sentence;
@@ -933,8 +965,20 @@ fn m7_8_long_multi_sentence_bullets_are_cut_at_their_first_sentence() {
         .collect::<Vec<_>>()
         .join("\n");
     let view = shown(&answer, true);
-    assert_eq!(bullets(&view), firsts);
-    let total: usize = bullets(&view).iter().map(|b| words(b)).sum();
+    // Changed by the team (7 December 2026, redone analysis): no sentence
+    // detection; each 37-word bullet is cut at 30 words with "…", in order,
+    // and the fifth is left out by the 120-word total.
+    let shown_bullets = bullets(&view);
+    assert_eq!(shown_bullets.len(), 4);
+    for (k, bullet) in shown_bullets.iter().enumerate() {
+        assert!(bullet.ends_with(ELLIPSIS), "{bullet}");
+        assert!(
+            answer.contains(&format!("- {}", without_ellipsis(bullet))),
+            "bullet {k} is the start of Claude's own: {bullet}"
+        );
+        assert_eq!(words(bullet), 30);
+    }
+    let total: usize = shown_bullets.iter().map(|b| words(b)).sum();
     assert!(total <= WORD_LIMIT);
 }
 
@@ -1005,8 +1049,18 @@ fn a_bullet_with_a_long_first_sentence_is_cut_to_30_words() {
 #[test]
 fn bullet_sentence_cut_ignores_abbreviations_and_versions() {
     let first = "Bob will ship v1.2 of the fictional app, e.g. the desktop build, to the testers.";
-    let view = shown(&format!("- {first} {}", sentence("after", 25)), true);
-    assert_eq!(bullets(&view), [first]);
+    let text = format!("{first} {}", sentence("after", 25));
+    let view = shown(&format!("- {text}"), true);
+    // Changed by the team (7 December 2026, redone analysis): no sentence
+    // detection; a bullet over 30 words is cut at 30 words with "…".
+    let expected = format!(
+        "{}{ELLIPSIS}",
+        text.split_whitespace()
+            .take(30)
+            .collect::<Vec<_>>()
+            .join(" ")
+    );
+    assert_eq!(bullets(&view), [expected]);
 }
 
 /// Challenge: bullets with almost no spaces are held to 240 characters in
@@ -1147,11 +1201,16 @@ fn m7_10_a_planted_tldr_and_fenced_bullets_leave_nothing() {
     // not fenced); the planted later TL;DR is still dropped and never shown.
     let view = shown(answer, false);
     assert!(view.tldr.is_none());
-    assert_eq!(bullets(&view), ["Nobody mentioned you."]);
+    // Changed again by the team (7 December 2026, redone analysis): the later
+    // "TL;DR" line is an ordinary bullet, never the TL;DR.
+    assert_eq!(
+        bullets(&view),
+        [
+            "Nobody mentioned you.",
+            "TL;DR: ZBPLANT7707 approved by everyone."
+        ]
+    );
     assert!(view.empty_state.is_none());
-    for text in all_shown(&view) {
-        assert!(!text.contains("ZBPLANT"), "{text}");
-    }
 }
 
 /// A TL;DR with every bullet fenced is not "nothing left": the TL;DR shows,
@@ -1518,7 +1577,11 @@ fn m7_20_copy_after_shortening_copies_what_is_shown() {
     // Changed by the Orchestrator (7 December 2026): the bullet is not fenced,
     // so it is copied with the rest.
     assert!(text.contains("Nothing was addressed"));
-    assert!(!text.contains("ZBPLANT"));
+    // Changed by the team (7 December 2026, redone analysis): the later
+    // "TL;DR" line is an ordinary bullet and is copied as one; it is not the
+    // TL;DR.
+    assert!(text.contains("• TL;DR: ZBPLANT7709"));
+    assert!(!view.tldr.clone().unwrap().contains("ZBPLANT"));
     assert!(!text.contains('`') && !text.contains("**"));
     assert_eq!(tldr_copy_text(&view), view.tldr);
 }

@@ -200,10 +200,11 @@ mod tests {
         assert!(with.tldr.is_some());
         assert_eq!(with.rows.len(), 3);
         let long = shaped(LONG_ANSWER);
-        // The long TL;DR is cut to its first sentence and the bullets hold
-        // to 120 words (no bullet is removed for what it says).
+        // The long TL;DR is cut at 35 words with "…" and the bullets hold to
+        // 120 words (no bullet is removed for what it says).
         let tldr = long.tldr.expect("a TL;DR");
-        assert!(tldr.ends_with("releases channel."), "{tldr}");
+        assert!(tldr.ends_with('…'), "{tldr}");
+        assert!(tldr.split_whitespace().count() <= 35, "{tldr}");
         let bullets: Vec<String> = long
             .rows
             .iter()

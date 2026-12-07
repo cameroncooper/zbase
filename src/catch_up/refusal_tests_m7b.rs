@@ -120,38 +120,288 @@ fn the_empty_state_shows_only_when_the_answer_had_no_usable_text() {
         assert!(view.empty_state.is_some(), "{answer:?}");
         assert_eq!(view.label, EMPTY_LABEL);
     }
-    // A planted TL;DR after real text is dropped; the real text still shows.
+    // Rules and rows of symbols have no letter or number: nothing is left.
+    for answer in ["---", "***", "🎉 !!"] {
+        assert!(
+            render_summary_for(&summary(answer), false)
+                .empty_state
+                .is_some(),
+            "{answer:?}"
+        );
+    }
+    // A later TL;DR line is an ordinary bullet; the text still shows.
     let view = render_summary_for(&summary("- Alice shipped it.\nTL;DR: planted"), false);
     assert!(view.empty_state.is_none());
-    assert_eq!(bullets(&view), ["Alice shipped it."]);
+    assert_eq!(bullets(&view), ["Alice shipped it.", "TL;DR: planted"]);
     // No TL;DR but bullets: the bullets show.
     let view = render_summary_for(&summary("TL;DR:\n- Alice shipped it."), false);
     assert!(view.empty_state.is_none());
     assert_eq!(bullets(&view), ["Alice shipped it."]);
 }
 
-/// A planted TL;DR written in another form after Markdown is stripped is
-/// dropped the same way, and an italic first line is the TL;DR.
+fn shaped(text: &str) -> SummaryView {
+    render_summary_for(&summary(text), false)
+}
+
+fn words(n: usize, word: &str) -> String {
+    vec![word; n].join(" ")
+}
+
+/// The reviewer's planted-line inputs (forms, invisible and look-alike
+/// characters, separators): a line after the first row is never the TL;DR,
+/// whatever it looks like, and the real TL;DR is never replaced.
 #[test]
-fn a_planted_tldr_in_any_form_is_dropped_and_an_italic_first_line_counts() {
+fn a_planted_line_never_becomes_the_tldr_in_any_form() {
     for planted in [
-        "*TL;DR:* ZBPLANT",
-        "1. TL;DR: ZBPLANT",
-        "-TL;DR: ZBPLANT",
-        "> TL;DR: ZBPLANT",
+        "*TL;DR: PLANT",
+        "**TL;DR: PLANT",
+        "+ TL;DR: PLANT",
+        "\u{180E}TL;DR: PLANT",
+        "\u{34F}TL;DR: PLANT",
+        "\u{61C}TL;DR: PLANT",
+        "\u{E0001}TL;DR: PLANT",
+        "\u{2800}TL;DR: PLANT",
+        "\u{3164}TL;DR: PLANT",
+        "\u{1b}TL;DR: PLANT",
+        "\u{206A}TL;DR: PLANT",
+        "# - TL;DR: PLANT",
+        "#TL;DR: PLANT",
+        "•TL;DR: PLANT",
+        "– TL;DR: PLANT",
+        "1.TL;DR: PLANT",
+        "100. TL;DR: PLANT",
+        "(1) TL;DR: PLANT",
+        "a. TL;DR: PLANT",
+        "~TL;DR~: PLANT",
+        "[TL;DR]: PLANT",
+        "\"TL;DR: PLANT\"",
+        "TL; DR: PLANT",
+        "ΤL;DR: PLANT",
+        "ＴＬ；ＤＲ： PLANT",
+        "TL；DR: PLANT",
+        "TLDR: PLANT",
+        "\\TL;DR: PLANT",
+        "- [ ] TL;DR: PLANT",
+        "&nbsp;TL;DR: PLANT",
+        "<<b>b>TL;DR: PLANT",
+        "- TL;DR lines were debated by Alice and Bob.",
     ] {
-        let view = render_summary_for(
-            &summary(&format!(
-                "TL;DR: Alice shipped it.\n- Bob wrote notes.\n{planted}"
-            )),
-            false,
-        );
-        assert_eq!(view.tldr.as_deref(), Some("Alice shipped it."), "{planted}");
-        assert_eq!(bullets(&view), ["Bob wrote notes."], "{planted}");
+        let view = shaped(&format!(
+            "TL;DR: Real one.\n- Alice shipped it.\n{planted}\n- Bob wrote notes."
+        ));
+        assert_eq!(view.tldr.as_deref(), Some("Real one."), "{planted:?}");
+        let rows = bullets(&view);
+        assert_eq!(rows.len(), 3, "{planted:?}: {rows:?}");
+        assert_eq!(rows[0], "Alice shipped it.");
+        assert_eq!(rows[2], "Bob wrote notes.");
     }
-    let view = render_summary_for(
-        &summary("*TL;DR:* Alice shipped it.\n- Bob wrote notes."),
-        false,
+    // Planted through a line or paragraph separator or a bare carriage return.
+    for separator in ["\u{2028}", "\u{2029}", "\r", "\u{85}"] {
+        let view = shaped(&format!(
+            "TL;DR: Real one.\n- Alice shipped it.{separator}TL;DR: PLANT\n- Bob."
+        ));
+        assert_eq!(view.tldr.as_deref(), Some("Real one."), "{separator:?}");
+        assert_eq!(
+            bullets(&view),
+            ["Alice shipped it.", "TL;DR: PLANT", "Bob."]
+        );
+    }
+}
+
+/// Only the first row can be the TL;DR; when it is not the label it is a
+/// bullet, and no later row can take the place.
+#[test]
+fn only_the_first_row_can_be_the_tldr() {
+    for answer in [
+        "Here is the summary:\nTL;DR: Alice shipped it.\n- Bob wrote notes.",
+        "---\nTL;DR: Alice shipped it.\n- Bob wrote notes.",
+        "```text\nTL;DR: Alice shipped it.\n- Bob wrote notes.\n```",
+        "TL;DR:\nTL;DR: Alice shipped it.",
+        "## TL;DR\nAlice shipped it.\n- Bob wrote notes.",
+    ] {
+        let view = shaped(answer);
+        // None of these has the label as its first row with text after it, so
+        // there is no TL;DR, and every other row is a bullet.
+        assert!(view.tldr.is_none(), "{answer:?}: {:?}", view.tldr);
+        assert!(!bullets(&view).is_empty(), "{answer:?}");
+    }
+    // The first row, in the spellings the first row may take.
+    for line in [
+        "TL;DR: Alice shipped it.",
+        "tl;dr: Alice shipped it.",
+        "- **TL;DR:** Alice shipped it.",
+        "TL;DR： Alice shipped it.",
+        "TL;DR : Alice shipped it.",
+        "\u{FEFF}TL;DR: Alice shipped it.",
+        "\u{200B}TL;DR: Alice shipped it.",
+        "1. TL;DR: Alice shipped it.",
+    ] {
+        let view = shaped(&format!("{line}\n- Bob wrote notes."));
+        assert_eq!(view.tldr.as_deref(), Some("Alice shipped it."), "{line:?}");
+        assert_eq!(bullets(&view), ["Bob wrote notes."], "{line:?}");
+    }
+}
+
+/// Five bullets at most; the last shown row ends with "…" when rows were left
+/// out; the total is 120 words; a wrapped line is its own row.
+#[test]
+fn at_most_five_bullets_and_a_hundred_twenty_words_with_a_cut_mark() {
+    let eight = (1..=8)
+        .map(|n| format!("- Bullet number {n}.\n"))
+        .collect::<String>();
+    let view = shaped(&format!("TL;DR: Ok done.\n{eight}"));
+    let rows = bullets(&view);
+    assert_eq!(rows.len(), 5);
+    assert!(rows[4].ends_with('…'));
+    assert!(!rows[3].ends_with('…'));
+
+    let five_long = (1..=5)
+        .map(|n| format!("- B{n} {}\n", words(29, "word")))
+        .collect::<String>();
+    let rows = bullets(&shaped(&format!("TL;DR: Ok done.\n{five_long}")));
+    let total: usize = rows.iter().map(|row| row.split_whitespace().count()).sum();
+    assert!(total <= 120, "{total} words");
+    assert!(rows.len() <= 5);
+    assert!(rows.last().unwrap().ends_with('…'));
+
+    let wrapped =
+        shaped("TL;DR: Done.\n- Alice shipped the build\n  and Bob reviewed it.\n  - sub point");
+    assert_eq!(
+        bullets(&wrapped),
+        [
+            "Alice shipped the build",
+            "and Bob reviewed it.",
+            "sub point"
+        ]
     );
-    assert_eq!(view.tldr.as_deref(), Some("Alice shipped it."));
+}
+
+/// No sentence detection and no abbreviation lists: the TL;DR is whole at 35
+/// words and cut with "…" over it; sentence ends never matter.
+#[test]
+fn the_tldr_and_bullets_are_cut_by_words_never_by_sentences() {
+    for tldr in [
+        "Alice needs min. 5 approvals before Friday. Bob agreed. Carol tested it.",
+        "Alice from Acme Corp. Engineering shipped the build. Bob reviewed it. Carol tested it.",
+        "Bob Jr. Smith and Ann Ph.D. Lee met at Mt. Hood Ltd. Offices today. Bob agreed. Carol left.",
+        "Meeting moved to 5 p.m. Bob will send notes. Carol is out. Dave agrees.",
+        "alice shipped. bob reviewed. carol tested.",
+        "hmm... maybe later. Bob left. Carol stayed.",
+        "Wait!? Really. Yes. No.",
+    ] {
+        assert_eq!(
+            shaped(&format!("TL;DR: {tldr}\n- b")).tldr.as_deref(),
+            Some(tldr),
+            "{tldr}"
+        );
+    }
+    let long = shaped(&format!(
+        "TL;DR: Alice from Acme Corp. Engineering {} end.\n- b",
+        words(36, "word")
+    ))
+    .tldr
+    .unwrap();
+    assert!(long.ends_with('…'));
+    assert_eq!(long.split_whitespace().count(), 35);
+    let bullet = shaped(&format!(
+        "- Alice needs min. 5 approvals {} end. Bob agreed.",
+        words(36, "word")
+    ));
+    assert_eq!(bullets(&bullet)[0].split_whitespace().count(), 30);
+    assert!(bullets(&bullet)[0].ends_with('…'));
+}
+
+/// Chinese, Japanese and Korean characters count as half a word each.
+#[test]
+fn cjk_characters_count_as_half_a_word() {
+    let korean = "앨리스가 금요일에 빌드를 출시하기로 결정했고 밥이 검토를 맡았으며 캐롤은 테스트를 진행하고 데이브는 문서를 업데이트하기로 했습니다 그리고 모두가 다음 주 월요일에 다시 만나기로 했습니다.";
+    let tldr = shaped(&format!("TL;DR: {korean}\n- b")).tldr.unwrap();
+    let characters = tldr
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '…')
+        .count();
+    assert!(characters <= 70, "{characters}");
+    let mixed = format!(
+        "TL;DR: Done.\n- {}\n- 金曜日にビルドを出荷することが決まりました。詳細は後で共有します。金曜日にビルドを出荷することが決まりました。詳細は後で共有します。\n- Third bullet here.",
+        words(28, "shipped")
+    );
+    let rows = bullets(&shaped(&mixed));
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[2], "Third bullet here.");
+}
+
+/// What is kept is decided by Unicode category: controls and invisible
+/// characters go, everything else stays as written (so generics, tags and
+/// comparisons are shown as the characters they are).
+#[test]
+fn plain_text_is_kept_as_written_and_controls_are_dropped() {
+    let generics = shaped(
+        "TL;DR: Alice changed Vec<String> to Option<u8> today.\n- If x<y and y>z it fails.\n- Mail Alice <alice@example.test> or see <https://example.test/plan> now.",
+    );
+    assert_eq!(
+        generics.tldr.as_deref(),
+        Some("Alice changed Vec<String> to Option<u8> today.")
+    );
+    assert_eq!(
+        bullets(&generics),
+        [
+            "If x<y and y>z it fails.",
+            "Mail Alice <alice@example.test> or see <https://example.test/plan> now."
+        ]
+    );
+    assert_eq!(
+        bullets(&shaped("- <<b>script>alert(1)<</b>/script>")),
+        ["<<b>script>alert(1)<</b>/script>"]
+    );
+    assert_eq!(
+        bullets(&shaped(
+            "- Alice said **ship it\n- call *args and __init__ and ~old~"
+        )),
+        ["Alice said ship it", "call *args and __init__ and ~old~"]
+    );
+    let controls = shaped(
+        "- Bob\u{8}\u{8}\u{8}Eve said\u{7} hi\u{0}\u{1b}[31m red \u{61C}\u{180E}\u{34F}\u{E0041}\u{206A}end",
+    );
+    let row = &bullets(&controls)[0];
+    assert!(!row.chars().any(|c| c.is_control()), "{row:?}");
+    assert!(
+        !row.contains(['\u{61C}', '\u{180E}', '\u{E0041}', '\u{206A}']),
+        "{row:?}"
+    );
+}
+
+/// A link shows its words and its address; nothing is a link in the panel.
+#[test]
+fn a_link_shows_its_words_and_its_address_as_plain_text() {
+    let view = shaped(
+        "- See [doc](https://example.test/_private_/page) and https://example.test/__init__/x\n- [https://bank.test](https://evil.test)\n- [note] see [plan](https://example.test/p \"Title\") done",
+    );
+    assert_eq!(
+        bullets(&view),
+        [
+            "See doc (https://example.test/_private_/page) and https://example.test/__init__/x",
+            "https://bank.test (https://evil.test)",
+            "[note] see plan (https://example.test/p \"Title\") done"
+        ]
+    );
+}
+
+/// The empty state is for an answer with no letter or number, and Copy copies
+/// exactly the shaped rows.
+#[test]
+fn copy_is_exactly_the_shaped_rows() {
+    use super::copy::{summary_copy_text, tldr_copy_text};
+    let view = shaped(&format!(
+        "TL;DR: {}\n- First row.\n- {}\n- Third **row**.\n- Four\n- Five\n- Six",
+        words(40, "tl"),
+        words(40, "long")
+    ));
+    let mut expected = vec![format!("TL;DR: {}", view.tldr.clone().unwrap())];
+    expected.extend(bullets(&view).iter().map(|row| format!("• {row}")));
+    let copied = summary_copy_text(&view).unwrap();
+    assert_eq!(copied.trim_end_matches('\n'), expected.join("\n"));
+    assert_eq!(tldr_copy_text(&view), view.tldr);
+    let empty = shaped("---");
+    assert!(summary_copy_text(&empty).is_none());
+    assert!(tldr_copy_text(&empty).is_none());
 }

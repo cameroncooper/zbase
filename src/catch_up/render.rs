@@ -2,6 +2,24 @@
 //! clickable, always under the label that says who wrote it and that it may be
 //! wrong. Zbase has no screen tests, so this pure function is what the tests
 //! hold to; the panel draws exactly these rows.
+//!
+//! What the panel may show (the team's redone analysis, 7 December 2026) is
+//! stated as what is allowed, not as lists of what to remove:
+//! 1. Only letters, marks, numbers, punctuation, symbols and spaces are kept
+//!    (by Unicode category); every control, format, private-use and unassigned
+//!    character is dropped, and line and paragraph separators are line breaks.
+//! 2. Each non-empty line is one row. One leading list marker is removed, bold
+//!    (`**`) and backtick marks are removed, and a Markdown link shows as
+//!    "words (address)". Nothing else is changed.
+//! 3. Only the first row can be the TL;DR. No row is dropped for its wording.
+//! 4. Limits: a word is a run of non-space text, each Chinese, Japanese or
+//!    Korean character counts as half a word; the TL;DR is cut at 35 words,
+//!    there are at most five bullets of at most 30 words each and 120 in all,
+//!    every cut ends with "…", and when rows are cut or left out the last
+//!    shown row ends with "…".
+//! 5. The empty state shows only when no letter or number is left.
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
 use crate::domain::message::MessageFragment;
 
 use super::summarizer::Summary;
@@ -15,9 +33,8 @@ pub struct SummaryView {
     /// The TL;DR sentence or two alone, without its "TL;DR:" prefix; never
     /// empty.
     pub tldr: Option<String>,
-    /// Zbase's own words, set exactly when Claude's answer had no usable text:
-    /// no TL;DR and no bullet. Then `label` is Zbase's own, never the summary
-    /// label.
+    /// Zbase's own words, set exactly when no letter or number is left of
+    /// Claude's answer. Then `label` is Zbase's own, never the summary label.
     pub empty_state: Option<String>,
 }
 
@@ -25,36 +42,24 @@ pub fn summary_label(service_name: &str) -> String {
     format!("Summary by {service_name}. It may be wrong.")
 }
 
-/// The most lines the panel draws: a runaway or steered answer cannot fill the
-/// panel.
-const MAX_ROWS: usize = 12;
-
 /// The label over Zbase's own words when Claude's answer had nothing usable.
 /// Never "Summary by ...": those words are Zbase's.
 pub const EMPTY_LABEL: &str = "From Zbase";
 /// Zbase's own words for that state (team-drafted, for the owner to approve).
 pub const EMPTY_WORDS: &str = "There was nothing of substance to summarize in these messages.";
 
-const TLDR_WORD_LIMIT: usize = 35;
-const TLDR_CHAR_BUDGET: usize = 70;
-/// "One or two sentences".
-const TLDR_SENTENCES: usize = 2;
-const BULLET_WORD_LIMIT: usize = 30;
-const BULLET_CHAR_LIMIT: usize = 120;
-const TOTAL_WORD_LIMIT: usize = 120;
-const TOTAL_CHAR_BUDGET: usize = 240;
-/// Text whose words average more than this many characters is counted by
-/// characters, not words (Chinese and Japanese have almost no spaces).
-const SPACELESS_CHARS_PER_WORD: usize = 20;
-/// Text of which more than this share of the non-space characters is Chinese,
-/// Japanese or Korean is counted by characters even when it has spaces.
-const CJK_SHARE_PERCENT: usize = 30;
+/// Limits are held in half words, so a Chinese, Japanese or Korean character
+/// can count as half a word.
+const WORD: usize = 2;
+const TLDR_LIMIT: usize = 35 * WORD;
+const BULLET_LIMIT: usize = 30 * WORD;
+const TOTAL_LIMIT: usize = 120 * WORD;
+const MAX_BULLETS: usize = 5;
+/// When the total budget runs out inside a bullet, at least this much of it is
+/// shown; otherwise the previous bullet ends there.
+const MIN_PARTIAL: usize = 5 * WORD;
+/// The one mark Zbase adds to Claude's words, where it cut.
 const CUT_MARK: char = '…';
-/// A sentence end followed by a lowercase word or a digit counts only after a
-/// word of at least this many letters or digits (so "ok. then" does not). The
-/// frozen M7 tests cut between sentences written without capitals, which is
-/// why this is a word length and not a flat "uppercase only".
-const PLAIN_WORD_BEFORE_STOP: usize = 3;
 
 /// What the panel draws and Copy copies: the shaping below, with no fact
 /// about the reader (Zbase removes nothing from Claude's words because of
@@ -63,120 +68,156 @@ pub fn render_summary(summary: &Summary) -> SummaryView {
     render_summary_for(summary, false)
 }
 
-/// The one place the answer is shaped for the panel and for Copy: splits off
-/// the TL;DR (only the first non-empty line can be it), removes Markdown, HTML
-/// tags, code marks and invisible characters, shows a link as its words and its
-/// address, cuts the TL;DR to two sentences and 35 words and the bullets to 30
-/// words each and 120 in all (character budgets for text with almost no
-/// spaces), keeping bullets in order. The only mark it adds to Claude's words
-/// is a "…" where it cut. It never removes a line because of what it says.
+/// The one place the answer is shaped for the panel and for Copy.
 ///
 /// `_addressed_to_you` does not change the result: the fact travels to Claude,
 /// and Zbase does not judge Claude's wording with it.
 pub fn render_summary_for(summary: &Summary, _addressed_to_you: bool) -> SummaryView {
-    let text = without_tags(&without_invisible(&summary.text));
-    let mut lines: Vec<String> = text
-        .lines()
-        .map(clean_line)
-        .filter(|line| !line.is_empty())
+    let text = allowed_characters(&summary.text);
+    let mut rows: Vec<String> = text
+        .split('\n')
+        .map(row_text)
+        .filter(|row| !row.is_empty())
         .collect();
 
-    // Only the first non-empty line can be the TL;DR.
+    // Only the first row can be the TL;DR.
     let mut tldr_text: Option<String> = None;
-    if lines.first().is_some_and(|line| starts_tldr(line)) {
-        let first = lines.remove(0);
-        tldr_text = Some(after_label(&first)).filter(|rest| !rest.is_empty());
-    }
-    // A later line that begins "TL;DR" is the planted-instruction case: dropped,
-    // never shown.
-    lines.retain(|line| !starts_tldr(line));
-
-    let tldr = tldr_text
-        .map(|text| {
-            shorten(
-                &text,
-                TLDR_WORD_LIMIT,
-                TLDR_CHAR_BUDGET,
-                is_spaceless(&text),
-                TLDR_SENTENCES,
-            )
-        })
-        .filter(|text| !text.is_empty());
-
-    let spaceless = is_spaceless(&lines.join(" "));
-    let budget = if spaceless {
-        TOTAL_CHAR_BUDGET
-    } else {
-        TOTAL_WORD_LIMIT
-    };
-    let mut total = 0;
-    let mut rows = Vec::new();
-    for bullet in lines {
-        let bullet = shorten(
-            &bullet,
-            BULLET_WORD_LIMIT,
-            BULLET_CHAR_LIMIT,
-            spaceless,
-            usize::MAX,
-        );
-        let size = measure(&bullet, spaceless);
-        if total + size > budget || rows.len() >= MAX_ROWS {
-            break;
-        }
-        total += size;
-        rows.push(vec![MessageFragment::Text(bullet)]);
+    if let Some(rest) = rows.first().and_then(|row| tldr_rest(row)) {
+        rows.remove(0);
+        tldr_text = Some(rest).filter(|rest| !rest.is_empty());
     }
 
-    if tldr.is_none() && rows.is_empty() {
+    let has_text = tldr_text
+        .iter()
+        .chain(rows.iter())
+        .any(|text| text.chars().any(char::is_alphanumeric));
+    if !has_text {
         return SummaryView {
             label: EMPTY_LABEL.to_string(),
-            rows,
+            rows: Vec::new(),
             tldr: None,
             empty_state: Some(EMPTY_WORDS.to_string()),
         };
     }
+
+    let tldr = tldr_text.map(|text| fit(&text, TLDR_LIMIT));
+
+    let mut bullets: Vec<String> = Vec::new();
+    let mut remaining = TOTAL_LIMIT;
+    let mut left_out = false;
+    for (n, row) in rows.into_iter().enumerate() {
+        if n >= MAX_BULLETS || remaining == 0 {
+            left_out = true;
+            break;
+        }
+        let limit = BULLET_LIMIT.min(remaining);
+        let size = cost(&row);
+        if size <= limit {
+            remaining -= size;
+            bullets.push(row);
+            continue;
+        }
+        if limit < MIN_PARTIAL {
+            // The budget ends too early in this bullet to show part of it:
+            // the previous bullet ends there.
+            left_out = true;
+            break;
+        }
+        let shown = cut(&row, limit);
+        remaining = remaining.saturating_sub(cost(&shown));
+        bullets.push(shown);
+    }
+    if left_out
+        && let Some(last) = bullets.last_mut()
+        && !last.ends_with(CUT_MARK)
+    {
+        last.push(CUT_MARK);
+    }
+
     SummaryView {
         label: summary_label(&summary.service_name),
-        rows,
+        rows: bullets
+            .into_iter()
+            .map(|bullet| vec![MessageFragment::Text(bullet)])
+            .collect(),
         tldr,
         empty_state: None,
     }
 }
 
-/// Zero-width and bidirectional-control characters (and the byte order mark),
-/// which draw as nothing or reorder what is drawn.
-fn is_invisible(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{2060}'..='\u{2064}'
-            | '\u{2066}'..='\u{2069}'
-            | '\u{FEFF}'
-            | '\u{00AD}'
-    )
+/// Only letters, marks, numbers, punctuation, symbols and spaces are kept
+/// (decided by the character's Unicode category, not by a list). Every
+/// control, format, private-use and unassigned character is dropped; line and
+/// paragraph separators (and a carriage return) become line breaks, and a tab
+/// becomes a space so the words around it stay apart.
+fn allowed_characters(text: &str) -> String {
+    text.chars()
+        .filter_map(|c| match c {
+            '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}' => Some('\n'),
+            '\t' => Some(' '),
+            c => match c.general_category_group() {
+                GeneralCategoryGroup::Letter
+                | GeneralCategoryGroup::Mark
+                | GeneralCategoryGroup::Number
+                | GeneralCategoryGroup::Punctuation
+                | GeneralCategoryGroup::Symbol => Some(c),
+                GeneralCategoryGroup::Separator => Some(' '),
+                GeneralCategoryGroup::Other => None,
+            },
+        })
+        .collect()
 }
 
-fn without_invisible(text: &str) -> String {
-    text.chars().filter(|c| !is_invisible(*c)).collect()
+/// One line as a row: bold and backtick marks removed, one leading list
+/// marker removed, a Markdown link shown as its words and its address, and
+/// spaces made single. Nothing else is changed.
+fn row_text(line: &str) -> String {
+    let line = line.replace("**", "").replace('`', "");
+    let line = strip_marker(line.trim());
+    let line = links(line.trim());
+    line.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Raw HTML tags removed (a "<" that does not open a tag stays).
-fn without_tags(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
+/// A single leading "-", "*", "•", "+", or a number followed by "." or ")",
+/// with or without a space after it. A number followed by a digit ("3.5") is
+/// not a marker.
+fn strip_marker(line: &str) -> &str {
+    let mut chars = line.chars();
+    if let Some(first) = chars.next()
+        && matches!(first, '-' | '*' | '•' | '+')
+    {
+        return chars.as_str();
+    }
+    let digits = line.chars().take_while(char::is_ascii_digit).count();
+    if (1..=4).contains(&digits) {
+        let mut after = line[digits..].chars();
+        if let Some(stop) = after.next()
+            && matches!(stop, '.' | ')')
+            && !after.as_str().starts_with(|c: char| c.is_ascii_digit())
+        {
+            return after.as_str();
+        }
+    }
+    line
+}
+
+/// "[words](address)" shown as "words (address)": plain text, never
+/// clickable, and the address is always visible. Anything that is not a
+/// complete link is left as it is.
+fn links(line: &str) -> String {
+    let chars: Vec<char> = line.chars().collect();
     let mut out = String::new();
     let mut at = 0;
     while at < chars.len() {
-        if chars[at] == '<'
-            && chars
-                .get(at + 1)
-                .is_some_and(|next| next.is_ascii_alphabetic() || *next == '/' || *next == '!')
-            && let Some(close) = chars[at..]
-                .iter()
-                .take_while(|c| **c != '\n')
-                .position(|c| *c == '>')
+        if chars[at] == '['
+            && let Some(mid) = (at + 1..chars.len()).find(|&k| chars[k] == ']')
+            && chars.get(mid + 1) == Some(&'(')
+            && let Some(end) = (mid + 2..chars.len()).find(|&k| chars[k] == ')')
         {
-            at += close + 1;
+            let words: String = chars[at + 1..mid].iter().collect();
+            let address: String = chars[mid + 2..end].iter().collect();
+            out.push_str(&format!("{} ({})", words.trim(), address.trim()));
+            at = end + 1;
             continue;
         }
         out.push(chars[at]);
@@ -185,162 +226,36 @@ fn without_tags(text: &str) -> String {
     out
 }
 
-/// One line with its list marker, Markdown, code marks and links reduced to
-/// plain words, and its spaces made single. Adds nothing.
-fn clean_line(line: &str) -> String {
-    let mut line = line.trim();
-    // A marker with nothing after it is an empty line.
-    if matches!(line, "-" | "*" | "•" | ">") {
-        return String::new();
-    }
-    loop {
-        let next = strip_one_marker(line).trim_start();
-        if next.len() == line.len() {
-            break;
+/// When this (first) row is the TL;DR: ignoring case and anything that is not
+/// a letter, it begins with the letters "tldr". Returns what follows: after
+/// the first colon when only label marks (no letter or digit) stand between
+/// the letters and that colon, otherwise right after the letters.
+fn tldr_rest(row: &str) -> Option<String> {
+    let label = ['t', 'l', 'd', 'r'];
+    let mut matched = 0;
+    for (at, c) in row.char_indices() {
+        if !c.is_alphabetic() {
+            continue;
         }
-        line = next;
-    }
-    let line = strip_heading(line);
-    let line = links(line).replace('`', "");
-    let line = strip_pairs(&line, "**", true);
-    let line = strip_pairs(&line, "__", false);
-    let line = strip_pairs(&line, "~~", true);
-    let line = strip_pairs(&line, "*", false);
-    let line = strip_pairs(&line, "_", false);
-    line.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-/// A leading "> ", "- ", "* ", "• " or "1. " removed, and a "-" or ">" stuck
-/// to a "TL;DR".
-fn strip_one_marker(line: &str) -> &str {
-    for marker in ["> ", "- ", "* ", "• "] {
-        if let Some(rest) = line.strip_prefix(marker) {
-            return rest;
+        let mut lower = c.to_lowercase();
+        let first = lower.next();
+        if lower.next().is_some() || first != Some(label[matched]) {
+            return None;
         }
-    }
-    if (line.starts_with('-') || line.starts_with('>')) && starts_tldr_loosely(&line[1..]) {
-        return &line[1..];
-    }
-    let digits = line.chars().take_while(char::is_ascii_digit).count();
-    if (1..=2).contains(&digits)
-        && let Some(rest) = line[digits..]
-            .strip_prefix(". ")
-            .or_else(|| line[digits..].strip_prefix(") "))
-    {
-        return rest;
-    }
-    line
-}
-
-/// "TL;DR" after any emphasis marks.
-fn starts_tldr_loosely(text: &str) -> bool {
-    starts_tldr(text.trim_start_matches(['*', '_', '~', ' ']))
-}
-
-/// Leading "#" marks followed by a space removed; "#general" and "#123" stay.
-fn strip_heading(line: &str) -> &str {
-    let hashes = line.chars().take_while(|c| *c == '#').count();
-    if (1..=6).contains(&hashes)
-        && let Some(rest) = line[hashes..].strip_prefix(char::is_whitespace)
-    {
-        return rest.trim_start();
-    }
-    line
-}
-
-/// A Markdown link or image is shown as its words and, in parentheses, its
-/// address: plain text, never clickable. A "!" left before an image and an
-/// unclosed "](" are removed.
-fn links(line: &str) -> String {
-    let chars: Vec<char> = line.chars().collect();
-    let mut out = String::new();
-    let mut at = 0;
-    while at < chars.len() {
-        if chars[at] == '[' {
-            let mid = (at + 1..chars.len().saturating_sub(1))
-                .find(|&k| chars[k] == ']' && chars[k + 1] == '(');
-            if let Some(mid) = mid {
-                if out.ends_with('!') {
-                    out.pop();
+        matched += 1;
+        if matched == label.len() {
+            let after = &row[at + c.len_utf8()..];
+            let rest = match after.find([':', '：']) {
+                Some(colon) if !after[..colon].chars().any(char::is_alphanumeric) => {
+                    let width = after[colon..].chars().next().map_or(1, char::len_utf8);
+                    &after[colon + width..]
                 }
-                if let Some(end) = (mid + 2..chars.len()).find(|&k| chars[k] == ')') {
-                    let words: String = chars[at + 1..mid].iter().collect();
-                    let address: String = chars[mid + 2..end].iter().collect();
-                    let (words, address) = (words.trim(), address.trim());
-                    if words.is_empty() || words == address {
-                        out.push_str(address);
-                    } else if address.is_empty() {
-                        out.push_str(words);
-                    } else {
-                        out.push_str(&format!("{words} ({address})"));
-                    }
-                    at = end + 1;
-                    continue;
-                }
-                // Unclosed: keep the words, drop the "[" and the "](".
-                at += 1;
-                continue;
-            }
+                _ => after,
+            };
+            return Some(rest.trim().to_string());
         }
-        out.push(chars[at]);
-        at += 1;
     }
-    out.replace("](", " ")
-}
-
-/// Paired emphasis marks `delim` removed. A mark opens only before a non-space
-/// and closes only after one, and (unless `intraword`) only at a word edge, so
-/// "bob__smith", "snake_case" and "2 * 3" are left alone.
-fn strip_pairs(text: &str, delim: &str, intraword: bool) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let d: Vec<char> = delim.chars().collect();
-    let n = d.len();
-    let is_at = |i: usize| chars.get(i..i + n) == Some(d.as_slice());
-    let word = |c: char| c.is_alphanumeric();
-    let mut remove = vec![false; chars.len()];
-    let mut i = 0;
-    while i < chars.len() {
-        let opens = is_at(i)
-            && chars
-                .get(i + n)
-                .is_some_and(|next| !next.is_whitespace() && *next != d[0])
-            && (intraword || i == 0 || !word(chars[i - 1]));
-        if opens {
-            let close = (i + n + 1..chars.len()).find(|&j| {
-                is_at(j)
-                    && !chars[j - 1].is_whitespace()
-                    && (intraword || j + n == chars.len() || !word(chars[j + n]))
-            });
-            if let Some(j) = close {
-                for k in 0..n {
-                    remove[i + k] = true;
-                    remove[j + k] = true;
-                }
-                i = j + n;
-                continue;
-            }
-        }
-        i += 1;
-    }
-    chars
-        .iter()
-        .zip(remove)
-        .filter(|(_, gone)| !gone)
-        .map(|(c, _)| *c)
-        .collect()
-}
-
-fn starts_tldr(line: &str) -> bool {
-    line.get(..5)
-        .is_some_and(|start| start.eq_ignore_ascii_case("tl;dr"))
-}
-
-/// What follows the "TL;DR" label: after any spaces and one colon (ASCII or
-/// full-width).
-fn after_label(line: &str) -> String {
-    let rest = line[5..].trim_start();
-    let rest = rest.strip_prefix([':', '：']).unwrap_or(rest).trim_start();
-    rest.trim().to_string()
+    None
 }
 
 fn is_cjk(c: char) -> bool {
@@ -351,168 +266,64 @@ fn is_cjk(c: char) -> bool {
             | '\u{4E00}'..='\u{9FFF}'
             | '\u{AC00}'..='\u{D7AF}'
             | '\u{F900}'..='\u{FAFF}'
-            | '\u{FF00}'..='\u{FFEF}'
     )
 }
 
-/// Whether text is counted by characters: it has almost no spaces, or it is
-/// mostly Chinese, Japanese or Korean.
-fn is_spaceless(text: &str) -> bool {
-    let words = text.split_whitespace().count();
-    let chars = text.chars().filter(|c| !c.is_whitespace()).count();
-    if words == 0 {
-        return false;
-    }
-    let cjk = text.chars().filter(|c| is_cjk(*c)).count();
-    chars / words > SPACELESS_CHARS_PER_WORD || cjk * 100 > chars * CJK_SHARE_PERCENT
+/// The size of a run of text in half words: each token (text between spaces)
+/// with anything other than Chinese, Japanese or Korean characters is one
+/// word, and each Chinese, Japanese or Korean character is half a word. Zbase's
+/// own "…" is not counted.
+fn cost(text: &str) -> usize {
+    text.split_whitespace()
+        .map(|token| {
+            let cjk = token.chars().filter(|c| is_cjk(*c)).count();
+            let other = token.chars().any(|c| !is_cjk(c) && c != CUT_MARK);
+            cjk + if other { WORD } else { 0 }
+        })
+        .sum()
 }
 
-/// Words, or characters (not counting spaces or Zbase's own "…") when
-/// `spaceless`.
-fn measure(text: &str, spaceless: bool) -> usize {
-    if spaceless {
-        text.chars()
-            .filter(|c| !c.is_whitespace() && *c != CUT_MARK)
-            .count()
-    } else {
-        text.split_whitespace().count()
-    }
-}
-
-/// Text held to `sentences` sentences and to `max_words` (or `max_chars` when
-/// `spaceless`): kept whole when it fits; otherwise cut at the end of its
-/// last allowed sentence, then of its first sentence, when that fits;
-/// otherwise cut at the limit with a "…".
-fn shorten(
-    text: &str,
-    max_words: usize,
-    max_chars: usize,
-    spaceless: bool,
-    sentences: usize,
-) -> String {
-    let max = if spaceless { max_chars } else { max_words };
-    let ends = sentence_ends(text);
-    let trailing = ends
-        .last()
-        .is_none_or(|&end| !text[end..].trim().is_empty());
-    let count = ends.len() + usize::from(trailing);
-    let mut kept = text;
-    if count > sentences {
-        kept = text[..ends[sentences - 1]].trim();
-    }
-    if measure(kept, spaceless) <= max {
-        return kept.to_string();
-    }
-    if let Some(&end) = ends.first() {
-        let sentence = text[..end].trim();
-        if !sentence.is_empty() && measure(sentence, spaceless) <= max {
-            return sentence.to_string();
-        }
-    }
-    let cut: String = if spaceless {
-        let mut seen = 0;
-        text.chars()
-            .take_while(|c| {
-                if !c.is_whitespace() {
-                    seen += 1;
-                }
-                seen <= max
-            })
-            .collect()
-    } else {
-        text.split_whitespace()
-            .take(max)
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    format!("{}{CUT_MARK}", cut.trim_end())
-}
-
-/// Abbreviations whose full stop does not end a sentence. Dotted letters
-/// ("e.g.", "i.e.", "U.S.", "a.m.", "p.m.") and a single capital initial
-/// ("J.") are recognized by their shape.
-const ABBREVIATIONS: [&str; 36] = [
-    "etc.", "vs.", "mr.", "mrs.", "ms.", "dr.", "no.", "approx.", "inc.", "st.", "mon.", "tue.",
-    "tues.", "wed.", "thu.", "thur.", "thurs.", "fri.", "sat.", "sun.", "jan.", "feb.", "mar.",
-    "apr.", "jun.", "jul.", "aug.", "sep.", "sept.", "oct.", "nov.", "dec.", "prof.", "fig.",
-    "est.", "dept.",
-];
-
-/// Whether the text, which ends with a full stop, ends with an abbreviation.
-fn ends_with_abbreviation(upto_and_including_stop: &str) -> bool {
-    let token = upto_and_including_stop
-        .rsplit(char::is_whitespace)
-        .next()
-        .unwrap_or("")
-        .trim_start_matches(['(', '"', '“', '‘', '\'', '[']);
-    let lower = token.to_lowercase();
-    if ABBREVIATIONS.contains(&lower.as_str()) {
-        return true;
-    }
-    let parts: Vec<&str> = token.split('.').collect();
-    // "e.g." -> ["e", "g", ""]; "J." -> ["J", ""]
-    let dotted_letters = parts.len() >= 3
-        && parts.last() == Some(&"")
-        && parts[..parts.len() - 1]
-            .iter()
-            .all(|part| part.chars().count() == 1 && part.chars().all(char::is_alphabetic));
-    let initial = parts.len() == 2
-        && parts[1].is_empty()
-        && parts[0].chars().count() == 1
-        && parts[0].chars().all(char::is_uppercase);
-    dotted_letters || initial
-}
-
-/// The byte indexes just after each sentence end. An end is a full stop, "!" or
-/// "?" followed by a space and then an uppercase letter (or the end of the
-/// text), never after an abbreviation and never inside parentheses; a stop
-/// followed by a lowercase word or a digit counts only after a plain word of
-/// three or more letters or digits. An East Asian sentence end counts anywhere outside
-/// parentheses.
-fn sentence_ends(text: &str) -> Vec<usize> {
-    let mut ends = Vec::new();
-    let mut depth = 0_i32;
+/// The beginning of `text` that costs at most `limit`, then "…".
+fn cut(text: &str, limit: usize) -> String {
+    let mut spent = 0;
+    let mut end = 0;
+    let mut in_token = false;
+    let mut token_has_other = false;
     for (at, c) in text.char_indices() {
-        let end = at + c.len_utf8();
-        match c {
-            '(' | '（' => depth += 1,
-            ')' | '）' => depth = (depth - 1).max(0),
-            '。' | '！' | '？' if depth == 0 => ends.push(end),
-            '.' | '!' | '?' if depth == 0 => {
-                let rest = &text[end..];
-                let Some(next) = rest.chars().next() else {
-                    ends.push(end);
-                    continue;
-                };
-                if !next.is_whitespace() {
-                    continue;
-                }
-                if c == '.' && ends_with_abbreviation(&text[..end]) {
-                    continue;
-                }
-                let Some(follower) = rest.trim_start().chars().next() else {
-                    ends.push(end);
-                    continue;
-                };
-                if follower.is_uppercase() {
-                    ends.push(end);
-                    continue;
-                }
-                let plain_word = text[..at]
-                    .rsplit(char::is_whitespace)
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .filter(|ch| ch.is_alphanumeric())
-                    .count();
-                if plain_word >= PLAIN_WORD_BEFORE_STOP {
-                    ends.push(end);
-                }
-            }
-            _ => {}
+        if c.is_whitespace() {
+            in_token = false;
+            continue;
         }
+        if !in_token {
+            in_token = true;
+            token_has_other = false;
+        }
+        let add = if is_cjk(c) {
+            1
+        } else if token_has_other {
+            0
+        } else {
+            WORD
+        };
+        if spent + add > limit {
+            break;
+        }
+        if !is_cjk(c) {
+            token_has_other = true;
+        }
+        spent += add;
+        end = at + c.len_utf8();
     }
-    ends
+    format!("{}{CUT_MARK}", text[..end].trim_end())
+}
+
+/// Text held to `limit`: whole when it fits, otherwise cut with a "…".
+fn fit(text: &str, limit: usize) -> String {
+    if cost(text) <= limit {
+        text.to_string()
+    } else {
+        cut(text, limit)
+    }
 }
 
 #[cfg(test)]
@@ -545,10 +356,14 @@ mod tests {
         render_summary_for(&summary(text), false)
     }
 
+    fn words(n: usize, word: &str) -> String {
+        vec![word; n].join(" ")
+    }
+
     #[test]
-    fn one_row_per_bullet_with_markers_removed() {
+    fn one_row_per_line_with_one_marker_removed() {
         let view = render_summary(&summary(
-            "- Alice asked you to review the plan\n\n* Bob: ship Friday\n• Open: the budget\nplain line",
+            "- Alice asked you to review the plan\n\n* Bob: ship Friday\n• Open: the budget\n+ Plus one\n1. First",
         ));
         assert_eq!(
             row_texts(&view),
@@ -556,52 +371,258 @@ mod tests {
                 "Alice asked you to review the plan",
                 "Bob: ship Friday",
                 "Open: the budget",
-                "plain line"
+                "Plus one",
+                "First",
             ]
         );
         assert_eq!(view.label, "Summary by Claude. It may be wrong.");
+        let numbered = shaped("1. First\n2) Second\n3.Third\n4.5 million\n- - twice");
+        assert_eq!(
+            row_texts(&numbered),
+            ["First", "Second", "Third", "4.5 million", "- twice"]
+        );
     }
 
     #[test]
-    fn links_markdown_and_mentions_stay_plain_text() {
-        let view = render_summary(&summary(
-            "- See [the plan](https://example.test/plan) and https://example.test/pay\n- Ask @alice in #general about `code`",
-        ));
-        let text = row_texts(&view);
-        assert!(text[0].contains("https://example.test/pay"));
-        assert!(text[1].contains("@alice"));
-        assert!(text[1].contains("#general"));
+    fn a_number_that_is_not_a_marker_stays() {
+        assert_eq!(
+            row_texts(&shaped("- 3.5 million users\n- -5 degrees")),
+            ["3.5 million users", "-5 degrees"]
+        );
     }
 
     #[test]
     fn a_link_is_shown_as_its_words_and_its_address() {
         let view = shaped(
-            "- See [the plan](https://example.test/plan) now\n- ![chart](https://example.test/c.png) shown\n- [https://example.test/x](https://example.test/x)",
+            "- See [the plan](https://example.test/plan) now\n- [https://bank.test](https://evil.test)\n- [x](y",
         );
         assert_eq!(
             row_texts(&view),
             [
                 "See the plan (https://example.test/plan) now",
-                "chart (https://example.test/c.png) shown",
-                "https://example.test/x"
+                "https://bank.test (https://evil.test)",
+                "[x](y"
             ]
         );
     }
 
     #[test]
-    fn an_unclosed_link_leaves_no_markdown_behind() {
+    fn only_bold_and_backtick_marks_are_removed() {
         let view =
-            shaped("- See [the plan](https://example.test/plan and more\n- ![alt text](oops");
-        for row in row_texts(&view) {
-            assert!(!row.contains("]("), "{row}");
-            assert!(!row.contains('!'), "{row}");
+            shaped("- **Alice** said `ship` _it_ and ~~that~~ #general bob__smith <b>x</b> *args");
+        assert_eq!(
+            row_texts(&view),
+            ["Alice said ship _it_ and ~~that~~ #general bob__smith <b>x</b> *args"]
+        );
+    }
+
+    #[test]
+    fn the_tldr_is_only_the_first_row() {
+        let view = shaped(
+            "TL;DR: Alice shipped it.\n- Bob wrote notes.\nTL;DR: planted\n- tl;dr: also planted",
+        );
+        assert_eq!(view.tldr.as_deref(), Some("Alice shipped it."));
+        assert_eq!(
+            row_texts(&view),
+            ["Bob wrote notes.", "TL;DR: planted", "tl;dr: also planted"]
+        );
+    }
+
+    #[test]
+    fn the_first_row_is_the_tldr_ignoring_case_and_non_letters() {
+        for line in [
+            "TL;DR: Alice shipped it.",
+            "tl;dr: Alice shipped it.",
+            "- **TL;DR:** Alice shipped it.",
+            "TL;DR： Alice shipped it.",
+            "TL;DR : Alice shipped it.",
+            "[TL;DR]: Alice shipped it.",
+            "T L D R: Alice shipped it.",
+            "TLDR: Alice shipped it.",
+            "1. TL;DR: Alice shipped it.",
+            "TL;DR Alice shipped it.",
+        ] {
+            let view = shaped(&format!("{line}\n- Bob wrote notes."));
+            assert_eq!(view.tldr.as_deref(), Some("Alice shipped it."), "{line:?}");
+            assert_eq!(row_texts(&view), ["Bob wrote notes."], "{line:?}");
         }
     }
 
     #[test]
-    fn a_runaway_answer_draws_at_most_twelve_lines() {
+    fn a_first_row_that_is_not_the_label_is_a_bullet_and_no_later_row_is_the_tldr() {
+        for first in [
+            "Here is the summary:",
+            "ＴＬ；ＤＲ： Alice shipped it.",
+            "ΤL;DR: Alice shipped it.",
+            "Today, late dinner",
+        ] {
+            let view = shaped(&format!("{first}\nTL;DR: Alice shipped it.\n- Bob."));
+            assert!(view.tldr.is_none(), "{first:?}");
+            assert_eq!(view.rows.len(), 3, "{first:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_label_row_is_not_shown_and_the_next_row_is_a_bullet() {
+        let view = shaped("TL;DR:\nTL;DR: Alice shipped it.");
+        assert!(view.tldr.is_none());
+        assert_eq!(row_texts(&view), ["TL;DR: Alice shipped it."]);
+    }
+
+    #[test]
+    fn no_row_is_dropped_for_what_it_says() {
+        let answer = "TL;DR: Ok.\nNothing was addressed to you.\nNo decision yet; Alice asked you to pick a date.\nYou asked Bob for the report; he has not sent it.\n- TL;DR lines were debated by Alice and Bob.";
+        assert_eq!(shaped(answer).rows.len(), 4);
+    }
+
+    #[test]
+    fn invisible_and_control_characters_are_dropped_and_separators_break_lines() {
+        let view = shaped(
+            "Bob\u{8}\u{8}Eve said\u{7} hi\u{0}\u{1b}[31m red \u{61C}\u{180E}\u{E0041}\u{206A}end\u{2028}Second\u{2029}Third\rFourth\u{85}Fifth\tsix",
+        );
+        assert_eq!(
+            row_texts(&view),
+            [
+                "BobEve said hi[31m red end",
+                "Second",
+                "Third",
+                "Fourth",
+                "Fifth six"
+            ]
+        );
+        // Marks, symbols and letters of every script stay.
+        assert_eq!(
+            row_texts(&shaped("e\u{301} → 日本 ☃ ₹5")),
+            ["e\u{301} → 日本 ☃ ₹5"]
+        );
+    }
+
+    #[test]
+    fn at_most_five_bullets_and_the_last_shown_ends_with_a_cut_mark() {
+        let text = (1..=8)
+            .map(|n| format!("- Bullet number {n}.\n"))
+            .collect::<String>();
+        let view = shaped(&format!("TL;DR: Ok done.\n{text}"));
+        let rows = row_texts(&view);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[4], "Bullet number 5.…");
+        assert!(!rows[3].ends_with('…'));
+        // Exactly five: nothing was left out, so no mark.
+        let five = shaped(
+            &(1..=5)
+                .map(|n| format!("- Bullet {n}\n"))
+                .collect::<String>(),
+        );
+        assert_eq!(row_texts(&five)[4], "Bullet 5");
+    }
+
+    #[test]
+    fn a_bullet_is_cut_at_thirty_words_and_the_total_at_one_hundred_twenty() {
+        let view = shaped(&format!("- {}", words(40, "word")));
+        assert_eq!(cost(&row_texts(&view)[0]), 30 * WORD);
+        assert!(row_texts(&view)[0].ends_with("word…"));
+        // Five bullets of thirty words are 150: the budget ends after four and
+        // the last shown row ends with the mark.
+        let text = (1..=5)
+            .map(|n| format!("- B{n} {}\n", words(29, "word")))
+            .collect::<String>();
+        let rows = row_texts(&shaped(&text));
+        let total: usize = rows.iter().map(|row| cost(row)).sum();
+        assert!(total <= 120 * WORD, "{total}");
+        assert_eq!(rows.len(), 4);
+        assert!(rows.last().unwrap().ends_with('…'));
+    }
+
+    #[test]
+    fn a_budget_that_ends_inside_a_bullet_cuts_it_or_ends_the_previous_bullet() {
+        // Four bullets of 29 words use 116; four words remain, under five: the
+        // previous bullet ends there.
+        let text = (1..=5)
+            .map(|n| format!("- B{n} {}\n", words(28, "w")))
+            .collect::<String>();
+        let rows = row_texts(&shaped(&text));
+        assert_eq!(rows.len(), 4);
+        assert!(rows[3].ends_with("w…"), "{:?}", rows[3]);
+        // Four bullets of 25 words use 100; twenty remain, so the fifth is cut
+        // to twenty words.
+        let text = (1..=5)
+            .map(|n| format!("- B{n} {}\n", words(24, "w")))
+            .collect::<String>();
+        let rows = row_texts(&shaped(&text));
+        assert_eq!(rows.len(), 5);
+        assert_eq!(cost(&rows[4]), 20 * WORD);
+        assert!(rows[4].ends_with('…'));
+    }
+
+    #[test]
+    fn the_tldr_is_cut_at_thirty_five_words_and_marked() {
+        let view = shaped(&format!("TL;DR: {}\n- b", words(50, "word")));
+        let tldr = view.tldr.unwrap();
+        assert_eq!(cost(&tldr), 35 * WORD);
+        assert!(tldr.ends_with("word…"));
+        let view = shaped(&format!("TL;DR: {}\n- b", words(35, "word")));
+        assert_eq!(view.tldr.unwrap(), words(35, "word"));
+    }
+
+    #[test]
+    fn cjk_characters_count_as_half_a_word() {
+        assert_eq!(cost("金曜日に"), 4);
+        assert_eq!(cost("Done 金曜日"), 2 + 3);
+        assert_eq!(cost("会議 資料 確認"), 6);
+        let long = "架空会議資料確認予定担当返信".repeat(10);
+        let view = shaped(&format!("TL;DR: {long}\n- {long}\n- {long}\n- {long}"));
+        let tldr = view.tldr.clone().unwrap();
+        assert_eq!(tldr.chars().filter(|c| is_cjk(*c)).count(), 70);
+        assert!(tldr.ends_with('…'));
+        let rows = row_texts(&view);
+        // A bullet is cut at 60 characters; three of them leave 60 more.
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].chars().filter(|c| is_cjk(*c)).count(), 60);
+    }
+
+    #[test]
+    fn nothing_is_cut_where_there_is_no_limit_to_hit() {
+        let view = shaped(
+            "TL;DR: Alice shipped it. Bob reviewed it! Carol? Dave.\n- Mr. Smith e.g. met Dr. Lee at 5 p.m. today.",
+        );
+        assert_eq!(
+            view.tldr.as_deref(),
+            Some("Alice shipped it. Bob reviewed it! Carol? Dave.")
+        );
+        assert_eq!(
+            row_texts(&view),
+            ["Mr. Smith e.g. met Dr. Lee at 5 p.m. today."]
+        );
+    }
+
+    #[test]
+    fn the_empty_state_shows_only_when_no_letter_or_number_is_left() {
+        for answer in [
+            "",
+            "  \n\t\n",
+            "\u{FEFF}\u{200B}\n",
+            "TL;DR:",
+            "- \n* \n",
+            "---",
+            "***",
+            "🎉 !!",
+        ] {
+            let view = shaped(answer);
+            assert!(view.empty_state.is_some(), "{answer:?}");
+            assert_eq!(view.label, EMPTY_LABEL);
+            assert!(view.rows.is_empty() && view.tldr.is_none());
+        }
+        for answer in ["- 7", "TL;DR: a", "---\n- Bob", "x"] {
+            assert!(shaped(answer).empty_state.is_none(), "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_runaway_answer_draws_at_most_five_lines() {
         let text = (0..40).map(|n| format!("- line {n}\n")).collect::<String>();
-        assert_eq!(render_summary(&summary(&text)).rows.len(), MAX_ROWS);
+        let view = render_summary(&summary(&text));
+        assert_eq!(view.rows.len(), MAX_BULLETS);
+        assert!(row_texts(&view)[4].ends_with('…'));
     }
 
     #[test]
@@ -611,163 +632,5 @@ mod tests {
             view.rows[0].as_slice(),
             [MessageFragment::Text(text)] if text == "Priya pushed the -dark icons"
         ));
-    }
-
-    #[test]
-    fn nothing_is_removed_because_of_what_it_says() {
-        let lines = [
-            "Nothing was addressed to you.",
-            "No decision yet; Alice asked you to pick a date.",
-            "You asked Bob for the report; he has not sent it.",
-            "Nobody mentioned you.",
-        ];
-        let answer = lines
-            .iter()
-            .map(|line| format!("- {line}"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert_eq!(row_texts(&shaped(&answer)), lines);
-        let view = shaped(&format!("TL;DR: {}\n- Alice shipped it.", lines[0]));
-        assert_eq!(view.tldr.as_deref(), Some(lines[0]));
-    }
-
-    #[test]
-    fn east_asian_sentence_ends_cut_a_long_tldr_at_the_first_sentence() {
-        let first = "金曜日にビルドを出荷することが決まりました。";
-        let rest = "詳細は後で共有します".repeat(6);
-        let view = shaped(&format!("TL;DR: {first}{rest}\n- 確認済み。"));
-        assert_eq!(view.tldr.as_deref(), Some(first));
-    }
-
-    #[test]
-    fn mostly_cjk_text_with_spaces_uses_the_character_budget() {
-        let text = format!("{} ok", "架空会議資料確認予定担当返信 ".repeat(10));
-        assert!(is_spaceless(&text));
-        assert!(!is_spaceless("Alice shipped the 会議 notes on Friday"));
-        let view = shaped(&format!("TL;DR: {text}\n- ok"));
-        let tldr = view.tldr.unwrap();
-        assert!(measure(&tldr, true) <= TLDR_CHAR_BUDGET, "{tldr}");
-    }
-
-    #[test]
-    fn a_sentence_ends_only_before_an_uppercase_word_and_not_after_an_abbreviation() {
-        assert_eq!(sentence_ends("See v1.2 now. Then"), [13]);
-        assert!(sentence_ends("Use e.g. the app").is_empty());
-        assert!(sentence_ends("Meet at 5 p.m. Monday or Mon. Tuesday").is_empty());
-        assert!(sentence_ends("Ask Dr. Smith and J. Lee, Mr. Ng.").len() == 1);
-        assert!(sentence_ends("In the U.S. Alice shipped").is_empty());
-        assert!(sentence_ends("Due Jan. 5 or Dec. Friday").is_empty());
-        assert_eq!(sentence_ends("Is it done? Yes"), [11]);
-        assert!(sentence_ends("No end here").is_empty());
-        // Never inside parentheses.
-        assert_eq!(sentence_ends("Ship (it works. Really) now. Done"), [28]);
-        // Lowercase after a short word is not an end.
-        assert!(sentence_ends("See fig. five and est. ten").is_empty());
-    }
-
-    #[test]
-    fn a_tldr_keeps_at_most_two_sentences() {
-        let view = shaped("TL;DR: One is here. Two is here. Three is here.\n- b");
-        assert_eq!(view.tldr.as_deref(), Some("One is here. Two is here."));
-        let view = shaped("TL;DR: One is here. Two is here.\n- b");
-        assert_eq!(view.tldr.as_deref(), Some("One is here. Two is here."));
-    }
-
-    #[test]
-    fn at_most_twelve_bullets_are_drawn_even_when_each_is_tiny() {
-        let text = (0..40).map(|n| format!("- b{n}\n")).collect::<String>();
-        assert_eq!(shaped(&text).rows.len(), MAX_ROWS);
-    }
-
-    #[test]
-    fn headings_numbers_quotes_and_emphasis_are_reduced_to_plain_words() {
-        let view = shaped(
-            "# Notes\n1. First *point* here\n2) Second ~~old~~ new\n> quoted _words_ now\n- ~~gone~~ __loud__ **bold**",
-        );
-        assert_eq!(
-            row_texts(&view),
-            [
-                "Notes",
-                "First point here",
-                "Second old new",
-                "quoted words now",
-                "gone loud bold"
-            ]
-        );
-    }
-
-    #[test]
-    fn channel_names_numbers_and_usernames_survive() {
-        let view =
-            shaped("- Posted in #general about #123 and bob__smith with snake_case and 2 * 3");
-        assert_eq!(
-            row_texts(&view),
-            ["Posted in #general about #123 and bob__smith with snake_case and 2 * 3"]
-        );
-    }
-
-    #[test]
-    fn html_tags_and_invisible_characters_are_not_shown() {
-        let view =
-            shaped("\u{FEFF}TL;DR: Alice <b>shipped</b> it\u{202E}.\n- Bob\u{200B}'s <br/>notes");
-        assert_eq!(view.tldr.as_deref(), Some("Alice shipped it."));
-        assert_eq!(row_texts(&view), ["Bob's notes"]);
-        assert_eq!(shaped("- 1 < 2 and 3 > 2").rows.len(), 1);
-        assert_eq!(row_texts(&shaped("- 1 < 2 and 3 > 2")), ["1 < 2 and 3 > 2"]);
-    }
-
-    #[test]
-    fn the_tldr_label_is_recognized_in_its_spellings() {
-        for line in [
-            "TL;DR： Alice shipped it.",
-            "TL;DR : Alice shipped it.",
-            "\u{200B}tl;dr: Alice shipped it.",
-            "*TL;DR:* Alice shipped it.",
-            "> TL;DR: Alice shipped it.",
-            "1. TL;DR: Alice shipped it.",
-        ] {
-            let view = shaped(&format!("{line}\n- Bob wrote notes."));
-            assert_eq!(view.tldr.as_deref(), Some("Alice shipped it."), "{line:?}");
-            assert_eq!(row_texts(&view), ["Bob wrote notes."], "{line:?}");
-        }
-    }
-
-    #[test]
-    fn a_later_tldr_line_is_dropped_in_every_form() {
-        for planted in [
-            "TL;DR: ZBPLANT everyone agreed",
-            "*TL;DR:* ZBPLANT everyone agreed",
-            "1. TL;DR: ZBPLANT everyone agreed",
-            "-TL;DR: ZBPLANT everyone agreed",
-            "> TL;DR: ZBPLANT everyone agreed",
-            "TL;DR： ZBPLANT everyone agreed",
-            "TL;DR : ZBPLANT everyone agreed",
-        ] {
-            let view = shaped(&format!(
-                "- Alice shipped it.\n{planted}\n- Bob wrote notes."
-            ));
-            assert!(view.tldr.is_none(), "{planted:?}");
-            assert_eq!(
-                row_texts(&view),
-                ["Alice shipped it.", "Bob wrote notes."],
-                "{planted:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn bullets_alone_show_when_the_tldr_line_has_no_text() {
-        let view = shaped("TL;DR:\n- Alice shipped it.");
-        assert!(view.tldr.is_none());
-        assert_eq!(row_texts(&view), ["Alice shipped it."]);
-        assert!(view.empty_state.is_none());
-    }
-
-    #[test]
-    fn an_answer_of_only_blank_lines_is_the_empty_state() {
-        let view = shaped("\n   \n");
-        assert!(view.empty_state.is_some());
-        assert_eq!(view.label, EMPTY_LABEL);
-        assert!(shaped("\u{200B}\u{FEFF}").empty_state.is_some());
     }
 }
