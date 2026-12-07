@@ -34,16 +34,26 @@ const POLL: Duration = Duration::from_millis(50);
 const EXIT_GRACE: Duration = Duration::from_millis(500);
 
 /// How long, after the program is ended, to wait for its last output.
-const READER_WAIT: Duration = Duration::from_secs(2);
+pub const READER_WAIT: Duration = Duration::from_secs(2);
 
-/// Every program group Zbase has started and not yet ended: the process id of
-/// the group's leader (which is also the group's id) and the run folder it
-/// works in. An entry is removed in the same step in which its leader is
-/// reaped, so a group is only ever ended while Zbase still holds the leader
+/// How long to wait for an ended program to be reaped.
+const REAP_WAIT: Duration = Duration::from_secs(2);
+
+/// Every program Zbase has started and not yet reaped. The register owns the
+/// child itself, so a run can be ended the same way on every platform: the
+/// group (Mac and Linux) and the program are signalled, never waited for under
+/// the lock. An entry leaves the register in the same step in which its leader
+/// is reaped, so a program is only ever signalled while Zbase still holds it
 /// and its id cannot have been given to anything else.
 struct Registered {
     pid: u32,
     folder: PathBuf,
+    child: Child,
+    /// Set when Zbase ended it (turning off, sign-out, quit): the run reports
+    /// "cancelled", never a failure to explain.
+    ended_by_zbase: bool,
+    /// Its run stopped waiting for it to be reaped: the next start reaps it.
+    abandoned: bool,
 }
 
 struct Register {
@@ -63,18 +73,29 @@ fn register() -> MutexGuard<'static, Register> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Ends every program group that is running, on the calling thread, and then
-/// empties the folder each worked in.
+/// Ends every program that is running: signals each (and its group), marks it
+/// as ended by Zbase and empties its folder. Never waits for anything to
+/// exit, so it is safe on the window's thread.
 pub fn end_all_runs() {
-    let mut register = register();
-    end_groups(&mut register, None);
+    // Tests of the window run beside tests that run real programs in the same
+    // process, so in a test build the app-wide call does nothing; tests end
+    // their own runs through `end_runs_under`, which shares `end_groups`.
+    #[cfg(not(test))]
+    {
+        let mut register = register();
+        end_groups(&mut register, None);
+    }
 }
 
 /// The same for the app closing: nothing is started afterward either.
 pub fn end_all_runs_for_quit() {
-    let mut register = register();
-    register.closing = true;
-    end_groups(&mut register, None);
+    // As above: a test build never closes the whole process's register.
+    #[cfg(not(test))]
+    {
+        let mut register = register();
+        register.closing = true;
+        end_groups(&mut register, None);
+    }
 }
 
 /// The same, only for runs working under `base`: lets a test end its own runs
@@ -85,14 +106,87 @@ pub fn end_runs_under(base: &Path) {
     end_groups(&mut register, Some(base));
 }
 
+/// How many programs are registered (not yet reaped), for tests.
+#[cfg(test)]
+pub fn registered_under(base: &Path) -> usize {
+    register()
+        .groups
+        .iter()
+        .filter(|group| group.folder.starts_with(base))
+        .count()
+}
+
 fn end_groups(register: &mut Register, only_under: Option<&Path>) {
-    let (ended, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut register.groups)
-        .into_iter()
-        .partition(|group| only_under.is_none_or(|base| group.folder.starts_with(base)));
-    register.groups = kept;
-    for group in ended {
-        kill_process_group(group.pid);
-        empty_run_folder(&group.folder);
+    for group in &mut register.groups {
+        if only_under.is_none_or(|base| group.folder.starts_with(base)) {
+            group.ended_by_zbase = true;
+            signal_end(group.pid, &mut group.child);
+            empty_run_folder(&group.folder);
+        }
+    }
+}
+
+/// Signals the program and, on Mac and Linux, its whole group. Only called
+/// with the register lock held, on a program that has not been reaped.
+fn signal_end(pid: u32, child: &mut Child) {
+    kill_process_group(pid);
+    let _ = child.kill();
+}
+
+/// What a look at a registered program found.
+enum Polled {
+    Running,
+    /// Reaped (and removed): its exit code and whether Zbase ended it.
+    Exited(Option<i32>, bool),
+    /// Could not be asked (and removed, the program signalled on its own
+    /// only, never by group).
+    Failed,
+}
+
+fn poll(pid: u32) -> Polled {
+    let mut register = register();
+    let Some(at) = register.groups.iter().position(|group| group.pid == pid) else {
+        return Polled::Failed;
+    };
+    match register.groups[at].child.try_wait() {
+        Ok(Some(status)) => {
+            let group = register.groups.remove(at);
+            Polled::Exited(status.code(), group.ended_by_zbase)
+        }
+        Ok(None) => Polled::Running,
+        Err(_) => {
+            let mut group = register.groups.remove(at);
+            let _ = group.child.kill();
+            Polled::Failed
+        }
+    }
+}
+
+/// Ends this run's own program (time limit, cancel, too much output): signals
+/// under the lock, then waits outside it, for a short time only, for it to be
+/// reaped.
+fn end_own(pid: u32) {
+    {
+        let mut register = register();
+        if let Some(group) = register.groups.iter_mut().find(|group| group.pid == pid) {
+            signal_end(pid, &mut group.child);
+        } else {
+            return;
+        }
+    }
+    let give_up = Instant::now() + REAP_WAIT;
+    loop {
+        match poll(pid) {
+            Polled::Running if Instant::now() < give_up => thread::sleep(Duration::from_millis(10)),
+            Polled::Running => {
+                // Too slow: left for the next start to reap.
+                if let Some(group) = register().groups.iter_mut().find(|g| g.pid == pid) {
+                    group.abandoned = true;
+                }
+                return;
+            }
+            _ => return,
+        }
     }
 }
 
@@ -180,23 +274,32 @@ impl ProcessRunner for SystemRunner {
             command.creation_flags(0x0800_0000);
         }
         // Registered before anything else can end it, and refused if the app
-        // is already closing.
-        let mut child = {
+        // is already closing. Programs that have exited unnoticed are reaped.
+        let (pid, stdin, stdout) = {
             let mut register = register();
             if register.closing {
                 return Err(RunError::Cancelled);
             }
-            let child = command.spawn().map_err(|_| RunError::CouldNotStart)?;
+            register
+                .groups
+                .retain_mut(|group| !group.abandoned || matches!(group.child.try_wait(), Ok(None)));
+            let mut child = command.spawn().map_err(|_| RunError::CouldNotStart)?;
+            let pid = child.id();
+            let stdin = child.stdin.take();
+            let stdout = child.stdout.take();
             register.groups.push(Registered {
-                pid: child.id(),
+                pid,
                 folder: request.cwd.clone(),
+                child,
+                ended_by_zbase: false,
+                abandoned: false,
             });
-            child
+            (pid, stdin, stdout)
         };
 
         // The input is written on its own thread so a program that does not
         // read cannot hold this one up; a closed pipe is not an error here.
-        if let Some(mut stdin) = child.stdin.take() {
+        if let Some(mut stdin) = stdin {
             let input = request.stdin;
             thread::spawn(move || {
                 let _ = stdin.write_all(&input);
@@ -205,7 +308,7 @@ impl ProcessRunner for SystemRunner {
 
         let overflow = Arc::new(AtomicBool::new(false));
         let (output_tx, output_rx) = mpsc::channel::<Vec<u8>>();
-        if let Some(mut stdout) = child.stdout.take() {
+        if let Some(mut stdout) = stdout {
             let overflow = overflow.clone();
             thread::spawn(move || {
                 let mut collected: Vec<u8> = Vec::new();
@@ -227,12 +330,12 @@ impl ProcessRunner for SystemRunner {
         } else {
             let _ = output_tx.send(Vec::new());
         }
-        let pid = child.id();
-
         let started = Instant::now();
         let mut exit_code: Option<Option<i32>> = None;
         let mut exited_at: Option<Instant> = None;
         let mut stdout: Option<Vec<u8>> = None;
+        // Whether the program is still registered (not yet reaped).
+        let mut registered = true;
         let failure = loop {
             if cancel.load(Ordering::SeqCst) {
                 break Some(RunError::Cancelled);
@@ -241,17 +344,18 @@ impl ProcessRunner for SystemRunner {
                 break Some(RunError::TooMuchOutput);
             }
             if exit_code.is_none() {
-                // Reaping and leaving the register happen in one step.
-                let mut register = register();
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        register.groups.retain(|group| group.pid != pid);
-                        exit_code = Some(status.code());
+                match poll(pid) {
+                    Polled::Running => {}
+                    Polled::Exited(code, ended_by_zbase) => {
+                        registered = false;
+                        if ended_by_zbase {
+                            break Some(RunError::Cancelled);
+                        }
+                        exit_code = Some(code);
                         exited_at = Some(Instant::now());
                     }
-                    Ok(None) => {}
-                    Err(_) => {
-                        drop(register);
+                    Polled::Failed => {
+                        registered = false;
                         break Some(RunError::CouldNotStart);
                     }
                 }
@@ -280,11 +384,10 @@ impl ProcessRunner for SystemRunner {
         };
 
         // A program still running is ended with everything in its group while
-        // Zbase still holds it. After a normal exit the group is not touched:
-        // its id may belong to something else by now.
-        if exit_code.is_none() {
-            end_registered_group(&mut child);
-            exit_code = Some(None);
+        // Zbase still holds it. After a normal exit nothing is signalled: its
+        // id may belong to something else by now.
+        if registered {
+            end_own(pid);
         }
         if let Some(error) = failure {
             return Err(error);
@@ -303,18 +406,6 @@ impl ProcessRunner for SystemRunner {
             stdout,
         })
     }
-}
-
-/// Ends the program and, on Mac and Linux, every process in its group, then
-/// reaps it. The register lock is held from the signal to the reaping, so the
-/// leader's id cannot be reused in between.
-fn end_registered_group(child: &mut Child) {
-    let pid = child.id();
-    let mut register = register();
-    kill_process_group(pid);
-    let _ = child.kill();
-    let _ = child.wait();
-    register.groups.retain(|group| group.pid != pid);
 }
 
 /// Ends every process left in the group the run created (Mac and Linux).
@@ -354,9 +445,15 @@ fn prepare_named_folder(base: &Path, name: &str) -> io::Result<PathBuf> {
         }
         Err(_) => {}
     }
-    if !dir.is_dir() {
+    if fs::symlink_metadata(&dir).is_err() {
         fs::create_dir_all(base)?;
         create_private_dir(&dir)?;
+    }
+    // Whatever stands there now, looked at without following links: only a
+    // real folder that is the person's own is used or changed.
+    let meta = fs::symlink_metadata(&dir)?;
+    if !meta.is_dir() || meta.file_type().is_symlink() || !is_ours(&meta) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
     }
     #[cfg(unix)]
     {
@@ -364,6 +461,13 @@ fn prepare_named_folder(base: &Path, name: &str) -> io::Result<PathBuf> {
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
     }
     Ok(dir)
+}
+
+/// Whether `path` is a real folder (not a link) that belongs to the person
+/// running Zbase.
+pub fn is_own_real_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_dir() && !meta.file_type().is_symlink() && is_ours(&meta))
 }
 
 /// Whether the person running Zbase owns this (always true off Unix).
@@ -416,6 +520,9 @@ pub fn acquire_run_folder(
         return Err(io::Error::from(io::ErrorKind::InvalidInput));
     }
     fs::create_dir_all(base)?;
+    if !is_own_real_folder(base) {
+        return Err(io::Error::from(io::ErrorKind::PermissionDenied));
+    }
     let lock = lock_beside(base, RUN_FOLDER_NAME, cancel, deadline)?;
     let path = prepare_named_folder(base, RUN_FOLDER_NAME)?;
     Ok(RunFolder { path, _lock: lock })

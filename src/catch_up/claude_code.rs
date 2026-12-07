@@ -32,6 +32,12 @@ pub const MIN_VERSION: (u32, u32, u32) = (2, 1, 316);
 
 /// How long a summary may take before "Took too long".
 const SUMMARY_TIMEOUT: Duration = Duration::from_secs(120);
+/// The longest summary that is shown, in characters; longer is a failure.
+const MAX_SUMMARY_CHARS: usize = 2000;
+/// Held back from a summary run's limit, inside the same total: the runner's
+/// last waits (reading the output, reaping the program) and the sign-in check
+/// that follows a failure.
+const FOLLOW_UP_RESERVE: Duration = Duration::from_secs(10);
 /// How long the version and sign-in questions may take.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -118,13 +124,16 @@ const PROXY_NAMES: [&str; 6] = [
 /// Sign-in settings that, when set in Zbase's own environment, mean the person
 /// signs in a way Zbase does not pass on. Only the names are looked at; the
 /// values are never read.
-const SIGN_IN_VARIABLES: [&str; 6] = [
+const SIGN_IN_VARIABLES: [&str; 9] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     "CLAUDE_CODE_OAUTH_TOKEN",
     "CLAUDE_CODE_USE_BEDROCK",
     "CLAUDE_CODE_USE_VERTEX",
     "CLAUDE_CODE_USE_FOUNDRY",
+    "CLAUDE_CODE_USE_MANTLE",
+    "ANTHROPIC_FOUNDRY_API_KEY",
+    "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
 ];
 
 /// What Zbase itself sees, injected so tests can plant values.
@@ -179,13 +188,35 @@ impl Surroundings {
 }
 
 /// Where the run folder lives: always a folder that belongs to this person,
-/// never the shared `/tmp`. On Mac the temporary folder is already per person;
-/// on Linux it is `$XDG_RUNTIME_DIR` or else `~/.cache/zbase`; on Windows it is
-/// `%LOCALAPPDATA%\\Temp`. Empty (so a run is refused) when there is none.
+/// never the shared `/tmp`. On Mac it is the per-user temporary folder the
+/// system names (`confstr`); on Linux `$XDG_RUNTIME_DIR` or else
+/// `~/.cache/zbase`; on Windows `%LOCALAPPDATA%\\Temp`. Each is checked to be
+/// a real folder (not a link) that the person owns. Empty (so a run is
+/// refused) when there is none.
 fn own_run_base() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        std::env::temp_dir()
+        let mut buffer = [0 as libc::c_char; 1024];
+        // SAFETY: the buffer is valid for the length given, and confstr
+        // writes a NUL-terminated string within it.
+        let written = unsafe {
+            libc::confstr(
+                libc::_CS_DARWIN_USER_TEMP_DIR,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+            )
+        };
+        if written == 0 || written > buffer.len() {
+            return PathBuf::new();
+        }
+        // SAFETY: confstr wrote a NUL-terminated string (written <= len).
+        let text = unsafe { std::ffi::CStr::from_ptr(buffer.as_ptr()) };
+        let path = PathBuf::from(text.to_string_lossy().into_owned());
+        if path.is_absolute() && super::runner::is_own_real_folder(&path) {
+            path
+        } else {
+            PathBuf::new()
+        }
     }
     #[cfg(windows)]
     {
@@ -196,28 +227,37 @@ fn own_run_base() -> PathBuf {
     }
     #[cfg(all(unix, not(target_os = "macos")))]
     {
-        if let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute() && path.is_dir())
-        {
-            return runtime;
-        }
-        let Some(home) = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-        else {
-            return PathBuf::new();
-        };
-        let cache = home.join(".cache").join("zbase");
-        use std::os::unix::fs::DirBuilderExt;
-        match std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(&cache)
-        {
-            Ok(()) => cache,
-            Err(_) => PathBuf::new(),
-        }
+        linux_base(
+            std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from),
+            std::env::var_os("HOME").map(PathBuf::from),
+        )
+    }
+}
+
+/// The Linux choice: the runtime folder when it is the person's own real
+/// folder, else `.cache/zbase` under a full-path home (made owner-only).
+#[cfg(unix)]
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+fn linux_base(runtime: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    if let Some(runtime) = runtime
+        && runtime.is_absolute()
+        && super::runner::is_own_real_folder(&runtime)
+    {
+        return runtime;
+    }
+    let Some(home) = home.filter(|path| path.is_absolute()) else {
+        return PathBuf::new();
+    };
+    let cache = home.join(".cache").join("zbase");
+    use std::os::unix::fs::DirBuilderExt;
+    let made = std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&cache);
+    if made.is_ok() && super::runner::is_own_real_folder(&cache) {
+        cache
+    } else {
+        PathBuf::new()
     }
 }
 
@@ -340,6 +380,12 @@ fn nvm_bins(lookup: &dyn FileLookup, home: &Path) -> Vec<PathBuf> {
         .collect();
     nvm.sort_by_key(|entry| std::cmp::Reverse(entry.0));
     nvm.into_iter().map(|(_, bin)| bin).collect()
+}
+
+/// `linux_base`, for the tests (which run on any Unix).
+#[cfg(all(test, unix))]
+pub fn linux_base_for_test(runtime: Option<PathBuf>, home: Option<PathBuf>) -> PathBuf {
+    linux_base(runtime, home)
 }
 
 /// What Zbase found out about the person's Claude Code.
@@ -712,29 +758,50 @@ impl ClaudeCodeSummarizer {
         let run_dir = folder.path();
         let mut command = summarize_command(&self.program, &self.surroundings, run_dir);
         command.stdin = transcript_json(request).into_bytes();
-        // Whatever the waits before took is gone from the run's time.
-        command.timeout = time_left(deadline);
+        // The run's own limit leaves room, inside the same total, for the
+        // runner's last waits and the sign-in check that follows a failure.
+        command.timeout = time_left(deadline).saturating_sub(FOLLOW_UP_RESERVE);
         let outcome = self.runner.run(command, cancel);
         // Nothing the run wrote stays behind, whatever happened.
         empty_run_folder(run_dir);
-        match outcome {
-            Err(RunError::TimedOut) => Err(SummarizeError::TimedOut),
-            Err(RunError::CouldNotStart) => Err(SummarizeError::NotInstalled),
-            Err(RunError::TooMuchOutput | RunError::Cancelled) => Err(SummarizeError::Other),
-            Ok(output) => self.read_answer(output, run_dir, cancel, deadline),
+        let failure = match outcome {
+            // Ended by Zbase (turned off, signed out, closing): nothing is
+            // explained and no check is started.
+            Err(RunError::Cancelled) => return Err(SummarizeError::Other),
+            Err(RunError::TimedOut) => SummarizeError::TimedOut,
+            Err(RunError::CouldNotStart) => SummarizeError::NotInstalled,
+            Err(RunError::TooMuchOutput) => SummarizeError::Other,
+            Ok(output) => match self.read_answer(output) {
+                Ok(summary) => return Ok(summary),
+                Err(failure) => failure,
+            },
+        };
+        // Every failed run Zbase did not itself end is followed by the same
+        // sign-in check as a look, under the same setup, within the same
+        // total time. Not signed in, and signed in in a way Zbase cannot use,
+        // both end as "not signed in": the button goes and the words say why.
+        let status = check_in_folder(
+            &self.program,
+            self.runner.as_ref(),
+            &self.surroundings,
+            run_dir,
+            cancel,
+            deadline,
+        );
+        empty_run_folder(run_dir);
+        if matches!(
+            status,
+            AssistantStatus::NotSignedIn | AssistantStatus::UnsupportedSignIn
+        ) {
+            return Err(SummarizeError::NotSignedIn);
         }
+        Err(failure)
     }
 
     /// Reads Claude Code's JSON answer. Only a finished (`success`),
     /// non-empty answer with a clean exit is a summary; anything else is a
     /// failure, and none of the program's text is shown or logged.
-    fn read_answer(
-        &self,
-        output: RunOutput,
-        run_dir: &Path,
-        cancel: &AtomicBool,
-        deadline: Instant,
-    ) -> Result<Summary, SummarizeError> {
+    fn read_answer(&self, output: RunOutput) -> Result<Summary, SummarizeError> {
         let parsed = serde_json::from_slice::<Value>(&output.stdout).ok();
         if output.exit_code == Some(0) {
             let Some(value) = &parsed else {
@@ -749,26 +816,6 @@ impl ClaudeCodeSummarizer {
             {
                 return summary_from_answer(value);
             }
-        }
-        // A failed run is followed by the same sign-in check as a look, under
-        // the same setup. Not signed in, and signed in in a way Zbase cannot
-        // use, both end as "not signed in": the button goes and the words say
-        // why. (The check gets at least a short time of its own, so a run
-        // that used its whole limit can still be explained.)
-        let status = check_in_folder(
-            &self.program,
-            self.runner.as_ref(),
-            &self.surroundings,
-            run_dir,
-            cancel,
-            deadline.max(Instant::now() + Duration::from_secs(5)),
-        );
-        empty_run_folder(run_dir);
-        if matches!(
-            status,
-            AssistantStatus::NotSignedIn | AssistantStatus::UnsupportedSignIn
-        ) {
-            return Err(SummarizeError::NotSignedIn);
         }
         Err(parsed
             .as_ref()
@@ -786,6 +833,10 @@ fn summary_from_answer(value: &Value) -> Result<Summary, SummarizeError> {
     let text = value["result"].as_str().unwrap_or_default().trim();
     if text.is_empty() {
         return Err(SummarizeError::Empty);
+    }
+    // The summary is meant to be a few bullets: far longer is not one.
+    if text.chars().count() > MAX_SUMMARY_CHARS {
+        return Err(SummarizeError::Other);
     }
     Ok(Summary {
         text: text.to_string(),

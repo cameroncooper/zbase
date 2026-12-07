@@ -557,6 +557,16 @@ impl AppWindow {
         changed
     }
 
+    /// Everything running or queued for Claude Code stops: runs and checks are
+    /// ended through the register, waiting summaries give up, queued sends are
+    /// dropped. Later work gets a fresh flag.
+    fn catch_up_stop_work(&mut self) {
+        self.catch_up.cancel.store(true, Ordering::SeqCst);
+        self.catch_up.cancel = Arc::new(AtomicBool::new(false));
+        self.catch_up.resends.clear();
+        crate::catch_up::runner::end_all_runs();
+    }
+
     /// The app is closing: a Claude Code run or look in progress is ended.
     pub(crate) fn catch_up_stop_for_quit(&self) {
         self.catch_up.cancel.store(true, Ordering::SeqCst);
@@ -602,6 +612,7 @@ impl AppWindow {
                 // the person leaves it.
                 self.models.settings.catch_up.set_assistant_ready(false);
                 self.catch_up.assistant = None;
+                self.catch_up_stop_work();
                 // Not signed in, or signed in a way Zbase can't use: a fresh
                 // look says which, in Settings.
                 self.catch_up_detect();
@@ -646,16 +657,20 @@ impl AppWindow {
             ..
         } = &mut self.catch_up;
         controller.settings_changed(settings);
-        if !settings.enabled || !settings.assistant_ready {
-            crate::catch_up::runner::end_all_runs();
-        }
         resends.retain(|resend| controller.is_loading(&resend.conversation, resend.attempt));
         if !settings.enabled {
             approximate.clear();
-            // Ends a run in progress; later runs get a fresh flag.
+            *assistant = None;
+        }
+        if !settings.enabled || !settings.assistant_ready {
+            // Every run and check in progress is ended through the register
+            // and every summary still waiting is told to give up; summaries
+            // queued for a later send are dropped. Later work gets a fresh
+            // flag.
             cancel.store(true, Ordering::SeqCst);
             *cancel = Arc::new(AtomicBool::new(false));
-            *assistant = None;
+            resends.clear();
+            crate::catch_up::runner::end_all_runs();
         }
         // Off or not signed in: the panel is gone. A kept summary stays
         // in memory and shows again if the person opens the panel.

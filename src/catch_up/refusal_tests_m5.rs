@@ -3794,6 +3794,11 @@ fn m5_20_a_run_that_has_ended_is_never_ended_again() {
         &not_cancelled(),
     );
     assert!(result.is_ok());
+    assert_eq!(
+        crate::catch_up::runner::registered_under(&base),
+        0,
+        "a reaped program is still registered"
+    );
     crate::catch_up::runner::end_runs_under(&base);
 }
 
@@ -3904,4 +3909,173 @@ fn m5_25_the_assistant_is_told_the_input_is_json_and_mentions_count() {
     let system = flag_value(&args, "--system-prompt").unwrap();
     assert!(system.contains("u0040"), "says how an at sign is written");
     assert!(system.to_lowercase().contains("mentions the reader"));
+}
+
+// ===========================================================================
+// Third follow-up: the same rules, met on every path.
+// ===========================================================================
+
+#[cfg(unix)]
+#[test]
+fn m5_26_a_run_ended_by_zbase_is_cancelled_and_starts_no_check() {
+    let base = scratch("m5-26-ended");
+    let out = base.join("out");
+    std::fs::create_dir_all(&out).unwrap();
+    let o = out.display();
+    let script = write_script(
+        &base.join("home/.local/bin"),
+        "claude",
+        &format!(
+            "case \"$1\" in\n--version) echo '{v}'; exit 0 ;;\nauth) echo auth >> '{o}/auth-asked'; echo '{{\"loggedIn\":false}}'; exit 1 ;;\nesac\necho started > '{o}/started'\n/bin/sleep 30\n",
+            v = floor_version()
+        ),
+    );
+    let summarizer =
+        ClaudeCodeSummarizer::new(script, Arc::new(SystemRunner), clean_surroundings(&base));
+    let tmp = base.join("tmp");
+    let request = request_for(simple_span());
+    let handle = std::thread::spawn(move || summarizer.summarize(&request, &not_cancelled()));
+    wait_for_file(&out.join("started"));
+    crate::catch_up::runner::end_runs_under(&tmp);
+    let result = handle.join().unwrap();
+    assert_eq!(result.unwrap_err(), SummarizeError::Other);
+    assert!(
+        !out.join("auth-asked").exists(),
+        "a run ended by Zbase started a sign-in check"
+    );
+}
+
+#[test]
+fn m5_27_every_failed_run_zbase_did_not_end_is_followed_by_the_sign_in_check() {
+    let replies: Vec<(&str, Reply)> = vec![
+        ("timed out", Reply::TimedOut),
+        ("empty", Reply::Out(Some(0), Vec::new())),
+        (
+            "declined",
+            cc_json(
+                Some(0),
+                json!({"type": "result", "subtype": "success", "is_error": false,
+                       "result": "No.", "stop_reason": "refusal"}),
+            ),
+        ),
+        (
+            "cut short",
+            cc_json(
+                Some(0),
+                json!({"type": "result", "subtype": "success", "is_error": false,
+                       "result": "- a", "stop_reason": "max_tokens"}),
+            ),
+        ),
+        (
+            "error",
+            cc_json(
+                Some(1),
+                json!({"type": "result", "subtype": "error_during_execution", "is_error": true}),
+            ),
+        ),
+    ];
+    for (name, reply) in replies {
+        let base = scratch("m5-27");
+        let runner = FakeRunner::with_summary(reply);
+        runner.set_auth(signed_out_reply());
+        let as_runner: Arc<dyn ProcessRunner> = runner.clone();
+        let result =
+            ClaudeCodeSummarizer::new(fake_program(&base), as_runner, clean_surroundings(&base))
+                .summarize(&request_for(simple_span()), &not_cancelled());
+        assert_eq!(result.unwrap_err(), SummarizeError::NotSignedIn, "{name}");
+        assert!(runner.count(Kind::Auth) >= 1, "{name}: no sign-in check");
+    }
+}
+
+#[test]
+fn m5_28_a_summary_longer_than_two_thousand_characters_is_never_shown() {
+    let base = scratch("m5-28");
+    let long = format!("- {}", "word ".repeat(500));
+    assert!(long.chars().count() > 2000);
+    let runner = FakeRunner::with_summary(cc_result(&long));
+    let result =
+        summarizer_with(&runner, &base).summarize(&request_for(simple_span()), &not_cancelled());
+    assert!(result.is_err(), "an over-long text was shown as a summary");
+    let ok = FakeRunner::with_summary(cc_result("- Fine."));
+    assert!(
+        summarizer_with(&ok, &base)
+            .summarize(&request_for(simple_span()), &not_cancelled())
+            .is_ok()
+    );
+}
+
+#[test]
+fn m5_29_the_summary_run_leaves_room_inside_the_total_limit() {
+    let base = scratch("m5-29");
+    let runner = FakeRunner::new();
+    let _ =
+        summarizer_with(&runner, &base).summarize(&request_for(simple_span()), &not_cancelled());
+    let requests: Vec<RunRequest> = runner.requests.lock().unwrap().drain(..).collect();
+    let run = requests
+        .iter()
+        .find(|request| kind_of(request) == Kind::Summarize)
+        .expect("a summary run");
+    assert!(run.timeout > Duration::from_secs(60));
+    assert!(
+        run.timeout + crate::catch_up::runner::READER_WAIT + Duration::from_secs(4)
+            <= Duration::from_secs(120),
+        "the run's limit leaves no room for its last waits and the check: {:?}",
+        run.timeout
+    );
+}
+
+#[test]
+fn m5_11b_the_other_cloud_and_foundry_sign_in_names_count_too() {
+    for name in [
+        "CLAUDE_CODE_USE_MANTLE",
+        "ANTHROPIC_FOUNDRY_API_KEY",
+        "ANTHROPIC_FOUNDRY_AUTH_TOKEN",
+    ] {
+        let base = scratch("m5-11b");
+        let runner = FakeRunner::new();
+        runner.set_auth(signed_out_reply());
+        let mut surroundings = clean_surroundings(&base);
+        surroundings.env.push((os(name), os("fictional-5640")));
+        let status = check_status(&fake_program(&base), runner.as_ref(), &surroundings);
+        assert_eq!(status, AssistantStatus::UnsupportedSignIn, "{name}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn m5_30_the_linux_run_folder_is_the_runtime_folder_or_the_persons_own_cache() {
+    use crate::catch_up::claude_code::linux_base_for_test as pick;
+    let base = scratch("m5-30");
+    let runtime = base.join("run-user");
+    std::fs::create_dir_all(&runtime).unwrap();
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    // The runtime folder, when it is the person's own real folder.
+    assert_eq!(pick(Some(runtime.clone()), Some(home.clone())), runtime);
+    // A link standing in for it is not used: the cache folder is.
+    let link = base.join("run-link");
+    std::os::unix::fs::symlink(&runtime, &link).unwrap();
+    let chosen = pick(Some(link), Some(home.clone()));
+    assert_eq!(chosen, home.join(".cache").join("zbase"));
+    // Missing, relative or absent: the cache; no home: nothing.
+    assert_eq!(
+        pick(None, Some(home.clone())),
+        home.join(".cache").join("zbase")
+    );
+    assert_eq!(pick(Some(PathBuf::from("relative")), None), PathBuf::new());
+    assert_eq!(pick(None, Some(PathBuf::from("relative"))), PathBuf::new());
+    // Never the shared /tmp.
+    assert_ne!(pick(None, Some(home)), PathBuf::from("/tmp"));
+}
+
+#[cfg(unix)]
+#[test]
+fn m5_31_a_base_that_is_a_link_is_refused() {
+    let base = scratch("m5-31");
+    let real = base.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let link = base.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    assert!(acquire_run_folder(&link, &not_cancelled(), far()).is_err());
+    assert!(acquire_run_folder(&real, &not_cancelled(), far()).is_ok());
 }
