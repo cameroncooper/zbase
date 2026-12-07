@@ -303,8 +303,9 @@ pub struct AppWindow {
     /// The sidebar's width changed (Previews are wider); on the next frame the
     /// window grows to keep the conversation's width, or the sidebar narrows.
     sidebar_fit_pending: bool,
-    /// The sidebar order the View menu's check mark shows.
-    view_menu_mode: Option<SidebarMode>,
+    /// The sidebar order and "Show unread only" state the View menu's check
+    /// marks show.
+    view_menu_mode: Option<(SidebarMode, bool)>,
     /// The count the Dock icon's badge shows.
     dock_badge_count: Option<u32>,
     closing_pane: Option<ClosingPane>,
@@ -720,6 +721,14 @@ impl SidebarHost for CachedSidebarView {
             let _ = owner.update(cx, |owner, cx| owner.set_sidebar_mode(mode, cx));
         });
     }
+    fn sidebar_set_unread_only(&mut self, unread_only: bool, cx: &mut Context<Self>) {
+        let owner = self.owner.clone();
+        cx.defer(move |cx| {
+            let _ = owner.update(cx, |owner, cx| {
+                owner.set_sidebar_unread_only(unread_only, cx);
+            });
+        });
+    }
 
     fn sidebar_toggle_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = self.owner.clone();
@@ -880,6 +889,9 @@ impl SidebarHost for AppWindow {
     }
     fn sidebar_set_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         self.set_sidebar_mode(mode, cx);
+    }
+    fn sidebar_set_unread_only(&mut self, unread_only: bool, cx: &mut Context<Self>) {
+        self.set_sidebar_unread_only(unread_only, cx);
     }
 
     fn sidebar_toggle_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3340,6 +3352,10 @@ impl AppWindow {
             window,
             cx,
         );
+        if let Some(width) = crate::app::demo::sidebar_width_override() {
+            self.models.set_sidebar_width(width);
+            self.sync_sidebar_view_state(cx);
+        }
         // Shots show a key window unless the scene is about the inactive look.
         if scene != DemoScene::Inactive {
             cx.activate(true);
@@ -3375,7 +3391,19 @@ impl AppWindow {
                 };
                 self.show_reaction_hover_tooltip(content, x, y, cx);
             }
-            DemoScene::Chat | DemoScene::ChatPreviews | DemoScene::Dm => {}
+            DemoScene::Chat
+            | DemoScene::ChatPreviews
+            | DemoScene::Dm
+            | DemoScene::ChatUnreadOnly => {}
+            DemoScene::ChatGroupedUnreadOnly | DemoScene::ChatGroupedUnreadOnlyTeams => {
+                self.set_sidebar_mode(crate::models::settings_model::SidebarMode::Grouped, cx);
+            }
+            DemoScene::ChatUnreadOnlyEmpty | DemoScene::ChatGroupedUnreadOnlyEmpty => {
+                if scene == DemoScene::ChatGroupedUnreadOnlyEmpty {
+                    self.set_sidebar_mode(crate::models::settings_model::SidebarMode::Grouped, cx);
+                }
+                self.navigate_to(self.activity_route(), window, cx);
+            }
             DemoScene::ChatPreviewsLive => {
                 self.apply_typing_indicator_update(
                     &ConversationId::new(demo::DEMO_DM_ID),
@@ -4442,8 +4470,12 @@ impl AppWindow {
                         .filter_map(|row| {
                             row.route.clone().map(|route| {
                                 let conversation_key = route_conversation_key(&route);
-                                let notification_settings =
-                                    conversation_key.and_then(|id| overrides.get(id));
+                                let (row_muted, mention_count) =
+                                    crate::models::sidebar_model::row_notifications(
+                                        conversation_key.and_then(|id| overrides.get(id)),
+                                        conversation_key.is_some_and(|id| muted.contains(id)),
+                                        row.mention_count,
+                                    );
                                 crate::models::sidebar_model::SidebarRow {
                                     label: row.label.clone(),
                                     team: match &route {
@@ -4453,20 +4485,11 @@ impl AppWindow {
                                         _ => None,
                                     },
                                     unread_count: row.unread_count,
-                                    mention_count: if notification_settings
-                                        .is_some_and(|settings| settings.ignore_mentions)
-                                    {
-                                        0
-                                    } else {
-                                        row.mention_count
-                                    },
+                                    mention_count,
                                     preview: conversation_key
                                         .and_then(|id| self.sidebar_previews.get(id))
                                         .cloned(),
-                                    muted: notification_settings.map_or_else(
-                                        || conversation_key.is_some_and(|id| muted.contains(id)),
-                                        |settings| settings.muted,
-                                    ),
+                                    muted: row_muted,
                                     route,
                                 }
                             })
@@ -4494,6 +4517,7 @@ impl AppWindow {
                 &self.models.sidebar.sections,
                 &self.models.app.active_workspace_id,
                 &self.sidebar_previews,
+                &self.models.settings.conversation_notifications,
             );
         }
 
@@ -7643,7 +7667,7 @@ impl AppWindow {
         match sidebar.mode {
             SidebarMode::Recent => {
                 if let Some(index) = sidebar
-                    .visible_recent_rows()
+                    .visible_recent_rows(&self.models.navigation.current)
                     .position(|recent| &recent.row.route == route)
                 {
                     self.sidebar_handles
@@ -7672,6 +7696,14 @@ impl AppWindow {
     ) {
         if self.models.set_sidebar_style(style) {
             self.sidebar_fit_pending = true;
+            self.persist_settings();
+            self.reveal_sidebar_route(&self.models.navigation.current);
+            self.refresh(cx);
+        }
+    }
+
+    pub(crate) fn set_sidebar_unread_only(&mut self, unread_only: bool, cx: &mut Context<Self>) {
+        if self.models.set_sidebar_unread_only(unread_only) {
             self.persist_settings();
             self.reveal_sidebar_route(&self.models.navigation.current);
             self.refresh(cx);
@@ -9879,6 +9911,15 @@ impl AppWindow {
         self.set_sidebar_mode(SidebarMode::Grouped, cx);
     }
 
+    fn toggle_sidebar_unread_only_action(
+        &mut self,
+        _: &commands::ToggleSidebarUnreadOnly,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_sidebar_unread_only(!self.models.sidebar.unread_only, cx);
+    }
+
     /// Puts the sum of the sidebar's badges on the Dock icon: unread messages
     /// for DMs, Keybase's badge count for channels.
     fn sync_dock_badge(&mut self) {
@@ -9929,14 +9970,18 @@ impl AppWindow {
         }
     }
 
-    /// Moves the View menu's check mark to the current sidebar order.
+    /// Moves the View menu's check marks to the current sidebar order and filter.
     fn sync_view_menu(&mut self) {
-        use crate::app::bootstrap::{GROUP_BY_TEAM_ITEM, SORT_BY_RECENT_ITEM, VIEW_MENU};
+        use crate::app::bootstrap::{
+            GROUP_BY_TEAM_ITEM, SHOW_UNREAD_ONLY_ITEM, SORT_BY_RECENT_ITEM, VIEW_MENU,
+        };
         let mode = self.models.sidebar.mode;
-        if self.view_menu_mode == Some(mode) {
+        let unread_only = self.models.sidebar.unread_only;
+        if self.view_menu_mode == Some((mode, unread_only)) {
             return;
         }
-        self.view_menu_mode = Some(mode);
+        self.view_menu_mode = Some((mode, unread_only));
+        crate::app::menu_state::set_checked(VIEW_MENU, SHOW_UNREAD_ONLY_ITEM, unread_only);
         crate::app::menu_state::set_checked(
             VIEW_MENU,
             SORT_BY_RECENT_ITEM,
@@ -10710,6 +10755,7 @@ impl Render for AppWindow {
                     .on_action(cx.listener(Self::check_for_updates_action))
                     .on_action(cx.listener(Self::sort_sidebar_by_recent_action))
                     .on_action(cx.listener(Self::group_sidebar_by_team_action))
+                    .on_action(cx.listener(Self::toggle_sidebar_unread_only_action))
                     .on_action(cx.listener(Self::toggle_thread_pane_action))
                     .on_action(cx.listener(Self::toggle_members_pane_action))
                     .on_action(cx.listener(Self::toggle_details_pane_action))

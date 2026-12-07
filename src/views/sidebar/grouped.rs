@@ -7,7 +7,7 @@ use super::{
 use crate::views::typography;
 use crate::{
     domain::conversation::ConversationGroup,
-    models::sidebar_model::{SidebarModel, SidebarRow, SidebarSection, TeamsItem},
+    models::sidebar_model::{GroupedListing, SidebarModel, SidebarRow, SidebarSection, TeamsItem},
     views::{
         accent, accent_strong, scroll_edge_fade, scroll_edge_fade_bottom, sidebar_card_shadow,
         sidebar_hover_bg, sidebar_splitter_bg, sidebar_surface, text_secondary, tint,
@@ -42,12 +42,12 @@ pub(super) fn render<H: SidebarHost>(
     cx: &mut Context<H>,
 ) -> AnyElement {
     let split = &handles.split;
-    let current = context.current_route;
-    let conversations = sidebar
-        .sections
-        .iter()
-        .find(|section| section.is_conversations());
-    let has_teams = sidebar.teams_items(current).next().is_some();
+    let listing = sidebar.grouped_listing(context.current_route);
+    if sidebar.unread_only && listing.is_empty() {
+        return super::list_caption(super::NO_UNREAD_CAPTION);
+    }
+    let conversations = listing.conversations.as_ref();
+    let has_teams = !listing.teams.is_empty();
     let fit = match (has_teams, split.height.get()) {
         (false, _) => PaneFit::Whole,
         (true, None) => PaneFit::Unmeasured,
@@ -56,8 +56,8 @@ pub(super) fn render<H: SidebarHost>(
             teams: SPLITTER_PX
                 + PANE_TOP_PX
                 + list_height(
-                    sidebar
-                        .teams_items(current)
+                    listing
+                        .teams_items()
                         .enumerate()
                         .map(|(index, item)| teams_item_px(index, item)),
                 ),
@@ -80,9 +80,10 @@ pub(super) fn render<H: SidebarHost>(
         .flex()
         .flex_col()
         .child(measure)
-        .when_some(conversations, |body, section| {
+        .when_some(conversations, |body, (section, rows)| {
             body.child(conversations_pane(
                 section,
+                rows,
                 context,
                 &handles.conversations,
                 fit,
@@ -108,7 +109,7 @@ pub(super) fn render<H: SidebarHost>(
         })
         .when(has_teams, |body| {
             body.child(teams_pane(
-                sidebar,
+                &listing,
                 context,
                 &handles.teams,
                 reduced_motion,
@@ -210,8 +211,10 @@ fn list_height(items: impl IntoIterator<Item = f32>) -> f32 {
     ROW_GAP_PX + sum + (count - 1_f32).max(0.) * ROW_GAP_PX + PANE_BOTTOM_PX
 }
 
+/// The Conversations pane, holding `rows`: the section's listed rows.
 fn conversations_pane<H: SidebarHost>(
     section: &SidebarSection,
+    rows: &[&SidebarRow],
     context: &RowContext<'_>,
     scroll_handle: &ScrollHandle,
     fit: PaneFit,
@@ -219,13 +222,12 @@ fn conversations_pane<H: SidebarHost>(
 ) -> AnyElement {
     let pane = div().flex().flex_col().pt(px(PANE_TOP_PX));
     let row_px = context.look.row_px();
-    let content_px = PANE_TOP_PX + list_height(section.rows.iter().map(|_| row_px));
+    let content_px = PANE_TOP_PX + list_height(rows.iter().map(|_| row_px));
     let peek_px = match context.look {
         RowLook::Compact | RowLook::Channel => COMPACT_PEEK_PX,
         RowLook::Previews { .. } => PREVIEW_PEEK_PX,
     };
-    let rows = section
-        .rows
+    let rows = rows
         .iter()
         .map(|row| ListItem {
             element: Sidebar::render_row(&section.id, row, context, cx),
@@ -282,7 +284,7 @@ fn team_of(section: &SidebarSection) -> Option<&ConversationGroup> {
 }
 
 fn teams_pane<H: SidebarHost>(
-    sidebar: &SidebarModel,
+    listing: &GroupedListing<'_>,
     context: &RowContext<'_>,
     scroll_handle: &ScrollHandle,
     reduced_motion: bool,
@@ -292,8 +294,8 @@ fn teams_pane<H: SidebarHost>(
         look: RowLook::Channel,
         ..*context
     };
-    let items = sidebar
-        .teams_items(context.current_route)
+    let items = listing
+        .teams_items()
         .enumerate()
         .map(|(index, item)| match item {
             TeamsItem::Header(section) => ListItem {

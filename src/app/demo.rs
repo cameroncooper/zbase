@@ -18,6 +18,8 @@ use crate::{
 pub const ENV_DEMO_SCENE: &str = "ZBASE_DEMO_SCENE";
 pub const ENV_DEMO_THEME: &str = "ZBASE_DEMO_THEME";
 pub const ENV_DEMO_SIDEBAR_STYLE: &str = "ZBASE_DEMO_SIDEBAR_STYLE";
+pub const ENV_DEMO_UNREAD_ONLY: &str = "ZBASE_DEMO_UNREAD_ONLY";
+pub const ENV_DEMO_SIDEBAR_WIDTH: &str = "ZBASE_DEMO_SIDEBAR_WIDTH";
 
 /// A UI state the demo build can open into, for repeatable screenshots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,6 +34,18 @@ pub enum DemoScene {
     ChatPreviewsGrouped,
     /// Grouped mode with the team that holds the open channel collapsed.
     ChatGroupedCollapsed,
+    /// Recent mode with "Show unread only" on.
+    ChatUnreadOnly,
+    /// Grouped mode with "Show unread only" on.
+    ChatGroupedUnreadOnly,
+    /// "Show unread only" on with every conversation read, on the Activity
+    /// page so no open conversation stays listed.
+    ChatUnreadOnlyEmpty,
+    /// The same in Grouped mode.
+    ChatGroupedUnreadOnlyEmpty,
+    /// Grouped with "Show unread only" on, direct messages and simple teams
+    /// read and team channels unread: the Conversations pane goes.
+    ChatGroupedUnreadOnlyTeams,
     /// Previews with live preview lines: someone typing, a draft, a failed send.
     ChatPreviewsLive,
     /// The menu under your name in the sidebar footer.
@@ -84,13 +98,18 @@ pub enum DemoScene {
 }
 
 impl DemoScene {
-    pub const ALL: [Self; 45] = [
+    pub const ALL: [Self; 50] = [
         Self::Chat,
         Self::ChatGrouped,
         Self::TeamDetails,
         Self::ChatPreviews,
         Self::ChatPreviewsGrouped,
         Self::ChatGroupedCollapsed,
+        Self::ChatUnreadOnly,
+        Self::ChatGroupedUnreadOnly,
+        Self::ChatUnreadOnlyEmpty,
+        Self::ChatGroupedUnreadOnlyEmpty,
+        Self::ChatGroupedUnreadOnlyTeams,
         Self::ChatPreviewsLive,
         Self::IdentityMenu,
         Self::OrderMenu,
@@ -140,6 +159,11 @@ impl DemoScene {
             Self::ChatPreviews => "chat-previews",
             Self::ChatPreviewsGrouped => "chat-previews-grouped",
             Self::ChatGroupedCollapsed => "chat-grouped-collapsed",
+            Self::ChatUnreadOnly => "chat-unread-only",
+            Self::ChatGroupedUnreadOnly => "chat-grouped-unread-only",
+            Self::ChatUnreadOnlyEmpty => "chat-unread-only-empty",
+            Self::ChatGroupedUnreadOnlyEmpty => "chat-grouped-unread-only-empty",
+            Self::ChatGroupedUnreadOnlyTeams => "chat-grouped-unread-only-teams",
             Self::ChatPreviewsLive => "chat-previews-live",
             Self::IdentityMenu => "identity-menu",
             Self::OrderMenu => "order-menu",
@@ -208,6 +232,61 @@ impl DemoScene {
             Self::ChatPreviews | Self::ChatPreviewsGrouped | Self::ChatPreviewsLive
         )
         .then_some(SidebarStyle::Previews)
+    }
+
+    /// The scene is about "Show unread only".
+    pub fn unread_only(self) -> bool {
+        matches!(
+            self,
+            Self::ChatUnreadOnly
+                | Self::ChatGroupedUnreadOnly
+                | Self::ChatUnreadOnlyEmpty
+                | Self::ChatGroupedUnreadOnlyEmpty
+                | Self::ChatGroupedUnreadOnlyTeams
+        )
+    }
+
+    /// The scene's conversations are all read.
+    pub fn everything_read(self) -> bool {
+        matches!(
+            self,
+            Self::ChatUnreadOnlyEmpty | Self::ChatGroupedUnreadOnlyEmpty
+        )
+    }
+
+    /// The scene's direct messages and simple teams are read; team channels
+    /// keep their unread.
+    pub fn conversations_read(self) -> bool {
+        self == Self::ChatGroupedUnreadOnlyTeams
+    }
+}
+
+/// `ZBASE_DEMO_UNREAD_ONLY=1|0` turns "Show unread only" on or off for this
+/// run only; otherwise it is on for the scenes about it.
+pub fn unread_only_override() -> Option<bool> {
+    let Ok(raw) = std::env::var(ENV_DEMO_UNREAD_ONLY) else {
+        return DemoScene::from_env().unread_only().then_some(true);
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" => Some(true),
+        "0" | "false" | "off" => Some(false),
+        other => {
+            tracing::warn!("unknown {ENV_DEMO_UNREAD_ONLY}={other:?}; using the scene's choice");
+            DemoScene::from_env().unread_only().then_some(true)
+        }
+    }
+}
+
+/// `ZBASE_DEMO_SIDEBAR_WIDTH=<px>` opens the sidebar at that width for this run
+/// only, kept within the range a drag allows, for shots of a narrow toolbar.
+pub fn sidebar_width_override() -> Option<f32> {
+    let raw = std::env::var(ENV_DEMO_SIDEBAR_WIDTH).ok()?;
+    match raw.trim().parse::<f32>() {
+        Ok(width) if width.is_finite() => Some(width),
+        _ => {
+            tracing::warn!("unknown {ENV_DEMO_SIDEBAR_WIDTH}={raw:?}; keeping the default width");
+            None
+        }
     }
 }
 

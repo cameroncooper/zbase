@@ -82,13 +82,15 @@ fn app_menus() -> Vec<Menu> {
                 MenuItem::action("Quit zBase", commands::QuitApp),
             ],
         },
-        // The sidebar order; the main window keeps the check mark on the current one.
+        // The sidebar order and filter; the main window keeps their check marks.
         Menu {
             disabled: false,
             name: VIEW_MENU.into(),
             items: vec![
                 MenuItem::action(SORT_BY_RECENT_ITEM, commands::SortSidebarByRecent),
                 MenuItem::action(GROUP_BY_TEAM_ITEM, commands::GroupSidebarByTeam),
+                MenuItem::separator(),
+                MenuItem::action(SHOW_UNREAD_ONLY_ITEM, commands::ToggleSidebarUnreadOnly),
             ],
         },
     ]
@@ -97,3 +99,4 @@ fn app_menus() -> Vec<Menu> {
 pub const VIEW_MENU: &str = "View";
 pub const SORT_BY_RECENT_ITEM: &str = "Sort by Recent";
 pub const GROUP_BY_TEAM_ITEM: &str = "Group by Team";
+pub const SHOW_UNREAD_ONLY_ITEM: &str = "Show Unread Only";
