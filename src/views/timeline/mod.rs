@@ -2047,7 +2047,9 @@ impl TimelineList {
                             .into_any_element();
                         }
 
-                        if let Some(pr_preview) = preview.github_pr.as_ref() {
+                        if let Some(crate::domain::github_pr::GithubLinkPreview::Pull(pr_preview)) =
+                            preview.github.as_ref()
+                        {
                             return render_github_pr_preview(pr_preview)
                                 .id(element_id)
                                 .on_click(cx.listener(move |this, _, window, cx| {

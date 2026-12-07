@@ -3,12 +3,14 @@
 //! on who is looking.
 
 use crate::domain::github_pr::{
-    GithubCheckCounts, GithubComment, GithubCommentRef, GithubPrPreview, GithubPrRef,
-    GithubPrState, GithubPrStatus, GithubReviewState,
+    GithubCheckCounts, GithubComment, GithubCommentRef, GithubLinkPreview, GithubLinkRef,
+    GithubPrPreview, GithubPrRef, GithubPrState, GithubPrStatus, GithubReviewState,
+    GithubStackMembers, GithubStackPreview, GithubStackRef,
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::future::Future;
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -36,7 +38,7 @@ const GRAPHQL_URL: &str = "https://api.github.com/graphql";
 
 /// A GitHub token. `Debug` never prints the secret.
 #[derive(Clone)]
-struct Token(String);
+pub struct Token(String);
 
 impl fmt::Debug for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -45,27 +47,56 @@ impl fmt::Debug for Token {
 }
 
 #[derive(Debug)]
-pub struct GithubPrFetchResult {
-    refs: Vec<GithubPrRef>,
-    outcome: FetchOutcome,
+pub enum GithubPrFetchResult {
+    Prs {
+        refs: Vec<GithubPrRef>,
+        outcome: FetchOutcome<Vec<(GithubPrRef, PrFetch)>>,
+    },
+    Stack {
+        stack: GithubStackRef,
+        outcome: FetchOutcome<StackFetch>,
+    },
 }
 
 #[derive(Debug)]
-enum FetchOutcome {
+pub enum FetchOutcome<T> {
     NoToken,
     Unauthorized,
-    RateLimited {
-        retry_after: Duration,
-    },
+    RateLimited { retry_after: Duration },
     Failed,
-    Fetched {
-        token: Token,
-        statuses: Vec<(GithubPrRef, PrFetch)>,
-    },
+    Fetched { token: Token, data: T },
+}
+
+impl<T> FetchOutcome<T> {
+    fn label(&self) -> &'static str {
+        match self {
+            FetchOutcome::NoToken => "no_token",
+            FetchOutcome::Unauthorized => "unauthorized",
+            FetchOutcome::RateLimited { .. } => "rate_limited",
+            FetchOutcome::Failed => "failed",
+            FetchOutcome::Fetched { .. } => "fetched",
+        }
+    }
 }
 
 #[derive(Debug)]
-enum PrFetch {
+pub enum StackFetch {
+    Found(StackMembers),
+    /// The stack does not exist or this token cannot see it.
+    Inaccessible,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StackMembers {
+    base: String,
+    /// Closed stacks never change again.
+    open: bool,
+    /// Bottom of the stack first.
+    numbers: Vec<u64>,
+}
+
+#[derive(Debug)]
+pub enum PrFetch {
     Found(GithubPrStatus),
     /// The PR does not exist or this token cannot see it.
     Inaccessible,
@@ -83,8 +114,18 @@ struct Entry {
     failed: bool,
 }
 
+#[derive(Default)]
+struct StackEntry {
+    members: Option<StackMembers>,
+    fetched_at: Option<Instant>,
+    in_flight: bool,
+    no_access: bool,
+    failed: bool,
+}
+
 pub struct GithubPrService {
     entries: HashMap<GithubPrRef, Entry>,
+    stacks: HashMap<GithubStackRef, StackEntry>,
     token: Option<Token>,
     token_retry_at: Option<Instant>,
     backoff_until: Option<Instant>,
@@ -103,6 +144,7 @@ impl GithubPrService {
     pub fn new() -> Self {
         Self {
             entries: HashMap::new(),
+            stacks: HashMap::new(),
             token: None,
             token_retry_at: None,
             backoff_until: None,
@@ -117,9 +159,9 @@ impl GithubPrService {
         self.attention = true;
     }
 
-    /// Whether this URL gets a PR card, so the generic Open Graph fetch can be skipped.
+    /// Whether this URL gets a PR or stack card, so the generic Open Graph fetch can be skipped.
     pub fn handles_url(&self, url: &str, now: Instant) -> bool {
-        GithubPrRef::parse(url).is_some_and(|pr| self.preview(&pr, now).is_some())
+        GithubLinkRef::parse(url).is_some_and(|link| self.preview(&link, now).is_some())
     }
 
     /// Token lookup failed and is waiting to be retried.
@@ -128,7 +170,16 @@ impl GithubPrService {
     }
 
     /// `None` means fall back to the ordinary link preview.
-    pub fn preview(&self, pr: &GithubPrRef, now: Instant) -> Option<GithubPrPreview> {
+    pub fn preview(&self, link: &GithubLinkRef, now: Instant) -> Option<GithubLinkPreview> {
+        match link {
+            GithubLinkRef::Pull(pr) => self.pr_preview(pr, now).map(GithubLinkPreview::Pull),
+            GithubLinkRef::Stack(stack) => {
+                self.stack_preview(stack, now).map(GithubLinkPreview::Stack)
+            }
+        }
+    }
+
+    fn pr_preview(&self, pr: &GithubPrRef, now: Instant) -> Option<GithubPrPreview> {
         let Some(entry) = self.entries.get(pr) else {
             return Some(GithubPrPreview {
                 pr: pr.clone(),
@@ -140,28 +191,68 @@ impl GithubPrService {
         if entry.no_access || (entry.failed && entry.status.is_none()) {
             return None;
         }
-        let stale = entry
-            .fetched_at
-            .is_some_and(|at| now.saturating_duration_since(at) >= STALE_AFTER);
         Some(GithubPrPreview {
             pr: pr.clone(),
             status: entry.status.clone(),
             needs_auth: entry.status.is_none() && self.token_missing(),
-            refreshing: entry.in_flight && entry.status.is_some() && stale,
+            refreshing: entry.in_flight
+                && entry.status.is_some()
+                && is_stale(entry.fetched_at, now),
         })
     }
 
-    /// `refs` are PRs in the open conversation, ordered by viewport priority.
-    /// Returns whether any preview may have changed.
+    fn stack_preview(&self, stack: &GithubStackRef, now: Instant) -> Option<GithubStackPreview> {
+        let Some(entry) = self.stacks.get(stack) else {
+            return Some(GithubStackPreview {
+                stack: stack.clone(),
+                members: None,
+                needs_auth: self.token_missing(),
+                refreshing: false,
+            });
+        };
+        if entry.no_access || (entry.failed && entry.members.is_none()) {
+            return None;
+        }
+        let members = entry.members.as_ref().map(|members| GithubStackMembers {
+            base: members.base.clone(),
+            prs: members
+                .numbers
+                .iter()
+                .map(|&number| {
+                    let pr = stack.pull(number);
+                    self.pr_preview(&pr, now).unwrap_or(GithubPrPreview {
+                        pr,
+                        status: None,
+                        needs_auth: false,
+                        refreshing: false,
+                    })
+                })
+                .collect(),
+        });
+        let refreshing =
+            (entry.in_flight && entry.members.is_some() && is_stale(entry.fetched_at, now))
+                || members
+                    .as_ref()
+                    .is_some_and(|members| members.prs.iter().any(|pr| pr.refreshing));
+        Some(GithubStackPreview {
+            stack: stack.clone(),
+            needs_auth: members.is_none() && self.token_missing(),
+            members,
+            refreshing,
+        })
+    }
+
+    /// `links` are PR and stack links in the open conversation, ordered by
+    /// viewport priority. Returns whether any preview may have changed.
     pub fn poll(
         &mut self,
-        refs: &[GithubPrRef],
+        links: &[GithubLinkRef],
         window_focused: bool,
         now: Instant,
         sender: &Sender<GithubPrFetchResult>,
     ) -> bool {
-        let mut changed = false;
-        for pr in refs {
+        let (refs, mut changed) = self.expand_links(links);
+        for pr in &refs {
             if !self.entries.contains_key(pr) {
                 self.entries.insert(
                     pr.clone(),
@@ -183,10 +274,131 @@ impl GithubPrService {
             return changed;
         }
         let attention = std::mem::take(&mut self.attention);
-        let due = self.select_due(refs, window_focused, attention, now);
-        if due.is_empty() {
-            return changed;
+        match self.next_fetch(links, &refs, window_focused, attention, now) {
+            Some(NextFetch::Stack(stack)) => {
+                self.spawn_stack_fetch(stack, sender);
+                true
+            }
+            Some(NextFetch::Prs(due)) => {
+                self.spawn_pr_batch(due, sender);
+                true
+            }
+            None => changed,
         }
+    }
+
+    /// Stacks expand in place into their member PRs, top of the stack first,
+    /// so a PR linked directly and through a stack shares one entry.
+    /// Also tracks newly seen stacks; returns whether any was new.
+    fn expand_links(&mut self, links: &[GithubLinkRef]) -> (Vec<GithubPrRef>, bool) {
+        let mut changed = false;
+        let mut seen = HashSet::new();
+        let mut refs = Vec::new();
+        for link in links {
+            let members = match link {
+                GithubLinkRef::Pull(pr) => vec![pr.clone()],
+                GithubLinkRef::Stack(stack) => {
+                    let entry = self.stacks.entry(stack.clone()).or_insert_with(|| {
+                        changed = true;
+                        StackEntry::default()
+                    });
+                    // A stack that lost access shows the ordinary preview, so its PRs stop polling.
+                    entry
+                        .members
+                        .iter()
+                        .filter(|_| !entry.no_access)
+                        .flat_map(|members| members.numbers.iter().rev())
+                        .map(|&number| stack.pull(number))
+                        .collect()
+                }
+            };
+            for pr in members {
+                if seen.insert(pr.clone()) {
+                    refs.push(pr);
+                }
+            }
+        }
+        (refs, changed)
+    }
+
+    /// What to fetch next. A stack's members must load before its PRs can, so
+    /// a first load goes ahead of PR batches. Retries and refreshes wait
+    /// behind them, so one failing stack cannot starve the other cards.
+    fn next_fetch(
+        &self,
+        links: &[GithubLinkRef],
+        refs: &[GithubPrRef],
+        window_focused: bool,
+        attention: bool,
+        now: Instant,
+    ) -> Option<NextFetch> {
+        let due_stack = self.select_due_stack(links, window_focused, attention, now);
+        let due = self.select_due(refs, window_focused, attention, now);
+        match due_stack {
+            Some(DueStack::FirstLoad(stack)) => Some(NextFetch::Stack(stack)),
+            _ if !due.is_empty() => Some(NextFetch::Prs(due)),
+            Some(DueStack::Later(stack)) => Some(NextFetch::Stack(stack)),
+            None => None,
+        }
+    }
+
+    /// The first stack never fetched, else the first one to retry after a
+    /// failure or due for a refresh.
+    fn select_due_stack(
+        &self,
+        links: &[GithubLinkRef],
+        window_focused: bool,
+        attention: bool,
+        now: Instant,
+    ) -> Option<DueStack> {
+        let mut later = None;
+        for link in links {
+            let GithubLinkRef::Stack(stack) = link else {
+                continue;
+            };
+            let Some(entry) = self.stacks.get(stack) else {
+                continue;
+            };
+            if entry.no_access || entry.in_flight {
+                continue;
+            }
+            let (Some(members), Some(fetched_at)) = (&entry.members, entry.fetched_at) else {
+                if !entry.failed {
+                    return Some(DueStack::FirstLoad(stack.clone()));
+                }
+                later.get_or_insert_with(|| stack.clone());
+                continue;
+            };
+            if later.is_none()
+                && self.active_batches == 0
+                && window_focused
+                && members.open
+                && interval_elapsed(
+                    OPEN_INTERVAL,
+                    now.saturating_duration_since(fetched_at),
+                    attention,
+                )
+            {
+                later = Some(stack.clone());
+            }
+        }
+        later.map(DueStack::Later)
+    }
+
+    fn spawn_stack_fetch(&mut self, stack: GithubStackRef, sender: &Sender<GithubPrFetchResult>) {
+        if let Some(entry) = self.stacks.get_mut(&stack) {
+            entry.in_flight = true;
+        }
+        self.active_batches += 1;
+        let token = self.token.clone();
+        let sender = sender.clone();
+        std::thread::spawn(move || {
+            let outcome = fetch_stack(token, &stack);
+            let _ = sender.send(GithubPrFetchResult::Stack { stack, outcome });
+        });
+    }
+
+    fn spawn_pr_batch(&mut self, due: Vec<GithubPrRef>, sender: &Sender<GithubPrFetchResult>) {
         for pr in &due {
             if let Some(entry) = self.entries.get_mut(pr) {
                 entry.in_flight = true;
@@ -198,9 +410,8 @@ impl GithubPrService {
         let sender = sender.clone();
         std::thread::spawn(move || {
             let outcome = fetch_batch(token, &due, include_details);
-            let _ = sender.send(GithubPrFetchResult { refs: due, outcome });
+            let _ = sender.send(GithubPrFetchResult::Prs { refs: due, outcome });
         });
-        true
     }
 
     fn select_due(
@@ -252,72 +463,146 @@ impl GithubPrService {
         candidates
     }
 
-    /// Returns PRs that now fall back to the ordinary link preview.
-    pub fn apply_result(&mut self, result: GithubPrFetchResult, now: Instant) -> Vec<GithubPrRef> {
+    /// Returns links that now fall back to the ordinary link preview.
+    pub fn apply_result(
+        &mut self,
+        result: GithubPrFetchResult,
+        now: Instant,
+    ) -> Vec<GithubLinkRef> {
         self.active_batches = self.active_batches.saturating_sub(1);
-        for pr in &result.refs {
+        match result {
+            GithubPrFetchResult::Prs { refs, outcome } => self
+                .apply_pr_batch(&refs, outcome, now)
+                .into_iter()
+                .map(GithubLinkRef::Pull)
+                .collect(),
+            GithubPrFetchResult::Stack { stack, outcome } => {
+                self.apply_stack_fetch(stack, outcome, now)
+            }
+        }
+    }
+
+    fn apply_pr_batch(
+        &mut self,
+        refs: &[GithubPrRef],
+        outcome: FetchOutcome<Vec<(GithubPrRef, PrFetch)>>,
+        now: Instant,
+    ) -> Vec<GithubPrRef> {
+        for pr in refs {
             if let Some(entry) = self.entries.get_mut(pr) {
                 entry.in_flight = false;
             }
         }
-        match result.outcome {
+        let statuses = match self.settle(outcome, now) {
+            Ok(statuses) => statuses,
+            Err(Settled::FallBack) => return self.mark_failed(refs),
+            Err(Settled::Wait) => return Vec::new(),
+        };
+        let mut fallback = Vec::new();
+        let mut transient = Vec::new();
+        for (pr, fetch) in statuses {
+            let Some(entry) = self.entries.get_mut(&pr) else {
+                continue;
+            };
+            match fetch {
+                PrFetch::Found(status) => {
+                    if entry.status.is_none()
+                        && let Some(discovered_at) = entry.discovered_at
+                    {
+                        tracing::debug!(
+                            load_ms =
+                                now.saturating_duration_since(discovered_at).as_millis() as u64,
+                            "github pr initial preview ready"
+                        );
+                    }
+                    entry.failed = false;
+                    entry.status = Some(status);
+                    entry.fetched_at = Some(now);
+                }
+                PrFetch::Inaccessible => {
+                    entry.no_access = true;
+                    fallback.push(pr);
+                }
+                PrFetch::Transient => transient.push(pr),
+            }
+        }
+        if transient.is_empty() {
+            self.note_success(now);
+        } else {
+            self.note_failure(now);
+            fallback.extend(self.mark_failed(&transient));
+        }
+        fallback
+    }
+
+    fn apply_stack_fetch(
+        &mut self,
+        stack: GithubStackRef,
+        outcome: FetchOutcome<StackFetch>,
+        now: Instant,
+    ) -> Vec<GithubLinkRef> {
+        let settled = self.settle(outcome, now);
+        if settled.is_ok() {
+            self.note_success(now);
+        }
+        let Some(entry) = self.stacks.get_mut(&stack) else {
+            return Vec::new();
+        };
+        entry.in_flight = false;
+        let fall_back = match settled {
+            Ok(StackFetch::Found(members)) => {
+                entry.failed = false;
+                entry.members = Some(members);
+                entry.fetched_at = Some(now);
+                false
+            }
+            Ok(StackFetch::Inaccessible) => {
+                entry.no_access = true;
+                true
+            }
+            Err(Settled::FallBack) if entry.members.is_none() && !entry.failed => {
+                entry.failed = true;
+                true
+            }
+            Err(_) => false,
+        };
+        if fall_back {
+            vec![GithubLinkRef::Stack(stack)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Applies what any fetch outcome means for the token and backoff, and
+    /// hands back the fetched data.
+    fn settle<T>(&mut self, outcome: FetchOutcome<T>, now: Instant) -> Result<T, Settled> {
+        match outcome {
             FetchOutcome::NoToken | FetchOutcome::Unauthorized => {
                 self.token = None;
                 self.token_retry_at = Some(now + TOKEN_RETRY);
-                Vec::new()
+                Err(Settled::Wait)
             }
             FetchOutcome::RateLimited { retry_after } => {
                 self.backoff_until = Some(now + retry_after);
-                self.mark_failed(&result.refs)
+                Err(Settled::FallBack)
             }
             FetchOutcome::Failed => {
                 self.note_failure(now);
-                self.mark_failed(&result.refs)
+                Err(Settled::FallBack)
             }
-            FetchOutcome::Fetched { token, statuses } => {
+            FetchOutcome::Fetched { token, data } => {
                 self.token = Some(token);
                 self.token_retry_at = None;
-                let mut fallback = Vec::new();
-                let mut transient = Vec::new();
-                for (pr, fetch) in statuses {
-                    let Some(entry) = self.entries.get_mut(&pr) else {
-                        continue;
-                    };
-                    match fetch {
-                        PrFetch::Found(status) => {
-                            if entry.status.is_none()
-                                && let Some(discovered_at) = entry.discovered_at
-                            {
-                                tracing::debug!(
-                                    load_ms =
-                                        now.saturating_duration_since(discovered_at).as_millis()
-                                            as u64,
-                                    "github pr initial preview ready"
-                                );
-                            }
-                            entry.failed = false;
-                            entry.status = Some(status);
-                            entry.fetched_at = Some(now);
-                        }
-                        PrFetch::Inaccessible => {
-                            entry.no_access = true;
-                            fallback.push(pr);
-                        }
-                        PrFetch::Transient => transient.push(pr),
-                    }
-                }
-                if transient.is_empty() {
-                    // A concurrent success must not erase another batch's backoff.
-                    if self.backoff_until.is_none_or(|until| now >= until) {
-                        self.backoff_until = None;
-                        self.failures = 0;
-                    }
-                } else {
-                    self.note_failure(now);
-                    fallback.extend(self.mark_failed(&transient));
-                }
-                fallback
+                Ok(data)
             }
+        }
+    }
+
+    fn note_success(&mut self, now: Instant) {
+        // A concurrent success must not erase another batch's backoff.
+        if self.backoff_until.is_none_or(|until| now >= until) {
+            self.backoff_until = None;
+            self.failures = 0;
         }
     }
 
@@ -345,6 +630,31 @@ impl GithubPrService {
     }
 }
 
+enum NextFetch {
+    Stack(GithubStackRef),
+    Prs(Vec<GithubPrRef>),
+}
+
+#[derive(Debug, PartialEq)]
+enum DueStack {
+    /// Never fetched; its PRs cannot load until it does.
+    FirstLoad(GithubStackRef),
+    /// A retry after a failure, or a refresh.
+    Later(GithubStackRef),
+}
+
+/// Why a fetch produced no data.
+enum Settled {
+    /// Targets that never loaded fall back to the ordinary link preview.
+    FallBack,
+    /// Waiting for a token; keep the cards as they are.
+    Wait,
+}
+
+fn is_stale(fetched_at: Option<Instant>, now: Instant) -> bool {
+    fetched_at.is_some_and(|at| now.saturating_duration_since(at) >= STALE_AFTER)
+}
+
 fn refresh_due(status: &GithubPrStatus, age: Duration, attention: bool) -> bool {
     let interval = match status.state {
         GithubPrState::Merged | GithubPrState::Closed => return false,
@@ -352,6 +662,10 @@ fn refresh_due(status: &GithubPrStatus, age: Duration, attention: bool) -> bool 
         GithubPrState::Draft => DRAFT_INTERVAL,
         GithubPrState::Open => OPEN_INTERVAL,
     };
+    interval_elapsed(interval, age, attention)
+}
+
+fn interval_elapsed(interval: Duration, age: Duration, attention: bool) -> bool {
     let interval = if attention {
         interval.min(ATTENTION_MAX_AGE)
     } else {
@@ -360,7 +674,12 @@ fn refresh_due(status: &GithubPrStatus, age: Duration, attention: bool) -> bool 
     age >= interval
 }
 
-fn fetch_batch(token: Option<Token>, refs: &[GithubPrRef], include_details: bool) -> FetchOutcome {
+/// Resolves a token if needed and runs `fetch` on a fresh runtime.
+fn run_fetch<T, F, Fut>(token: Option<Token>, fetch: F) -> FetchOutcome<T>
+where
+    F: FnOnce(Token) -> Fut,
+    Fut: Future<Output = FetchOutcome<T>>,
+{
     let started = Instant::now();
     let resolving_token = token.is_none();
     let Some(token) = token.or_else(|| resolve_token().map(Token)) else {
@@ -381,29 +700,114 @@ fn fetch_batch(token: Option<Token>, refs: &[GithubPrRef], include_details: bool
     else {
         return FetchOutcome::Failed;
     };
-    let outcome = runtime.block_on(fetch_batch_async(token, refs, include_details));
-    let outcome_label = match &outcome {
-        FetchOutcome::NoToken => "no_token",
-        FetchOutcome::Unauthorized => "unauthorized",
-        FetchOutcome::RateLimited { .. } => "rate_limited",
-        FetchOutcome::Failed => "failed",
-        FetchOutcome::Fetched { .. } => "fetched",
-    };
+    runtime.block_on(fetch(token))
+}
+
+fn fetch_batch(
+    token: Option<Token>,
+    refs: &[GithubPrRef],
+    include_details: bool,
+) -> FetchOutcome<Vec<(GithubPrRef, PrFetch)>> {
+    let started = Instant::now();
+    let outcome = run_fetch(token, |token| {
+        fetch_batch_async(token, refs, include_details)
+    });
     tracing::debug!(
         batch_ms = started.elapsed().as_millis() as u64,
         count = refs.len(),
-        outcome = outcome_label,
+        outcome = outcome.label(),
         include_details,
         "github pr batch finished"
     );
     outcome
 }
 
+fn fetch_stack(token: Option<Token>, stack: &GithubStackRef) -> FetchOutcome<StackFetch> {
+    let started = Instant::now();
+    let outcome = run_fetch(token, |token| fetch_stack_async(token, stack));
+    tracing::debug!(
+        fetch_ms = started.elapsed().as_millis() as u64,
+        outcome = outcome.label(),
+        "github stack fetch finished"
+    );
+    outcome
+}
+
+async fn fetch_stack_async(token: Token, stack: &GithubStackRef) -> FetchOutcome<StackFetch> {
+    let Ok(client) = reqwest::Client::builder().timeout(FETCH_TIMEOUT).build() else {
+        return FetchOutcome::Failed;
+    };
+    let response = match client
+        .get(format!(
+            "https://api.github.com/repos/{}/{}/stacks/{}",
+            stack.owner, stack.repo, stack.number
+        ))
+        .bearer_auth(&token.0)
+        .header("User-Agent", "zBase")
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    {
+        Ok(response) => response,
+        Err(error) => {
+            tracing::debug!("github stack fetch failed: {error}");
+            return FetchOutcome::Failed;
+        }
+    };
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return FetchOutcome::Unauthorized;
+    }
+    if let Some(retry_after) = rate_limit_wait(&response) {
+        return FetchOutcome::RateLimited { retry_after };
+    }
+    // GitHub answers 404 for stacks this token cannot see. A 403 here is a
+    // secondary rate limit or a policy block, so it is retried like a failure.
+    if status == reqwest::StatusCode::NOT_FOUND {
+        return FetchOutcome::Fetched {
+            token,
+            data: StackFetch::Inaccessible,
+        };
+    }
+    if !status.is_success() {
+        tracing::debug!("github stack fetch returned {status}");
+        return FetchOutcome::Failed;
+    }
+    let Ok(bytes) = response.bytes().await else {
+        return FetchOutcome::Failed;
+    };
+    match serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|value| parse_stack_response(&value))
+    {
+        Some(members) => FetchOutcome::Fetched {
+            token,
+            data: StackFetch::Found(members),
+        },
+        None => FetchOutcome::Failed,
+    }
+}
+
+fn parse_stack_response(value: &Value) -> Option<StackMembers> {
+    Some(StackMembers {
+        base: value.pointer("/base/ref")?.as_str()?.to_string(),
+        open: value.get("open")?.as_bool()?,
+        numbers: value
+            .get("pull_requests")?
+            .as_array()?
+            .iter()
+            .filter_map(|pr| pr.get("number")?.as_u64())
+            // GraphQL `Int` is 32-bit; a larger number would fail the whole batch.
+            .filter(|number| (1..=i32::MAX as u64).contains(number))
+            .collect(),
+    })
+}
+
 async fn fetch_batch_async(
     token: Token,
     refs: &[GithubPrRef],
     include_details: bool,
-) -> FetchOutcome {
+) -> FetchOutcome<Vec<(GithubPrRef, PrFetch)>> {
     let Ok(client) = reqwest::Client::builder().timeout(FETCH_TIMEOUT).build() else {
         return FetchOutcome::Failed;
     };
@@ -449,7 +853,11 @@ async fn fetch_batch_async(
         "github pr response decoded"
     );
     let mut outcome = parse_batch_response(&value, refs, token, reset_wait);
-    if let FetchOutcome::Fetched { token, statuses } = &mut outcome {
+    if let FetchOutcome::Fetched {
+        token,
+        data: statuses,
+    } = &mut outcome
+    {
         let mut tasks = tokio::task::JoinSet::new();
         for (index, (pr, result)) in statuses.iter().enumerate() {
             if matches!(result, PrFetch::Found(_)) && pr.comment.is_some() {
@@ -607,7 +1015,7 @@ fn parse_batch_response(
     refs: &[GithubPrRef],
     token: Token,
     reset_wait: Option<Duration>,
-) -> FetchOutcome {
+) -> FetchOutcome<Vec<(GithubPrRef, PrFetch)>> {
     let errors = value
         .get("errors")
         .and_then(Value::as_array)
@@ -656,7 +1064,10 @@ fn parse_batch_response(
             (pr.clone(), fetch)
         })
         .collect();
-    FetchOutcome::Fetched { token, statuses }
+    FetchOutcome::Fetched {
+        token,
+        data: statuses,
+    }
 }
 
 fn parse_pr_status(pr: &Value) -> Option<GithubPrStatus> {
@@ -886,11 +1297,11 @@ mod tests {
             service.entries.entry(r.clone()).or_default();
         }
         service.apply_result(
-            GithubPrFetchResult {
+            GithubPrFetchResult::Prs {
                 refs: refs.to_vec(),
                 outcome: FetchOutcome::Fetched {
                     token: Token("t".into()),
-                    statuses: refs
+                    data: refs
                         .iter()
                         .map(|r| (r.clone(), PrFetch::Found(s.clone())))
                         .collect(),
@@ -955,7 +1366,7 @@ mod tests {
             "data": { "p0": { "pullRequest": { "title": "x", "state": "MERGED" } }, "p1": null },
             "errors": [{ "type": "NOT_FOUND", "path": ["p1"] }]
         });
-        let FetchOutcome::Fetched { statuses, .. } =
+        let FetchOutcome::Fetched { data: statuses, .. } =
             parse_batch_response(&value, &refs, Token("t".into()), None)
         else {
             panic!("expected fetched");
@@ -1028,13 +1439,13 @@ mod tests {
         fetched(&mut service, &[pr(1)], summary, now);
         assert_eq!(service.select_due(&[pr(1)], true, false, now), vec![pr(1)]);
         service.apply_result(
-            GithubPrFetchResult {
+            GithubPrFetchResult::Prs {
                 refs: vec![pr(1)],
                 outcome: FetchOutcome::Failed,
             },
             now,
         );
-        let preview = service.preview(&pr(1), now).unwrap();
+        let preview = service.pr_preview(&pr(1), now).unwrap();
         assert!(!preview.status.unwrap().details_loaded);
         assert!(service.backoff_until.is_some());
         fetched(
@@ -1045,7 +1456,7 @@ mod tests {
         );
         assert!(
             service
-                .preview(&pr(1), now)
+                .pr_preview(&pr(1), now)
                 .unwrap()
                 .status
                 .unwrap()
@@ -1132,7 +1543,7 @@ mod tests {
             );
         }
         service.apply_result(
-            GithubPrFetchResult {
+            GithubPrFetchResult::Prs {
                 refs: vec![pr(1)],
                 outcome: FetchOutcome::Failed,
             },
@@ -1142,11 +1553,11 @@ mod tests {
         assert_eq!(service.active_batches, 1);
         assert!(service.entries[&pr(2)].in_flight);
         service.apply_result(
-            GithubPrFetchResult {
+            GithubPrFetchResult::Prs {
                 refs: vec![pr(2)],
                 outcome: FetchOutcome::Fetched {
                     token: Token("t".into()),
-                    statuses: vec![(pr(2), PrFetch::Found(status(GithubPrState::Open, 0)))],
+                    data: vec![(pr(2), PrFetch::Found(status(GithubPrState::Open, 0)))],
                 },
             },
             now,
@@ -1164,14 +1575,19 @@ mod tests {
         service.entries.insert(pr(1), Entry::default());
         service.active_batches = 1;
         service.apply_result(
-            GithubPrFetchResult {
+            GithubPrFetchResult::Prs {
                 refs: vec![pr(1)],
                 outcome: FetchOutcome::NoToken,
             },
             now,
         );
-        assert!(service.preview(&pr(1), now).unwrap().needs_auth);
-        assert!(!service.poll(&[pr(1)], true, now + Duration::from_secs(10), &sender));
+        assert!(service.pr_preview(&pr(1), now).unwrap().needs_auth);
+        assert!(!service.poll(
+            &[GithubLinkRef::Pull(pr(1))],
+            true,
+            now + Duration::from_secs(10),
+            &sender
+        ));
         assert_eq!(service.active_batches, 0);
     }
 
@@ -1182,28 +1598,28 @@ mod tests {
         service.entries.insert(pr(1), Entry::default());
         service.entries.insert(pr(2), Entry::default());
         let fallback = service.apply_result(
-            GithubPrFetchResult {
+            GithubPrFetchResult::Prs {
                 refs: vec![pr(1)],
                 outcome: FetchOutcome::Fetched {
                     token: Token("t".into()),
-                    statuses: vec![(pr(1), PrFetch::Inaccessible)],
+                    data: vec![(pr(1), PrFetch::Inaccessible)],
                 },
             },
             now,
         );
-        assert_eq!(fallback, vec![pr(1)]);
-        assert!(service.preview(&pr(1), now).is_none());
+        assert_eq!(fallback, vec![GithubLinkRef::Pull(pr(1))]);
+        assert!(service.pr_preview(&pr(1), now).is_none());
         assert!(!service.handles_url("https://github.com/o/r/pull/1", now));
 
         let fallback = service.apply_result(
-            GithubPrFetchResult {
+            GithubPrFetchResult::Prs {
                 refs: vec![pr(2)],
                 outcome: FetchOutcome::Failed,
             },
             now,
         );
-        assert_eq!(fallback, vec![pr(2)]);
-        assert!(service.preview(&pr(2), now).is_none());
+        assert_eq!(fallback, vec![GithubLinkRef::Pull(pr(2))]);
+        assert!(service.pr_preview(&pr(2), now).is_none());
         assert!(service.backoff_until.is_some());
     }
 
@@ -1221,7 +1637,7 @@ mod tests {
             ..merged.clone()
         };
         let outcome = fetch_batch(None, &[merged, missing], true);
-        let FetchOutcome::Fetched { statuses, .. } = outcome else {
+        let FetchOutcome::Fetched { data: statuses, .. } = outcome else {
             panic!("unexpected outcome: {outcome:?}");
         };
         let PrFetch::Found(status) = &statuses[0].1 else {
@@ -1235,6 +1651,35 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "calls api.github.com with the local GitHub CLI login"]
+    fn fetches_real_stack() {
+        let stack =
+            GithubStackRef::parse("https://github.com/Chia-Network/ent-wallet/stack/4188").unwrap();
+        let outcome = fetch_stack(None, &stack);
+        let FetchOutcome::Fetched {
+            data: StackFetch::Found(members),
+            ..
+        } = &outcome
+        else {
+            panic!("unexpected outcome: {outcome:?}");
+        };
+        eprintln!("{members:#?}");
+        assert_eq!(members.base, "main");
+        assert!(!members.numbers.is_empty());
+        let missing = GithubStackRef {
+            number: 999_999,
+            ..stack
+        };
+        assert!(matches!(
+            fetch_stack(None, &missing),
+            FetchOutcome::Fetched {
+                data: StackFetch::Inaccessible,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn stale_status_shows_refreshing() {
         let mut service = GithubPrService::new();
         let now = Instant::now();
@@ -1242,13 +1687,13 @@ mod tests {
         service.entries.get_mut(&pr(1)).unwrap().in_flight = true;
         assert!(
             !service
-                .preview(&pr(1), now + Duration::from_secs(10))
+                .pr_preview(&pr(1), now + Duration::from_secs(10))
                 .unwrap()
                 .refreshing
         );
         assert!(
             service
-                .preview(&pr(1), now + STALE_AFTER)
+                .pr_preview(&pr(1), now + STALE_AFTER)
                 .unwrap()
                 .refreshing
         );
@@ -1265,7 +1710,7 @@ mod tests {
             ]
         });
         let outcome = parse_batch_response(&value, &refs, Token("t".into()), None);
-        let FetchOutcome::Fetched { statuses, .. } = &outcome else {
+        let FetchOutcome::Fetched { data: statuses, .. } = &outcome else {
             panic!("expected fetched");
         };
         assert!(matches!(statuses[0].1, PrFetch::Transient));
@@ -1276,15 +1721,15 @@ mod tests {
         fetched(&mut service, &[pr(1)], status(GithubPrState::Open, 0), now);
         service.entries.insert(pr(2), Entry::default());
         let fallback = service.apply_result(
-            GithubPrFetchResult {
+            GithubPrFetchResult::Prs {
                 refs: refs.to_vec(),
                 outcome,
             },
             now,
         );
-        assert_eq!(fallback, vec![pr(2)]);
+        assert_eq!(fallback, vec![GithubLinkRef::Pull(pr(2))]);
         // The PR that errored keeps its last status and is retried after the backoff.
-        assert!(service.preview(&pr(1), now).unwrap().status.is_some());
+        assert!(service.pr_preview(&pr(1), now).unwrap().status.is_some());
         assert!(!service.entries[&pr(1)].no_access);
         assert!(service.backoff_until.is_some());
     }
@@ -1312,16 +1757,16 @@ mod tests {
         }
         service.active_batches = 1;
         service.apply_result(
-            GithubPrFetchResult {
+            GithubPrFetchResult::Prs {
                 refs: refs[..25].to_vec(),
                 outcome: FetchOutcome::NoToken,
             },
             now,
         );
-        assert!(service.preview(&pr(30), now).unwrap().needs_auth);
+        assert!(service.pr_preview(&pr(30), now).unwrap().needs_auth);
         // Links that show up later get the hint without waiting for the retry.
-        service.poll(&[pr(31)], true, now, &sender);
-        assert!(service.preview(&pr(31), now).unwrap().needs_auth);
+        service.poll(&[GithubLinkRef::Pull(pr(31))], true, now, &sender);
+        assert!(service.pr_preview(&pr(31), now).unwrap().needs_auth);
     }
 
     #[test]
@@ -1330,7 +1775,7 @@ mod tests {
         let now = Instant::now();
         service.entries.insert(pr(1), Entry::default());
         let fallback = service.apply_result(
-            GithubPrFetchResult {
+            GithubPrFetchResult::Prs {
                 refs: vec![pr(1)],
                 outcome: FetchOutcome::RateLimited {
                     retry_after: Duration::from_secs(600),
@@ -1338,16 +1783,256 @@ mod tests {
             },
             now,
         );
-        assert_eq!(fallback, vec![pr(1)]);
-        assert!(service.preview(&pr(1), now).is_none());
+        assert_eq!(fallback, vec![GithubLinkRef::Pull(pr(1))]);
+        assert!(service.pr_preview(&pr(1), now).is_none());
     }
 
     #[test]
     fn token_is_redacted_in_debug_output() {
         let outcome = FetchOutcome::Fetched {
             token: Token("ghp_secret".into()),
-            statuses: Vec::new(),
+            data: Vec::<(GithubPrRef, PrFetch)>::new(),
         };
         assert!(!format!("{outcome:?}").contains("ghp_secret"));
+    }
+
+    fn stack(number: u64) -> GithubStackRef {
+        GithubStackRef {
+            owner: "o".into(),
+            repo: "r".into(),
+            number,
+        }
+    }
+
+    fn stack_fetched(
+        service: &mut GithubPrService,
+        stack: &GithubStackRef,
+        data: StackFetch,
+        now: Instant,
+    ) -> Vec<GithubLinkRef> {
+        service.apply_result(
+            GithubPrFetchResult::Stack {
+                stack: stack.clone(),
+                outcome: FetchOutcome::Fetched {
+                    token: Token("t".into()),
+                    data,
+                },
+            },
+            now,
+        )
+    }
+
+    fn members(open: bool, numbers: &[u64]) -> StackFetch {
+        StackFetch::Found(StackMembers {
+            base: "main".into(),
+            open,
+            numbers: numbers.to_vec(),
+        })
+    }
+
+    fn stack_preview(
+        service: &GithubPrService,
+        stack: &GithubStackRef,
+        now: Instant,
+    ) -> Option<GithubStackPreview> {
+        match service.preview(&GithubLinkRef::Stack(stack.clone()), now)? {
+            GithubLinkPreview::Stack(preview) => Some(preview),
+            GithubLinkPreview::Pull(_) => panic!("expected a stack preview"),
+        }
+    }
+
+    #[test]
+    fn parses_stack_response() {
+        let value = json!({
+            "number": 4188, "open": true, "base": { "ref": "main" },
+            "pull_requests": [
+                { "number": 4185, "title": "a" }, { "number": 4186 }, { "number": 4187 }
+            ]
+        });
+        assert_eq!(
+            parse_stack_response(&value),
+            Some(StackMembers {
+                base: "main".into(),
+                open: true,
+                numbers: vec![4185, 4186, 4187],
+            })
+        );
+        assert_eq!(
+            parse_stack_response(&json!({ "open": true, "pull_requests": [] })),
+            None
+        );
+    }
+
+    #[test]
+    fn stacks_expand_in_viewport_order_and_share_pr_entries() {
+        let mut service = GithubPrService::new();
+        let now = Instant::now();
+        let links = [
+            GithubLinkRef::Pull(pr(1)),
+            GithubLinkRef::Stack(stack(100)),
+            GithubLinkRef::Pull(pr(11)),
+        ];
+        assert_eq!(service.expand_links(&links), (vec![pr(1), pr(11)], true));
+        assert_eq!(
+            stack_preview(&service, &stack(100), now).unwrap().members,
+            None
+        );
+
+        stack_fetched(&mut service, &stack(100), members(true, &[10, 11, 12]), now);
+        assert_eq!(
+            service.expand_links(&links),
+            (vec![pr(1), pr(12), pr(11), pr(10)], false)
+        );
+
+        fetched(&mut service, &[pr(11)], status(GithubPrState::Open, 0), now);
+        let members = stack_preview(&service, &stack(100), now)
+            .unwrap()
+            .members
+            .unwrap();
+        assert_eq!(members.base, "main");
+        let numbers: Vec<_> = members
+            .prs
+            .iter()
+            .map(|preview| preview.pr.number)
+            .collect();
+        assert_eq!(numbers, [10, 11, 12]);
+        assert!(members.prs[0].status.is_none());
+        assert_eq!(
+            members.prs[1].status,
+            service.pr_preview(&pr(11), now).unwrap().status
+        );
+        assert!(members.prs[1].status.is_some());
+    }
+
+    #[test]
+    fn unloaded_stacks_load_first_and_only_open_stacks_refresh() {
+        let mut service = GithubPrService::new();
+        let now = Instant::now();
+        let open = [GithubLinkRef::Stack(stack(1))];
+        service.expand_links(&open);
+        // Member lists load even when the window is not focused.
+        assert_eq!(
+            service.select_due_stack(&open, false, false, now),
+            Some(DueStack::FirstLoad(stack(1)))
+        );
+        stack_fetched(&mut service, &stack(1), members(true, &[7]), now);
+        let secs = Duration::from_secs;
+        assert_eq!(
+            service.select_due_stack(&open, true, false, now + secs(30)),
+            None
+        );
+        assert_eq!(
+            service.select_due_stack(&open, true, true, now + ATTENTION_MAX_AGE),
+            Some(DueStack::Later(stack(1)))
+        );
+        assert_eq!(
+            service.select_due_stack(&open, false, false, now + OPEN_INTERVAL),
+            None
+        );
+        assert_eq!(
+            service.select_due_stack(&open, true, false, now + OPEN_INTERVAL),
+            Some(DueStack::Later(stack(1)))
+        );
+
+        let with_new = [
+            GithubLinkRef::Stack(stack(1)),
+            GithubLinkRef::Stack(stack(2)),
+        ];
+        service.expand_links(&with_new);
+        assert_eq!(
+            service.select_due_stack(&with_new, true, false, now + OPEN_INTERVAL),
+            Some(DueStack::FirstLoad(stack(2)))
+        );
+
+        stack_fetched(&mut service, &stack(1), members(false, &[7]), now);
+        assert_eq!(
+            service.select_due_stack(&open, true, true, now + secs(100_000)),
+            None
+        );
+    }
+
+    #[test]
+    fn inaccessible_and_failed_stacks_fall_back() {
+        let mut service = GithubPrService::new();
+        let now = Instant::now();
+        let url = "https://github.com/o/r/stack/1";
+        service.expand_links(&[
+            GithubLinkRef::Stack(stack(1)),
+            GithubLinkRef::Stack(stack(2)),
+        ]);
+        assert!(service.handles_url(url, now));
+        let fallback = stack_fetched(&mut service, &stack(1), StackFetch::Inaccessible, now);
+        assert_eq!(fallback, vec![GithubLinkRef::Stack(stack(1))]);
+        assert!(stack_preview(&service, &stack(1), now).is_none());
+        assert!(!service.handles_url(url, now));
+
+        let fallback = service.apply_result(
+            GithubPrFetchResult::Stack {
+                stack: stack(2),
+                outcome: FetchOutcome::Failed,
+            },
+            now,
+        );
+        assert_eq!(fallback, vec![GithubLinkRef::Stack(stack(2))]);
+        assert!(stack_preview(&service, &stack(2), now).is_none());
+        assert!(service.backoff_until.is_some());
+    }
+
+    #[test]
+    fn failed_stack_retries_wait_behind_pr_batches() {
+        let mut service = GithubPrService::new();
+        let now = Instant::now();
+        let links = [
+            GithubLinkRef::Stack(stack(1)),
+            GithubLinkRef::Pull(pr(5)),
+            GithubLinkRef::Stack(stack(2)),
+        ];
+        let (refs, _) = service.expand_links(&links);
+        let fetch = |service: &GithubPrService, refs: &[GithubPrRef]| match service
+            .next_fetch(&links, refs, true, false, now)
+        {
+            Some(NextFetch::Stack(stack)) => format!("stack {}", stack.number),
+            Some(NextFetch::Prs(prs)) => format!(
+                "prs {:?}",
+                prs.iter().map(|pr| pr.number).collect::<Vec<_>>()
+            ),
+            None => "none".to_string(),
+        };
+        assert_eq!(fetch(&service, &refs), "stack 1");
+        service.apply_result(
+            GithubPrFetchResult::Stack {
+                stack: stack(1),
+                outcome: FetchOutcome::Failed,
+            },
+            now,
+        );
+        // Stack 2 was never tried, so it still loads first.
+        assert_eq!(fetch(&service, &refs), "stack 2");
+        stack_fetched(&mut service, &stack(2), members(true, &[20]), now);
+        let (refs, _) = service.expand_links(&links);
+        for pr in &refs {
+            service.entries.entry(pr.clone()).or_default();
+        }
+        assert_eq!(fetch(&service, &refs), "prs [5, 20]");
+        fetched(
+            &mut service,
+            &[pr(5), pr(20)],
+            status(GithubPrState::Open, 0),
+            now,
+        );
+        // Nothing else is due, so the failed stack is retried.
+        assert_eq!(fetch(&service, &refs), "stack 1");
+    }
+
+    #[test]
+    fn inaccessible_stack_stops_polling_its_prs() {
+        let mut service = GithubPrService::new();
+        let now = Instant::now();
+        let links = [GithubLinkRef::Stack(stack(1))];
+        service.expand_links(&links);
+        stack_fetched(&mut service, &stack(1), members(true, &[7, 8]), now);
+        assert_eq!(service.expand_links(&links).0, vec![pr(8), pr(7)]);
+        stack_fetched(&mut service, &stack(1), StackFetch::Inaccessible, now);
+        assert!(service.expand_links(&links).0.is_empty());
     }
 }

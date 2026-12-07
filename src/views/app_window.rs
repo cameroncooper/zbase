@@ -25,7 +25,7 @@ use crate::{
         },
         conversation::{ConversationKind, ConversationSummary},
         giphy::giphy_media_preview,
-        github_pr::GithubPrRef,
+        github_pr::GithubLinkRef,
         ids::{ConversationId, MessageId, SidebarSectionId, UserId, WorkspaceId},
         message::{
             ChatEvent, ChatMessagePreview, LinkPreview, MessageFragment, MessageRecord,
@@ -2294,7 +2294,7 @@ impl AppWindow {
 
     /// Fetch only on-screen timeline links and thread replies.
     /// Offscreen history becomes eligible when the user scrolls to it.
-    fn visible_github_pr_refs(&self) -> Vec<GithubPrRef> {
+    fn visible_github_links(&self) -> Vec<GithubLinkRef> {
         let viewport = self.timeline_list_state.viewport_bounds();
         let visible = self
             .models
@@ -2314,7 +2314,7 @@ impl AppWindow {
                 }
             });
         let mut seen = HashSet::new();
-        let mut refs = Vec::new();
+        let mut links = Vec::new();
         let thread_rows = if self.models.thread_pane.open {
             crate::views::right_pane::build_thread_message_rows(
                 &self.models.thread_pane,
@@ -2337,14 +2337,14 @@ impl AppWindow {
             });
         for message in visible.chain(thread) {
             for url in extract_link_urls_from_fragments(&message.fragments) {
-                if let Some(pr) = GithubPrRef::parse(&url)
-                    && seen.insert(pr.clone())
+                if let Some(link) = GithubLinkRef::parse(&url)
+                    && seen.insert(link.clone())
                 {
-                    refs.push(pr);
+                    links.push(link);
                 }
             }
         }
-        refs
+        links
     }
 
     fn poll_github_prs(&mut self) -> bool {
@@ -2365,13 +2365,13 @@ impl AppWindow {
             }
             self.github_pr_attention_key = Some(attention_key);
         }
-        let refs = self.visible_github_pr_refs();
-        if refs.is_empty() {
+        let links = self.visible_github_links();
+        if links.is_empty() {
             return false;
         }
         self.github_pr_last_poll = Some(now);
         let changed = self.github_pr_service.poll(
-            &refs,
+            &links,
             self.window_is_focused,
             now,
             &self.github_pr_result_sender,
@@ -2388,7 +2388,7 @@ impl AppWindow {
             changed = true;
         }
         if !fallback.is_empty() {
-            // These PRs now use the ordinary link preview, which was skipped so far.
+            // These links now use the ordinary link preview, which was skipped so far.
             let timeline = self.models.timeline.rows.iter().filter_map(|row| {
                 if let crate::models::timeline_model::TimelineRow::Message(message_row) = row {
                     Some(&message_row.message)
@@ -2399,7 +2399,9 @@ impl AppWindow {
             let urls = timeline
                 .chain(self.models.thread_pane.replies.iter())
                 .flat_map(|message| extract_link_urls_from_fragments(&message.fragments))
-                .filter(|url| GithubPrRef::parse(url).is_some_and(|pr| fallback.contains(&pr)))
+                .filter(|url| {
+                    GithubLinkRef::parse(url).is_some_and(|link| fallback.contains(&link))
+                })
                 .collect::<Vec<_>>();
             for url in &urls {
                 self.og_service.schedule_fetch(url, &self.og_result_sender);
@@ -12557,29 +12559,29 @@ fn apply_github_pr_previews_to_messages(
         let urls = extract_link_urls_from_fragments(&message.fragments);
         let mut seen = HashSet::new();
         for url in &urls {
-            let Some(pr) = GithubPrRef::parse(url) else {
+            let Some(link) = GithubLinkRef::parse(url) else {
                 continue;
             };
-            if !seen.insert(pr.clone()) {
+            if !seen.insert(link.clone()) {
                 continue;
             }
             let existing = message
                 .link_previews
                 .iter()
-                .position(|preview| GithubPrRef::parse(&preview.url).as_ref() == Some(&pr));
-            match (existing, service.preview(&pr, now)) {
-                (Some(index), Some(pr_preview)) => {
+                .position(|preview| GithubLinkRef::parse(&preview.url).as_ref() == Some(&link));
+            match (existing, service.preview(&link, now)) {
+                (Some(index), Some(github)) => {
                     let preview = &mut message.link_previews[index];
-                    if preview.github_pr.as_ref() != Some(&pr_preview) {
-                        preview.github_pr = Some(pr_preview);
+                    if preview.github.as_ref() != Some(&github) {
+                        preview.github = Some(github);
                         changed = true;
                     }
                 }
-                (None, Some(pr_preview)) => {
+                (None, Some(github)) => {
                     message.link_previews.push(LinkPreview {
                         url: url.clone(),
                         site: Some("github.com".to_string()),
-                        github_pr: Some(pr_preview),
+                        github: Some(github),
                         ..LinkPreview::default()
                     });
                     changed = true;
@@ -12593,7 +12595,7 @@ fn apply_github_pr_previews_to_messages(
                     if is_empty_placeholder {
                         message.link_previews.remove(index);
                         changed = true;
-                    } else if preview.github_pr.take().is_some() {
+                    } else if preview.github.take().is_some() {
                         changed = true;
                     }
                 }
@@ -12644,7 +12646,7 @@ fn set_chat_message_preview(
                 && link_preview.description.is_none()
                 && link_preview.thumbnail_asset.is_none()
                 && !link_preview.is_media
-                && link_preview.github_pr.is_none();
+                && link_preview.github.is_none();
             if preview.is_none() && only_quote {
                 message.link_previews.remove(index);
             } else {
