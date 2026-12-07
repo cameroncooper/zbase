@@ -1255,11 +1255,22 @@ impl AppModels {
 
     pub fn demo_with_settings(settings: SettingsModel) -> Self {
         let sidebar_style = settings.sidebar_style;
+        let sidebar_unread_only = settings.sidebar_unread_only;
         let workspace_id = demo_workspace_id();
         let general_id = ConversationId::new(DEMO_GENERAL_ID);
         let route = demo_route_for_conversation(&general_id);
-        let channels = demo_channels();
-        let direct_messages = demo_direct_messages();
+        let mut channels = demo_channels();
+        let mut direct_messages = demo_direct_messages();
+        let scene = crate::app::demo::DemoScene::from_env();
+        for summary in channels.iter_mut().chain(&mut direct_messages) {
+            // What Grouped lists under Conversations: direct messages and simple teams.
+            let conversation =
+                summary.kind != ConversationKind::Channel || summary.is_simple_team();
+            if scene.everything_read() || (scene.conversations_read() && conversation) {
+                summary.unread_count = 0;
+                summary.mention_count = 0;
+            }
+        }
         let general = find_demo_conversation(&general_id).expect("missing demo #general");
         let me = demo_user_summary(&UserId::new(DEMO_ME));
 
@@ -1346,6 +1357,7 @@ impl AppModels {
             sidebar: SidebarModel {
                 mode: Default::default(),
                 style: sidebar_style,
+                unread_only: sidebar_unread_only,
                 recent_rows: Vec::new(),
                 sections: vec![
                     SidebarSection {

@@ -26,7 +26,7 @@ use crate::{
         },
         conversation::{ConversationKind, ConversationSummary},
         giphy::giphy_media_preview,
-        github_pr::GithubPrRef,
+        github_pr::GithubLinkRef,
         ids::{ConversationId, MessageId, SidebarSectionId, UserId, WorkspaceId},
         message::{
             ChatEvent, ChatMessagePreview, LinkPreview, MessageFragment, MessageRecord,
@@ -304,8 +304,9 @@ pub struct AppWindow {
     /// The sidebar's width changed (Previews are wider); on the next frame the
     /// window grows to keep the conversation's width, or the sidebar narrows.
     sidebar_fit_pending: bool,
-    /// The sidebar order the View menu's check mark shows.
-    view_menu_mode: Option<SidebarMode>,
+    /// The sidebar order and "Show unread only" state the View menu's check
+    /// marks show.
+    view_menu_mode: Option<(SidebarMode, bool)>,
     /// The count the Dock icon's badge shows.
     dock_badge_count: Option<u32>,
     closing_pane: Option<ClosingPane>,
@@ -726,6 +727,14 @@ impl SidebarHost for CachedSidebarView {
             let _ = owner.update(cx, |owner, cx| owner.set_sidebar_mode(mode, cx));
         });
     }
+    fn sidebar_set_unread_only(&mut self, unread_only: bool, cx: &mut Context<Self>) {
+        let owner = self.owner.clone();
+        cx.defer(move |cx| {
+            let _ = owner.update(cx, |owner, cx| {
+                owner.set_sidebar_unread_only(unread_only, cx);
+            });
+        });
+    }
 
     fn sidebar_toggle_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let owner = self.owner.clone();
@@ -886,6 +895,9 @@ impl SidebarHost for AppWindow {
     }
     fn sidebar_set_mode(&mut self, mode: SidebarMode, cx: &mut Context<Self>) {
         self.set_sidebar_mode(mode, cx);
+    }
+    fn sidebar_set_unread_only(&mut self, unread_only: bool, cx: &mut Context<Self>) {
+        self.set_sidebar_unread_only(unread_only, cx);
     }
 
     fn sidebar_toggle_quick_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2328,7 +2340,7 @@ impl AppWindow {
 
     /// Fetch only on-screen timeline links and thread replies.
     /// Offscreen history becomes eligible when the user scrolls to it.
-    fn visible_github_pr_refs(&self) -> Vec<GithubPrRef> {
+    fn visible_github_links(&self) -> Vec<GithubLinkRef> {
         let viewport = self.timeline_list_state.viewport_bounds();
         let visible = self
             .models
@@ -2348,7 +2360,7 @@ impl AppWindow {
                 }
             });
         let mut seen = HashSet::new();
-        let mut refs = Vec::new();
+        let mut links = Vec::new();
         let thread_rows = if self.models.thread_pane.open {
             crate::views::right_pane::build_thread_message_rows(
                 &self.models.thread_pane,
@@ -2371,14 +2383,14 @@ impl AppWindow {
             });
         for message in visible.chain(thread) {
             for url in extract_link_urls_from_fragments(&message.fragments) {
-                if let Some(pr) = GithubPrRef::parse(&url)
-                    && seen.insert(pr.clone())
+                if let Some(link) = GithubLinkRef::parse(&url)
+                    && seen.insert(link.clone())
                 {
-                    refs.push(pr);
+                    links.push(link);
                 }
             }
         }
-        refs
+        links
     }
 
     fn poll_github_prs(&mut self) -> bool {
@@ -2399,13 +2411,13 @@ impl AppWindow {
             }
             self.github_pr_attention_key = Some(attention_key);
         }
-        let refs = self.visible_github_pr_refs();
-        if refs.is_empty() {
+        let links = self.visible_github_links();
+        if links.is_empty() {
             return false;
         }
         self.github_pr_last_poll = Some(now);
         let changed = self.github_pr_service.poll(
-            &refs,
+            &links,
             self.window_is_focused,
             now,
             &self.github_pr_result_sender,
@@ -2422,7 +2434,7 @@ impl AppWindow {
             changed = true;
         }
         if !fallback.is_empty() {
-            // These PRs now use the ordinary link preview, which was skipped so far.
+            // These links now use the ordinary link preview, which was skipped so far.
             let timeline = self.models.timeline.rows.iter().filter_map(|row| {
                 if let crate::models::timeline_model::TimelineRow::Message(message_row) = row {
                     Some(&message_row.message)
@@ -2433,7 +2445,9 @@ impl AppWindow {
             let urls = timeline
                 .chain(self.models.thread_pane.replies.iter())
                 .flat_map(|message| extract_link_urls_from_fragments(&message.fragments))
-                .filter(|url| GithubPrRef::parse(url).is_some_and(|pr| fallback.contains(&pr)))
+                .filter(|url| {
+                    GithubLinkRef::parse(url).is_some_and(|link| fallback.contains(&link))
+                })
                 .collect::<Vec<_>>();
             for url in &urls {
                 self.og_service.schedule_fetch(url, &self.og_result_sender);
@@ -3377,6 +3391,10 @@ impl AppWindow {
             window,
             cx,
         );
+        if let Some(width) = crate::app::demo::sidebar_width_override() {
+            self.models.set_sidebar_width(width);
+            self.sync_sidebar_view_state(cx);
+        }
         // Shots show a key window unless the scene is about the inactive look.
         if scene != DemoScene::Inactive {
             cx.activate(true);
@@ -3420,7 +3438,19 @@ impl AppWindow {
                 };
                 self.show_reaction_hover_tooltip(content, x, y, cx);
             }
-            DemoScene::Chat | DemoScene::ChatPreviews | DemoScene::Dm => {}
+            DemoScene::Chat
+            | DemoScene::ChatPreviews
+            | DemoScene::Dm
+            | DemoScene::ChatUnreadOnly => {}
+            DemoScene::ChatGroupedUnreadOnly | DemoScene::ChatGroupedUnreadOnlyTeams => {
+                self.set_sidebar_mode(crate::models::settings_model::SidebarMode::Grouped, cx);
+            }
+            DemoScene::ChatUnreadOnlyEmpty | DemoScene::ChatGroupedUnreadOnlyEmpty => {
+                if scene == DemoScene::ChatGroupedUnreadOnlyEmpty {
+                    self.set_sidebar_mode(crate::models::settings_model::SidebarMode::Grouped, cx);
+                }
+                self.navigate_to(self.activity_route(), window, cx);
+            }
             DemoScene::ChatPreviewsLive => {
                 self.apply_typing_indicator_update(
                     &ConversationId::new(demo::DEMO_DM_ID),
@@ -4498,8 +4528,12 @@ impl AppWindow {
                         .filter_map(|row| {
                             row.route.clone().map(|route| {
                                 let conversation_key = route_conversation_key(&route);
-                                let notification_settings =
-                                    conversation_key.and_then(|id| overrides.get(id));
+                                let (row_muted, mention_count) =
+                                    crate::models::sidebar_model::row_notifications(
+                                        conversation_key.and_then(|id| overrides.get(id)),
+                                        conversation_key.is_some_and(|id| muted.contains(id)),
+                                        row.mention_count,
+                                    );
                                 crate::models::sidebar_model::SidebarRow {
                                     label: row.label.clone(),
                                     team: match &route {
@@ -4509,20 +4543,11 @@ impl AppWindow {
                                         _ => None,
                                     },
                                     unread_count: row.unread_count,
-                                    mention_count: if notification_settings
-                                        .is_some_and(|settings| settings.ignore_mentions)
-                                    {
-                                        0
-                                    } else {
-                                        row.mention_count
-                                    },
+                                    mention_count,
                                     preview: conversation_key
                                         .and_then(|id| self.sidebar_previews.get(id))
                                         .cloned(),
-                                    muted: notification_settings.map_or_else(
-                                        || conversation_key.is_some_and(|id| muted.contains(id)),
-                                        |settings| settings.muted,
-                                    ),
+                                    muted: row_muted,
                                     route,
                                 }
                             })
@@ -4550,6 +4575,7 @@ impl AppWindow {
                 &self.models.sidebar.sections,
                 &self.models.app.active_workspace_id,
                 &self.sidebar_previews,
+                &self.models.settings.conversation_notifications,
             );
         }
 
@@ -7765,7 +7791,7 @@ impl AppWindow {
         match sidebar.mode {
             SidebarMode::Recent => {
                 if let Some(index) = sidebar
-                    .visible_recent_rows()
+                    .visible_recent_rows(&self.models.navigation.current)
                     .position(|recent| &recent.row.route == route)
                 {
                     self.sidebar_handles
@@ -7794,6 +7820,14 @@ impl AppWindow {
     ) {
         if self.models.set_sidebar_style(style) {
             self.sidebar_fit_pending = true;
+            self.persist_settings();
+            self.reveal_sidebar_route(&self.models.navigation.current);
+            self.refresh(cx);
+        }
+    }
+
+    pub(crate) fn set_sidebar_unread_only(&mut self, unread_only: bool, cx: &mut Context<Self>) {
+        if self.models.set_sidebar_unread_only(unread_only) {
             self.persist_settings();
             self.reveal_sidebar_route(&self.models.navigation.current);
             self.refresh(cx);
@@ -10004,6 +10038,15 @@ impl AppWindow {
         self.set_sidebar_mode(SidebarMode::Grouped, cx);
     }
 
+    fn toggle_sidebar_unread_only_action(
+        &mut self,
+        _: &commands::ToggleSidebarUnreadOnly,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_sidebar_unread_only(!self.models.sidebar.unread_only, cx);
+    }
+
     /// Puts the sum of the sidebar's badges on the Dock icon: unread messages
     /// for DMs, Keybase's badge count for channels.
     fn sync_dock_badge(&mut self) {
@@ -10054,14 +10097,18 @@ impl AppWindow {
         }
     }
 
-    /// Moves the View menu's check mark to the current sidebar order.
+    /// Moves the View menu's check marks to the current sidebar order and filter.
     fn sync_view_menu(&mut self) {
-        use crate::app::bootstrap::{GROUP_BY_TEAM_ITEM, SORT_BY_RECENT_ITEM, VIEW_MENU};
+        use crate::app::bootstrap::{
+            GROUP_BY_TEAM_ITEM, SHOW_UNREAD_ONLY_ITEM, SORT_BY_RECENT_ITEM, VIEW_MENU,
+        };
         let mode = self.models.sidebar.mode;
-        if self.view_menu_mode == Some(mode) {
+        let unread_only = self.models.sidebar.unread_only;
+        if self.view_menu_mode == Some((mode, unread_only)) {
             return;
         }
-        self.view_menu_mode = Some(mode);
+        self.view_menu_mode = Some((mode, unread_only));
+        crate::app::menu_state::set_checked(VIEW_MENU, SHOW_UNREAD_ONLY_ITEM, unread_only);
         crate::app::menu_state::set_checked(
             VIEW_MENU,
             SORT_BY_RECENT_ITEM,
@@ -10879,6 +10926,7 @@ impl Render for AppWindow {
                     .on_action(cx.listener(Self::check_for_updates_action))
                     .on_action(cx.listener(Self::sort_sidebar_by_recent_action))
                     .on_action(cx.listener(Self::group_sidebar_by_team_action))
+                    .on_action(cx.listener(Self::toggle_sidebar_unread_only_action))
                     .on_action(cx.listener(Self::toggle_thread_pane_action))
                     .on_action(cx.listener(Self::toggle_members_pane_action))
                     .on_action(cx.listener(Self::catch_me_up_action))
@@ -12727,29 +12775,29 @@ fn apply_github_pr_previews_to_messages(
         let urls = extract_link_urls_from_fragments(&message.fragments);
         let mut seen = HashSet::new();
         for url in &urls {
-            let Some(pr) = GithubPrRef::parse(url) else {
+            let Some(link) = GithubLinkRef::parse(url) else {
                 continue;
             };
-            if !seen.insert(pr.clone()) {
+            if !seen.insert(link.clone()) {
                 continue;
             }
             let existing = message
                 .link_previews
                 .iter()
-                .position(|preview| GithubPrRef::parse(&preview.url).as_ref() == Some(&pr));
-            match (existing, service.preview(&pr, now)) {
-                (Some(index), Some(pr_preview)) => {
+                .position(|preview| GithubLinkRef::parse(&preview.url).as_ref() == Some(&link));
+            match (existing, service.preview(&link, now)) {
+                (Some(index), Some(github)) => {
                     let preview = &mut message.link_previews[index];
-                    if preview.github_pr.as_ref() != Some(&pr_preview) {
-                        preview.github_pr = Some(pr_preview);
+                    if preview.github.as_ref() != Some(&github) {
+                        preview.github = Some(github);
                         changed = true;
                     }
                 }
-                (None, Some(pr_preview)) => {
+                (None, Some(github)) => {
                     message.link_previews.push(LinkPreview {
                         url: url.clone(),
                         site: Some("github.com".to_string()),
-                        github_pr: Some(pr_preview),
+                        github: Some(github),
                         ..LinkPreview::default()
                     });
                     changed = true;
@@ -12763,7 +12811,7 @@ fn apply_github_pr_previews_to_messages(
                     if is_empty_placeholder {
                         message.link_previews.remove(index);
                         changed = true;
-                    } else if preview.github_pr.take().is_some() {
+                    } else if preview.github.take().is_some() {
                         changed = true;
                     }
                 }
@@ -12814,7 +12862,7 @@ fn set_chat_message_preview(
                 && link_preview.description.is_none()
                 && link_preview.thumbnail_asset.is_none()
                 && !link_preview.is_media
-                && link_preview.github_pr.is_none();
+                && link_preview.github.is_none();
             if preview.is_none() && only_quote {
                 message.link_previews.remove(index);
             } else {

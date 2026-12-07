@@ -12,12 +12,9 @@ use crate::{
         sidebar_model::{SidebarAvatar, SidebarModel},
         sidebar_preview::PreviewLive,
     },
-    views::{avatar::Avatar, text_secondary},
+    views::avatar::Avatar,
 };
-use gpui_kit::{
-    AnyElement, Context, IntoElement, ParentElement, Styled, UniformListScrollHandle, div, px, rgb,
-    uniform_list,
-};
+use gpui_kit::{AnyElement, Context, Styled, UniformListScrollHandle, px, uniform_list};
 use std::collections::{HashMap, HashSet};
 
 pub(super) fn render<H: SidebarHost>(
@@ -30,7 +27,10 @@ pub(super) fn render<H: SidebarHost>(
     cx: &mut Context<H>,
 ) -> AnyElement {
     let filter = sidebar.filter.trim().to_lowercase();
-    let rows = sidebar.visible_recent_rows().cloned().collect::<Vec<_>>();
+    let rows = sidebar
+        .visible_recent_rows(current)
+        .cloned()
+        .collect::<Vec<_>>();
     let ambiguous = ambiguous_channel_labels(&rows);
     let theme = crate::views::current_theme();
     let text_size = typography::sidebar_text_size();
@@ -43,18 +43,13 @@ pub(super) fn render<H: SidebarHost>(
     let live = sidebar.live_previews.clone();
     let owner = cx.entity().downgrade();
     if rows.is_empty() {
-        return div()
-            .flex_1()
-            .px_2()
-            .py_2()
-            .text_size(typography::caption())
-            .text_color(rgb(text_secondary()))
-            .child(if filter.is_empty() {
-                "No conversations yet"
-            } else {
-                "No matching conversations"
-            })
-            .into_any_element();
+        return super::list_caption(if !filter.is_empty() {
+            "No matching conversations"
+        } else if sidebar.unread_only {
+            super::NO_UNREAD_CAPTION
+        } else {
+            "No conversations yet"
+        });
     }
     let list = uniform_list("sidebar-recent-list", rows.len(), move |range, _, app| {
         owner

@@ -1,7 +1,7 @@
 use crate::domain::{
     attachment::AttachmentSummary,
     backend::BackendId,
-    github_pr::GithubPrPreview,
+    github_pr::GithubLinkPreview,
     ids::{ConversationId, MessageId, UserId},
 };
 
@@ -17,8 +17,8 @@ pub struct LinkPreview {
     pub media_width: Option<u32>,
     pub media_height: Option<u32>,
     pub is_video: bool,
-    /// Live PR status for GitHub pull request links. Never persisted.
-    pub github_pr: Option<GithubPrPreview>,
+    /// Live status for GitHub pull request and stack links. Never persisted.
+    pub github: Option<GithubLinkPreview>,
     /// The linked message for `keybase://chat/...` links. Never persisted.
     pub chat_message: Option<ChatMessagePreview>,
     /// The viewer folded this media preview away. Never persisted.

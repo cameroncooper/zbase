@@ -180,6 +180,7 @@ pub struct AppModels {
 impl AppModels {
     pub fn empty_with_settings(settings: SettingsModel) -> Self {
         let sidebar_style = settings.sidebar_style;
+        let sidebar_unread_only = settings.sidebar_unread_only;
         let workspace_id = WorkspaceId::new("ws_primary");
         let conversation_id = ConversationId::new("conv_placeholder");
         let route = Route::WorkspaceHome {
@@ -212,6 +213,7 @@ impl AppModels {
             sidebar: SidebarModel {
                 mode: Default::default(),
                 style: sidebar_style,
+                unread_only: sidebar_unread_only,
                 recent_rows: Vec::new(),
                 sections: vec![],
                 filter: String::new(),
@@ -474,6 +476,16 @@ impl AppModels {
             .get(&self.sidebar_mode_key())
             .copied()
             .unwrap_or_default();
+        // Global, unlike Recent/Grouped: wanting only unread doesn't depend on the account.
+        self.sidebar.unread_only = self.settings.sidebar_unread_only;
+    }
+
+    /// Turns "Show unread only" on or off; `false` when it already was.
+    pub fn set_sidebar_unread_only(&mut self, unread_only: bool) -> bool {
+        let changed = self.settings.sidebar_unread_only != unread_only;
+        self.settings.sidebar_unread_only = unread_only;
+        self.sidebar.unread_only = unread_only;
+        changed
     }
 
     pub fn set_sidebar_style(&mut self, style: settings_model::SidebarStyle) -> bool {
@@ -993,13 +1005,19 @@ impl AppModels {
             return;
         }
 
-        let current = self
+        let last = routes.len() as isize - 1;
+        let position = self
             .sidebar
             .highlighted_route
             .as_ref()
-            .and_then(|route| routes.iter().position(|candidate| candidate == route))
-            .unwrap_or(0) as isize;
-        let next = (current + direction).clamp(0, routes.len() as isize - 1) as usize;
+            .and_then(|route| routes.iter().position(|candidate| candidate == route));
+        // From a highlight that isn't listed (a page like Activity, or a row the
+        // unread filter hides), down starts at the top and up at the bottom.
+        let next = match position {
+            Some(index) => (index as isize + direction).clamp(0, last),
+            None if direction < 0 => last,
+            None => 0,
+        } as usize;
         self.sidebar.highlighted_route = Some(routes[next].clone());
     }
 
@@ -2279,27 +2297,23 @@ impl AppModels {
         })
     }
 
+    /// The conversations keyboard movement walks: exactly the ones the
+    /// sidebar draws, in the same order.
     fn visible_sidebar_routes(&self) -> Vec<Route> {
-        let filter = self.sidebar.filter.trim().to_lowercase();
-        if self.sidebar.mode == settings_model::SidebarMode::Recent {
-            return self
-                .sidebar
-                .visible_recent_rows()
-                .map(|recent| recent.row.route.clone())
-                .collect();
-        }
         let current = &self.navigation.current;
-        self.sidebar
-            .sections
-            .iter()
-            .flat_map(|section| section.visible_rows(current))
-            .filter(|row| {
-                filter.is_empty()
-                    || row.full_label().to_lowercase().contains(&filter)
-                    || row.route.label().to_lowercase().contains(&filter)
-            })
-            .map(|row| row.route.clone())
-            .collect()
+        match self.sidebar.mode {
+            settings_model::SidebarMode::Recent => self
+                .sidebar
+                .visible_recent_rows(current)
+                .map(|recent| recent.row.route.clone())
+                .collect(),
+            settings_model::SidebarMode::Grouped => self
+                .sidebar
+                .grouped_listing(current)
+                .routes()
+                .cloned()
+                .collect(),
+        }
     }
 
     fn timeline_message_ids(&self) -> Vec<MessageId> {

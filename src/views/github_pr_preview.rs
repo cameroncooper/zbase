@@ -11,21 +11,22 @@ use crate::views::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{Div, IntoElement, ParentElement, Styled, div, px, rgb};
+use std::fmt;
 
-const PR_ICON: &str = "assets/icons/git-pull-request.svg";
+pub(crate) const PR_ICON: &str = "assets/icons/git-pull-request.svg";
 const DRAFT_ICON: &str = "assets/icons/git-pull-request-draft.svg";
-const CLOSED_ICON: &str = "assets/icons/git-pull-request-closed.svg";
-const MERGED_ICON: &str = "assets/icons/git-merge.svg";
-const CHECK_ICON: &str = "assets/icons/check.svg";
-const X_ICON: &str = "assets/icons/x.svg";
-const RUNNING_ICON: &str = "assets/icons/loader.svg";
-const EYE_ICON: &str = "assets/icons/eye.svg";
-const CHANGES_ICON: &str = "assets/icons/file-diff.svg";
-const COMMENT_ICON: &str = "assets/icons/message-square.svg";
-const MAX_WIDTH: f32 = 520.;
+pub(crate) const CLOSED_ICON: &str = "assets/icons/git-pull-request-closed.svg";
+pub(crate) const MERGED_ICON: &str = "assets/icons/git-merge.svg";
+pub(crate) const CHECK_ICON: &str = "assets/icons/check.svg";
+pub(crate) const X_ICON: &str = "assets/icons/x.svg";
+pub(crate) const RUNNING_ICON: &str = "assets/icons/loader.svg";
+pub(crate) const EYE_ICON: &str = "assets/icons/eye.svg";
+pub(crate) const CHANGES_ICON: &str = "assets/icons/file-diff.svg";
+pub(crate) const COMMENT_ICON: &str = "assets/icons/message-square.svg";
+pub(crate) const MAX_WIDTH: f32 = 520.;
 
 #[derive(Clone, Copy)]
-enum Tone {
+pub(crate) enum Tone {
     Good,
     Bad,
     Waiting,
@@ -35,7 +36,7 @@ enum Tone {
 
 impl Tone {
     /// (foreground, background)
-    fn colors(self) -> (u32, u32) {
+    pub(crate) fn colors(self) -> (u32, u32) {
         match self {
             Tone::Good => (affinity_positive(), success_soft()),
             Tone::Bad => (affinity_broken(), danger_soft()),
@@ -46,7 +47,7 @@ impl Tone {
     }
 }
 
-fn merged_colors() -> (u32, u32) {
+pub(crate) fn merged_colors() -> (u32, u32) {
     if is_dark_theme() {
         (0xa371f7, 0x2c2240)
     } else {
@@ -190,18 +191,18 @@ fn status_chips(row: Div, status: &GithubPrStatus, refreshing: bool) -> Div {
             .child(comments_chip(status)),
     };
     row.child(diff_stat(status.additions, status.deletions))
-        .when(refreshing, |row| {
-            row.child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .text_size(typography::caption())
-                    .text_color(rgb(text_secondary()))
-                    .child(icon_asset(RUNNING_ICON, 11., text_secondary()))
-                    .child("updating…"),
-            )
-        })
+        .when(refreshing, |row| row.child(updating_indicator()))
+}
+
+pub(crate) fn updating_indicator() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_size(typography::caption())
+        .text_color(rgb(text_secondary()))
+        .child(icon_asset(RUNNING_ICON, 11., text_secondary()))
+        .child("updating…")
 }
 
 fn checks_chip(checks: &GithubCheckCounts) -> Option<Div> {
@@ -262,7 +263,7 @@ fn comments_chip(status: &GithubPrStatus) -> Div {
     }
 }
 
-fn diff_stat(additions: u32, deletions: u32) -> Div {
+pub(crate) fn diff_stat(additions: impl fmt::Display, deletions: impl fmt::Display) -> Div {
     div()
         .flex()
         .gap_1()
@@ -281,7 +282,11 @@ fn diff_stat(additions: u32, deletions: u32) -> Div {
         )
 }
 
-fn chip(icon: &'static str, label: impl Into<gpui_kit::SharedString>, tone: Tone) -> Div {
+pub(crate) fn chip(
+    icon: &'static str,
+    label: impl Into<gpui_kit::SharedString>,
+    tone: Tone,
+) -> Div {
     let (fg, bg) = tone.colors();
     div()
         .flex()
@@ -308,7 +313,7 @@ fn pill(label: &'static str, tone: Tone) -> Div {
         .child(label)
 }
 
-fn skeleton(width: f32, height: f32) -> impl IntoElement {
+pub(crate) fn skeleton(width: f32, height: f32) -> impl IntoElement {
     div()
         .w(px(width))
         .h(px(height))
@@ -316,7 +321,7 @@ fn skeleton(width: f32, height: f32) -> impl IntoElement {
         .bg(rgb(panel_alt_bg()))
 }
 
-fn plural(n: u32, one: &str, many: &str) -> String {
+pub(crate) fn plural(n: u32, one: &str, many: &str) -> String {
     if n == 1 {
         format!("1 {one}")
     } else {

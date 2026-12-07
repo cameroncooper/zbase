@@ -1,3 +1,4 @@
+use crate::domain::github_pr::GithubLinkPreview;
 use crate::views::typography;
 mod details;
 pub(crate) mod files;
@@ -903,8 +904,24 @@ fn render_link_previews(
                 .into_any_element();
             }
 
-            if let Some(pr_preview) = preview.github_pr.as_ref() {
-                return crate::views::github_pr_preview::render_github_pr_preview(pr_preview)
+            if let Some(github) = preview.github.as_ref() {
+                let card = match github {
+                    GithubLinkPreview::Pull(pr_preview) => {
+                        crate::views::github_pr_preview::render_github_pr_preview(pr_preview)
+                    }
+                    GithubLinkPreview::Stack(stack_preview) => {
+                        crate::views::github_stack_preview::render_github_stack_preview(
+                            stack_preview,
+                            |pr_url| {
+                                cx.listener(move |this, _: &gpui_kit::ClickEvent, window, cx| {
+                                    this.open_url_or_deep_link(&pr_url, window, cx);
+                                    cx.stop_propagation();
+                                })
+                            },
+                        )
+                    }
+                };
+                return card
                     .id(element_id)
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.open_url_or_deep_link(&url, window, cx);

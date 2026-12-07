@@ -11,6 +11,7 @@ actions!(
         CheckForUpdates,
         SortSidebarByRecent,
         GroupSidebarByTeam,
+        ToggleSidebarUnreadOnly,
         ToggleThreadPane,
         ToggleMembersPane,
         ToggleDetailsPane,

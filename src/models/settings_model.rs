@@ -43,6 +43,9 @@ pub struct SettingsModel {
     /// macOS only, off until turned on in Settings.
     pub show_menu_bar_icon: bool,
     pub sidebar_style: SidebarStyle,
+    /// The conversation list shows only unread conversations (and the open
+    /// one); off until turned on, the same for every account.
+    pub sidebar_unread_only: bool,
     /// Whether people appear by profile name or by username, everywhere.
     pub name_style: NameStyle,
     pub emoji_skin_tone: Option<String>,
@@ -71,6 +74,7 @@ impl Default for SettingsModel {
             show_right_pane: true,
             show_menu_bar_icon: false,
             sidebar_style: SidebarStyle::Compact,
+            sidebar_unread_only: false,
             name_style: NameStyle::FullName,
             emoji_skin_tone: None,
             emoji_recents: Vec::new(),

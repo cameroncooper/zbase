@@ -43,6 +43,12 @@ pub fn install(cx: &mut App) {
             cx,
         ),
         command_binding(
+            "alt-cmd-3",
+            commands::ToggleSidebarUnreadOnly,
+            Some("Workspace"),
+            cx,
+        ),
+        command_binding(
             "cmd-shift-\\",
             commands::ToggleThreadPane,
             Some("Workspace"),
