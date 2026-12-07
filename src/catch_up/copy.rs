@@ -140,7 +140,7 @@ mod tests {
 
     #[test]
     fn a_tldr_alone_copies_as_the_summary_with_no_bullets() {
-        let view = view("TL;DR: Alice shipped it.\n- Nothing was addressed to you.");
+        let view = view("TL;DR: Alice shipped it.");
         assert_eq!(
             summary_copy_text(&view).as_deref(),
             Some("TL;DR: Alice shipped it.")

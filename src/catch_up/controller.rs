@@ -161,8 +161,8 @@ pub struct SummaryDetails {
     /// The times of the oldest and newest message that travel.
     pub first_ms: Option<i64>,
     pub last_ms: Option<i64>,
-    /// The dispatched request's fact: whether any message addresses the
-    /// reader, so a kept summary is drawn with the same fences.
+    /// The dispatched request's fact: whether any message that was sent
+    /// addresses the reader (kept with the summary).
     pub addressed_to_you: bool,
 }
 
@@ -334,6 +334,10 @@ pub struct CatchUpController {
     /// The read point and range of a re-read, kept if it fails, so Try again
     /// re-reads the same range and compares with the same question.
     retry: HashMap<ConversationId, (Option<MessageId>, Reread)>,
+    /// How each message of the set last built for a conversation addresses the
+    /// reader, so the fact can be worked out again over a smaller set (the
+    /// recut after "too large") from exactly what is sent.
+    addressing: HashMap<ConversationId, Vec<EntryAddressing>>,
     /// What the window last said about the person. Never noted means nobody
     /// has said the person is there: the gate refuses (fail closed), except in
     /// test builds, where the older unit tests drive the controller alone.
@@ -361,6 +365,7 @@ impl CatchUpController {
             pending_tick: HashSet::new(),
             tick_to_save: HashSet::new(),
             retry: HashMap::new(),
+            addressing: HashMap::new(),
             presence: None,
             unnoted_is_present: cfg!(test),
             send_after: initial_send_after(cfg!(test)),
@@ -779,6 +784,8 @@ impl CatchUpController {
         // The read worked: nothing is left to retry from.
         self.retry.remove(conversation);
         let built = build_request(conversation, &span, &window, &bounds, fence);
+        self.addressing
+            .insert(conversation.clone(), built.addressing.clone());
         if built.request.entries.is_empty() {
             self.set(conversation, State::Empty { window });
             return Step::Nothing;
@@ -1150,14 +1157,19 @@ impl CatchUpController {
             // Too large: the newest half of what the person confirmed, so
             // nothing new leaves; the panel then says what it covers.
             Err(SummarizeError::TooLarge) if !retried && request.entries.len() > 1 => {
-                let (request, dropped) = newest_half(request);
+                let (mut request, dropped) = newest_half(request);
                 let times: Vec<Option<i64>> = times.into_iter().skip(dropped).collect();
+                let ids: Vec<String> = counted.ids.iter().skip(dropped).cloned().collect();
+                // The fact is worked out again over exactly what is sent now:
+                // a message or a reader's message that was cut no longer
+                // counts.
+                request.addressed_to_you = self.addressed_among_ids(conversation, &ids);
                 let details = SummaryDetails {
                     covered: request.entries.len(),
                     first_ms: times.iter().flatten().copied().min(),
+                    addressed_to_you: request.addressed_to_you,
                     ..details
                 };
-                let ids: Vec<String> = counted.ids.iter().skip(dropped).cloned().collect();
                 return self.dispatch_counted(
                     conversation,
                     Gathered {
@@ -1260,6 +1272,20 @@ impl CatchUpController {
         self.is_making(conversation)
     }
 
+    /// The addressed-to-you fact over exactly the messages with these ids (the
+    /// ones in a smaller set than was built). A message this controller has no
+    /// record of counts as not addressing the reader.
+    fn addressed_among_ids(&self, conversation: &ConversationId, ids: &[String]) -> bool {
+        let Some(all) = self.addressing.get(conversation) else {
+            return false;
+        };
+        let among: Vec<EntryAddressing> = ids
+            .iter()
+            .filter_map(|id| all.iter().find(|item| item.id == *id).cloned())
+            .collect();
+        addressed_among(&among)
+    }
+
     pub fn details(&self, conversation: &ConversationId) -> Option<&SummaryDetails> {
         match self.state(conversation) {
             State::Confirming { details, .. }
@@ -1270,8 +1296,42 @@ impl CatchUpController {
     }
 }
 
+/// How one message bears on the reader, kept so the fact can be worked out
+/// again over any subset that is sent.
+#[derive(Clone, Debug)]
+struct EntryAddressing {
+    id: String,
+    /// The reader wrote it.
+    by_reader: bool,
+    /// It @mentions the reader, names them as a whole word, or uses @here or
+    /// @channel (never true for the reader's own message).
+    mentions: bool,
+    /// The messages it replies to or whose thread it is in.
+    replies_to: Vec<String>,
+}
+
+/// Whether any message among these addresses the reader: one that mentions
+/// them, or replies to a message of the reader's that is also among these.
+fn addressed_among(among: &[EntryAddressing]) -> bool {
+    let readers: HashSet<&str> = among
+        .iter()
+        .filter(|item| item.by_reader)
+        .map(|item| item.id.as_str())
+        .collect();
+    among.iter().any(|item| {
+        !item.by_reader
+            && (item.mentions
+                || item
+                    .replies_to
+                    .iter()
+                    .any(|target| readers.contains(target.as_str())))
+    })
+}
+
 struct BuiltRequest {
     request: SummaryRequest,
+    /// How each message of the request bears on the reader, in the same order.
+    addressing: Vec<EntryAddressing>,
     /// The time of each message of the request, in the same order.
     times: Vec<Option<i64>>,
     /// The message id of each message of the request, in the same order.
@@ -1410,13 +1470,13 @@ fn build_request(
     bounds: &Bounds,
     fence: Option<u64>,
 ) -> BuiltRequest {
-    let readers_messages: HashSet<&str> = span
-        .entries
-        .iter()
-        .filter(|entry| is_the_reader(span, entry))
-        .map(|entry| entry.record.id.0.as_str())
-        .collect();
-    type Kept = (Option<i64>, Option<u64>, String, TranscriptEntry, bool);
+    type Kept = (
+        Option<i64>,
+        Option<u64>,
+        String,
+        TranscriptEntry,
+        EntryAddressing,
+    );
     let mut kept: Vec<Kept> = span
         .entries
         .iter()
@@ -1425,13 +1485,13 @@ fn build_request(
         .filter(|entry| may_travel(conversation, entry))
         .filter_map(|entry| {
             transcript_entry(entry).map(|item| {
-                let addressed = addresses_the_reader(span, entry, &item, &readers_messages);
+                let addressing = addressing_of(span, entry, &item);
                 (
                     entry.record.timestamp_ms,
                     entry.record.id.0.parse::<u64>().ok(),
                     entry.record.id.0.clone(),
                     item,
-                    addressed,
+                    addressing,
                 )
             })
         })
@@ -1450,8 +1510,10 @@ fn build_request(
     }
     let newest_id = kept.iter().filter_map(|(_, id, _, _, _)| *id).max();
     let ids: Vec<String> = kept.iter().map(|(_, _, id, _, _)| id.clone()).collect();
-    // True when any message that travels addresses the reader.
-    let addressed_to_you = kept.iter().any(|(_, _, _, _, addressed)| *addressed);
+    // Worked out over exactly what leaves: a message the caps cut, or a
+    // message of the reader's that was cut, no longer counts.
+    let addressing: Vec<EntryAddressing> = kept.iter().map(|item| item.4.clone()).collect();
+    let addressed_to_you = addressed_among(&addressing);
     let (times, entries): (Vec<_>, Vec<_>) = kept
         .into_iter()
         .map(|(time, _, _, entry, _)| (time, entry))
@@ -1465,6 +1527,7 @@ fn build_request(
             entries,
             addressed_to_you,
         },
+        addressing,
         times,
         ids,
         count,
@@ -1481,30 +1544,29 @@ fn is_the_reader(span: &LoadedSpan, entry: &SpanEntry) -> bool {
             .eq_ignore_ascii_case(&span.viewer_username)
 }
 
-/// Whether a message (written by someone else) addresses the reader: it
-/// @mentions them, names their username as a whole word in any case, replies
-/// to one of their messages, or uses @here or @channel.
-fn addresses_the_reader(
-    span: &LoadedSpan,
-    entry: &SpanEntry,
-    item: &TranscriptEntry,
-    readers_messages: &HashSet<&str>,
-) -> bool {
-    if is_the_reader(span, entry) {
-        return false;
-    }
+/// How a message bears on the reader: whether the reader wrote it, whether its
+/// words @mention them, name their username as a whole word in any case, or
+/// use @here or @channel (never for the reader's own message), and which
+/// messages it replies to.
+fn addressing_of(span: &LoadedSpan, entry: &SpanEntry, item: &TranscriptEntry) -> EntryAddressing {
     let record = &entry.record;
-    let replies_to_reader = [record.reply_to.as_ref(), record.thread_root_id.as_ref()]
-        .into_iter()
-        .flatten()
-        .any(|id| readers_messages.contains(id.0.as_str()));
-    if replies_to_reader {
-        return true;
+    let by_reader = is_the_reader(span, entry);
+    let mentions = !by_reader && {
+        let text = item.text.to_lowercase();
+        contains_whole_word(&text, &span.viewer_username.to_lowercase())
+            || contains_whole_word(&text, "@here")
+            || contains_whole_word(&text, "@channel")
+    };
+    EntryAddressing {
+        id: record.id.0.clone(),
+        by_reader,
+        mentions,
+        replies_to: [record.reply_to.as_ref(), record.thread_root_id.as_ref()]
+            .into_iter()
+            .flatten()
+            .map(|id| id.0.clone())
+            .collect(),
     }
-    let text = item.text.to_lowercase();
-    contains_whole_word(&text, &span.viewer_username.to_lowercase())
-        || contains_whole_word(&text, "@here")
-        || contains_whole_word(&text, "@channel")
 }
 
 fn is_word_char(c: char) -> bool {
@@ -1901,21 +1963,70 @@ mod tests {
     }
 
     #[test]
-    fn the_recut_keeps_the_fact_of_what_was_confirmed() {
-        let request = SummaryRequest {
-            viewer_username: "robin".into(),
-            entries: (0..4)
-                .map(|n| TranscriptEntry {
-                    from: "alice".into(),
-                    time: String::new(),
-                    text: format!("{n}"),
-                    attachments: Vec::new(),
-                    reply: false,
-                })
-                .collect(),
-            addressed_to_you: true,
+    fn the_recut_works_the_fact_out_again_over_what_is_sent() {
+        /// The fact of the first send and of the recut, for ten messages.
+        fn first_and_recut(entries: Vec<SpanEntry>) -> (bool, bool, bool) {
+            let mut controller = CatchUpController::new("Claude");
+            let settings = ready_dont_ask();
+            let Step::LoadSpan { attempt } = controller.click(&settings, &conv()) else {
+                panic!("expected a load");
+            };
+            let Step::Dispatch { request: first, .. } =
+                controller.span_loaded(&settings, &conv(), attempt, Ok(span(entries)))
+            else {
+                panic!("expected a dispatch");
+            };
+            let Step::Dispatch {
+                request: second, ..
+            } = controller.finished(&settings, &conv(), attempt, Err(SummarizeError::TooLarge))
+            else {
+                panic!("expected the re-cut to be sent");
+            };
+            assert_eq!(second.entries.len(), 5);
+            (
+                first.addressed_to_you,
+                second.addressed_to_you,
+                controller.details(&conv()).unwrap().addressed_to_you,
+            )
+        }
+        let plain = |range: std::ops::RangeInclusive<u64>| -> Vec<SpanEntry> {
+            range.map(|id| entry(id, "alice", "plain")).collect()
         };
-        assert!(newest_half(request).0.addressed_to_you);
+
+        // A mention in a message the recut drops: true, then false.
+        let mut entries = plain(1..=10);
+        entries[0] = entry(1, "alice", "@robin please review");
+        assert_eq!(first_and_recut(entries), (true, false, false));
+
+        // A mention in a message the recut keeps: true, then true.
+        let mut entries = plain(1..=10);
+        entries[9] = entry(10, "alice", "@robin please review");
+        assert_eq!(first_and_recut(entries), (true, true, true));
+
+        // A reply to the reader's message, which the recut drops: the reply
+        // no longer points at anything sent, so false.
+        let mut entries = plain(1..=10);
+        entries[0] = entry(1, "robin", "Shall we ship Friday?");
+        entries[8].record.reply_to = Some(MessageId::new("1"));
+        assert_eq!(first_and_recut(entries), (true, false, false));
+
+        // A reply to the reader's message when both are kept: true.
+        let mut entries = plain(1..=10);
+        entries[5] = entry(6, "robin", "Shall we ship Friday?");
+        entries[8].record.reply_to = Some(MessageId::new("6"));
+        assert_eq!(first_and_recut(entries), (true, true, true));
+    }
+
+    #[test]
+    fn a_reply_counts_only_when_the_readers_message_is_among_what_is_sent() {
+        // The reader's message was cut by the message cap: the reply that
+        // points at it no longer addresses the reader.
+        let mut entries = vec![entry(1, "robin", "Shall we ship Friday?")];
+        for n in 2..=(MESSAGE_CAP as u64 + 1) {
+            entries.push(entry(n, "alice", "plain"));
+        }
+        entries.last_mut().unwrap().record.reply_to = Some(MessageId::new("1"));
+        assert!(!addressed(entries));
     }
 
     #[test]

@@ -42,5 +42,8 @@ mod refusal_tests_m6;
 #[cfg(test)]
 #[allow(clippy::useless_vec)]
 mod refusal_tests_m7;
+// The fix pass: Zbase removes nothing from Claude's words for what they say.
+#[cfg(test)]
+mod refusal_tests_m7b;
 #[cfg(test)]
 mod refusal_tests_send_gate;

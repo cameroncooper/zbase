@@ -14,11 +14,37 @@ pub struct WindowPreferences {
     /// The width the person chose for the right-hand panel. Optional, so a
     /// file saved before it existed still loads. The only thing here besides
     /// the window's position and size.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "number_or_unset"
+    )]
     pub right_pane_width: Option<f32>,
 }
 
+/// A width that is not a number (text, a boolean, a list, null) is "not set";
+/// it never makes the rest of the file unreadable.
+fn number_or_unset<'de, D>(deserializer: D) -> Result<Option<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(value.as_f64().map(|number| number as f32))
+}
+
 impl WindowPreferences {
+    /// A full-screen or maximized window has no position or size of its own
+    /// to remember, but a changed panel width is still remembered: the saved
+    /// geometry with only the width replaced. `None` when nothing was saved
+    /// yet or the width is unchanged.
+    pub(crate) fn with_pane_width_only(saved: Option<Self>, width: Option<f32>) -> Option<Self> {
+        let saved = saved?;
+        (saved.right_pane_width != width).then_some(Self {
+            right_pane_width: width,
+            ..saved
+        })
+    }
+
     pub(super) fn path() -> PathBuf {
         super::local_store::paths::data_root().join("window-preferences.json")
     }
@@ -166,7 +192,15 @@ mod tests {
         ));
         fs::create_dir(&dir).unwrap();
         let path = dir.join("window.json");
-        for bad in ["-5.0", "0.0", "null"] {
+        for bad in [
+            "-5.0",
+            "0.0",
+            "null",
+            "\"wide\"",
+            "true",
+            "[1, 2]",
+            "{\"a\": 1}",
+        ] {
             fs::write(
                 &path,
                 format!(
@@ -179,6 +213,35 @@ mod tests {
             assert_eq!(loaded.width, 900.);
         }
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_full_screen_window_remembers_only_a_changed_panel_width() {
+        let saved = WindowPreferences {
+            x: 10.,
+            y: 20.,
+            width: 900.,
+            height: 700.,
+            right_pane_width: Some(400.),
+        };
+        // Nothing saved yet: nothing to write.
+        assert_eq!(
+            WindowPreferences::with_pane_width_only(None, Some(500.)),
+            None
+        );
+        // Unchanged: nothing to write.
+        assert_eq!(
+            WindowPreferences::with_pane_width_only(Some(saved), Some(400.)),
+            None
+        );
+        // Changed: the saved position and size, with only the width replaced.
+        assert_eq!(
+            WindowPreferences::with_pane_width_only(Some(saved), Some(520.)),
+            Some(WindowPreferences {
+                right_pane_width: Some(520.),
+                ..saved
+            })
+        );
     }
 
     #[test]

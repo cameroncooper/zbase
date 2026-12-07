@@ -17,7 +17,7 @@ use crate::catch_up::copy::{
     COPIED_SHOWN_FOR, ClipboardSink, CopyButtons, CopyTarget, is_copy_activation_key,
 };
 use crate::catch_up::picker::{self, RangeFields};
-use crate::catch_up::render::render_summary_for;
+use crate::catch_up::render::render_summary;
 use crate::catch_up::service::{AssistantStatus, detect_assistant};
 use crate::catch_up::settings::catch_up_commands_available;
 use crate::catch_up::summarizer::{SummarizeError, Summarizer, Summary, SummaryRequest};
@@ -62,6 +62,9 @@ pub(super) struct CatchUpUi {
     picker_open: bool,
     /// When each Copy button was last pressed, for the brief "Copied".
     copy: CopyButtons,
+    /// The conversation whose Copy button was pressed: "Copied" shows only
+    /// there, and leaving the conversation clears it.
+    copy_conversation: Option<ConversationId>,
     /// The two Copy buttons' focus handles (the summary's, then the TL;DR's),
     /// made the first time the panel is drawn.
     copy_focus: Option<[FocusHandle; 2]>,
@@ -117,6 +120,7 @@ impl CatchUpUi {
             picker: None,
             picker_open: false,
             copy: CopyButtons::new(),
+            copy_conversation: None,
             copy_focus: None,
             open_conversation: None,
             in_flight: HashSet::new(),
@@ -661,6 +665,9 @@ impl AppWindow {
             && let Some(previous) = self.catch_up.open_conversation.replace(open)
         {
             self.catch_up.controller.left(&previous);
+            // "Copied" belongs to the conversation it was pressed in.
+            self.catch_up.copy = CopyButtons::new();
+            self.catch_up.copy_conversation = None;
             changed = true;
         }
         while let Ok((conversation, attempt, result)) = self.catch_up.finished_rx.try_recv() {
@@ -798,12 +805,10 @@ impl AppWindow {
         let Panel::Ready(summary) = self.catch_up.controller.panel(&conversation) else {
             return;
         };
-        let addressed = self
-            .catch_up
-            .controller
-            .details(&conversation)
-            .is_some_and(|details| details.addressed_to_you);
-        let view = render_summary_for(&summary, addressed);
+        let view = render_summary(&summary);
+        if self.catch_up.copy_conversation.as_ref() != Some(&conversation) {
+            self.catch_up.copy = CopyButtons::new();
+        }
         let mut sink = WindowClipboard(&mut *cx);
         if !self
             .catch_up
@@ -812,6 +817,7 @@ impl AppWindow {
         {
             return;
         }
+        self.catch_up.copy_conversation = Some(conversation);
         // Draw again when "Copied" is due to go.
         cx.spawn(move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
             let background = cx.background_executor().clone();
@@ -1366,10 +1372,8 @@ impl AppWindow {
                     )
             }
             Panel::Ready(summary) => {
-                let addressed = details
-                    .as_ref()
-                    .is_some_and(|details| details.addressed_to_you);
-                let view = render_summary_for(&summary, addressed);
+                let view = render_summary(&summary);
+                let copied_here = self.catch_up.copy_conversation.as_ref() == Some(&conversation);
                 let copy_focus = self
                     .catch_up
                     .copy_focus
@@ -1384,7 +1388,7 @@ impl AppWindow {
                 let summary_copy = self.catch_up_copy_button(
                     CopyTarget::Summary,
                     &copy_focus[0],
-                    self.catch_up.copy.shows_copied(CopyTarget::Summary, now),
+                    copied_here && self.catch_up.copy.shows_copied(CopyTarget::Summary, now),
                     window,
                     cx,
                 );
@@ -1395,7 +1399,7 @@ impl AppWindow {
                     let copy = self.catch_up_copy_button(
                         CopyTarget::Tldr,
                         &copy_focus[1],
-                        self.catch_up.copy.shows_copied(CopyTarget::Tldr, now),
+                        copied_here && self.catch_up.copy.shows_copied(CopyTarget::Tldr, now),
                         window,
                         cx,
                     );

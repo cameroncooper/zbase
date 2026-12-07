@@ -474,6 +474,9 @@ struct ThreadResizeDrag {
     starting_width: f32,
     /// The room worked out when the drag began, held while it lasts.
     pane: crate::views::pane_width::PaneDrag,
+    /// The pointer moved while the button was down. A click on the edge with
+    /// no drag changes and saves nothing.
+    moved: bool,
 }
 
 struct SidebarResizeState {
@@ -6258,6 +6261,15 @@ impl AppWindow {
 
     fn remember_window_preferences(&mut self, window: &Window) {
         if window.is_fullscreen() || window.is_maximized() {
+            // The window's position and size are not its own then, so they
+            // are not written; a changed panel width still is.
+            if let Some(updated) = WindowPreferences::with_pane_width_only(
+                self.window_preferences,
+                self.right_pane_width_saved,
+            ) {
+                self.window_preferences = Some(updated);
+                self.window_preferences_writer.update(updated);
+            }
             return;
         }
         let bounds = window.bounds();
@@ -8005,6 +8017,7 @@ impl AppWindow {
             anchor_x: f32::from(event.position.x),
             starting_width: choice.layout(viewport, self.models.sidebar.width_px).width,
             pane: choice.begin_drag(viewport, self.models.sidebar.width_px),
+            moved: false,
         });
         self.refresh(cx);
     }
@@ -8048,9 +8061,10 @@ impl AppWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(drag) = self.thread_resize_drag.as_ref() else {
+        let Some(drag) = self.thread_resize_drag.as_mut() else {
             return;
         };
+        drag.moved = true;
 
         let requested = drag.starting_width + (drag.anchor_x - f32::from(event.event.position.x));
         let pane = drag.pane;
@@ -8129,6 +8143,12 @@ impl AppWindow {
     ) {
         // The width is remembered when the drag ends, not on every move.
         if let Some(drag) = self.thread_resize_drag.take() {
+            if !drag.moved {
+                // A click with no drag: the edge is focused and nothing else
+                // changes, so nothing is saved.
+                self.refresh(cx);
+                return;
+            }
             let mut choice = PaneWidthChoice::from_saved(Some(self.models.thread_pane.width_px));
             let width = choice.end_drag(drag.pane);
             self.pane_width_changed_by_person(width, window, cx);
@@ -13216,13 +13236,11 @@ mod tests {
         latest_timeline_snapshot_message_id, shell_layout,
         timeline_interactions_blocked_by_overlay_state,
     };
-    use crate::views::pane_width::{clamp_pane_width, pane_room};
-
-    /// The width a pane asking for `requested` gets in a window of `viewport`
-    /// with a conversation list of `sidebar` (the one rule: the room left,
-    /// no fixed 520 ceiling).
+    /// The width a pane asking for `requested` is drawn at in a window of
+    /// `viewport` with a conversation list of `sidebar`, from the app's own
+    /// layout function (the one rule: the room left, no fixed 520 ceiling).
     fn constrained_right_pane_width(requested: f32, sidebar: f32, viewport: f32) -> f32 {
-        clamp_pane_width(requested, pane_room(viewport, sidebar))
+        shell_layout(&RightPaneMode::Thread, requested, sidebar, viewport).pane_width
     }
     use crate::domain::{
         ids::{ConversationId, MessageId, UserId},
@@ -13291,7 +13309,11 @@ mod tests {
         // The old fixed 520 ceiling is gone: the room left is the limit.
         assert_eq!(constrained_right_pane_width(900.0, 240.0, 1440.0), 640.0);
         assert_eq!(constrained_right_pane_width(520.0, 240.0, 1440.0), 520.0);
-        assert_eq!(constrained_right_pane_width(520.0, 240.0, 800.0), 280.0);
+        // No room for three columns: the pane floats, at most 520 wide.
+        let floating = shell_layout(&RightPaneMode::Thread, 520.0, 240.0, 800.0);
+        assert!(floating.overlay_right_pane);
+        assert_eq!(constrained_right_pane_width(520.0, 240.0, 800.0), 520.0);
+        assert_eq!(constrained_right_pane_width(900.0, 240.0, 800.0), 520.0);
     }
 
     #[test]

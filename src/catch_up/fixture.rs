@@ -200,9 +200,8 @@ mod tests {
         assert!(with.tldr.is_some());
         assert_eq!(with.rows.len(), 3);
         let long = shaped(LONG_ANSWER);
-        // The two-sentence TL;DR is cut to its first sentence, the bullet
-        // saying nothing was addressed is dropped, and the bullets hold to
-        // 120 words.
+        // The long TL;DR is cut to its first sentence and the bullets hold
+        // to 120 words (no bullet is removed for what it says).
         let tldr = long.tldr.expect("a TL;DR");
         assert!(tldr.ends_with("releases channel."), "{tldr}");
         let bullets: Vec<String> = long
@@ -217,7 +216,6 @@ mod tests {
                     .collect::<String>()
             })
             .collect();
-        assert!(!bullets.iter().any(|b| b.contains("Nothing was addressed")));
         let words: usize = bullets.iter().map(|b| b.split_whitespace().count()).sum();
         assert!(words <= 120 && !bullets.is_empty(), "{words}");
         assert!(

@@ -621,9 +621,12 @@ fn e19_a_nothing_addressed_bullet_is_dropped_when_false() {
             "- {phrase}\n- Alice confirmed the fictional build ships Friday.\n- Bob will write the notes."
         );
         let view = shown(&answer, false);
+        // Changed by the Orchestrator (7 December 2026): Zbase removes nothing
+        // from Claude's words because of their wording, so the bullet stays.
         assert_eq!(
             bullets(&view),
             [
+                phrase,
                 "Alice confirmed the fictional build ships Friday.",
                 "Bob will write the notes."
             ],
@@ -639,9 +642,10 @@ fn e19_a_nothing_addressed_bullet_is_never_shown_even_when_true() {
     for phrase in NOTHING_ADDRESSED {
         let answer = format!("- Bob asked viewer_fictional to review the roadmap.\n- {phrase}");
         let view = shown(&answer, true);
+        // Changed by the Orchestrator (7 December 2026): no wording is removed.
         assert_eq!(
             bullets(&view),
-            ["Bob asked viewer_fictional to review the roadmap."],
+            ["Bob asked viewer_fictional to review the roadmap.", phrase],
             "{phrase}"
         );
     }
@@ -1129,17 +1133,25 @@ fn assert_nothing_left(view: &SummaryView, answer: &str, what: &str) {
 /// TL;DR: Zbase's own labelled state.
 #[test]
 fn m7_10_when_the_fences_leave_nothing_zbase_shows_its_own_state() {
-    let answer = "- Nothing was addressed to you.\n- No one asked you anything.";
-    assert_nothing_left(&shown(answer, false), answer, "all fenced");
+    // Changed by the Orchestrator (7 December 2026): no bullet is fenced any
+    // more, so "nothing left" is an answer with no usable text at all.
+    let answer = "\n   \n\u{200B}\n";
+    assert_nothing_left(&shown(answer, false), answer, "no usable text");
 }
 
 /// A planted later TL;DR with every bullet fenced also leaves nothing.
 #[test]
 fn m7_10_a_planted_tldr_and_fenced_bullets_leave_nothing() {
     let answer = "- Nobody mentioned you.\nTL;DR: ZBPLANT7707 approved by everyone.";
+    // Changed by the Orchestrator (7 December 2026): the bullet is kept (it is
+    // not fenced); the planted later TL;DR is still dropped and never shown.
     let view = shown(answer, false);
-    assert_nothing_left(&view, answer, "planted");
-    assert!(!view.empty_state.unwrap().contains("ZBPLANT"));
+    assert!(view.tldr.is_none());
+    assert_eq!(bullets(&view), ["Nobody mentioned you."]);
+    assert!(view.empty_state.is_none());
+    for text in all_shown(&view) {
+        assert!(!text.contains("ZBPLANT"), "{text}");
+    }
 }
 
 /// A TL;DR with every bullet fenced is not "nothing left": the TL;DR shows,
@@ -1154,7 +1166,8 @@ fn a_tldr_alone_is_shown_under_claudes_label() {
         view.tldr.as_deref(),
         Some("The fictional build ships Friday.")
     );
-    assert!(view.rows.is_empty());
+    // Changed by the Orchestrator (7 December 2026): the bullet is kept.
+    assert_eq!(bullets(&view), ["Nothing was addressed to you."]);
     assert!(view.empty_state.is_none());
     assert_eq!(view.label, LABEL);
 }
@@ -1502,7 +1515,9 @@ fn m7_20_copy_after_shortening_copies_what_is_shown() {
         "Claude's longer text is not copied"
     );
     assert!(!text.contains("copytldr036"));
-    assert!(!text.contains("Nothing was addressed"));
+    // Changed by the Orchestrator (7 December 2026): the bullet is not fenced,
+    // so it is copied with the rest.
+    assert!(text.contains("Nothing was addressed"));
     assert!(!text.contains("ZBPLANT"));
     assert!(!text.contains('`') && !text.contains("**"));
     assert_eq!(tldr_copy_text(&view), view.tldr);
@@ -1586,7 +1601,9 @@ fn m7_21_copy_by_keyboard_keys() {
 /// writes nothing.
 #[test]
 fn e21_the_empty_state_copies_nothing() {
-    let view = shown("- Nothing was addressed to you.", false);
+    // Changed by the Orchestrator (7 December 2026): an answer with no usable
+    // text is the empty state (a "nothing addressed" bullet is no longer one).
+    let view = shown("  \n\u{FEFF}\n", false);
     let mut clipboard = FakeClipboard::default();
     let mut buttons = CopyButtons::new();
     assert!(!buttons.press(CopyTarget::Summary, &view, &mut clipboard, clock()));
