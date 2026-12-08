@@ -1996,3 +1996,94 @@ fn fix2b_8_the_controller_refuses_whole_conversation_while_questions_are_off() {
     let step = controller.choose_window(&settings_on, &conv(), Window::WholeConversation, NOW_MS);
     assert!(matches!(step, Step::LoadSpan { .. }), "{step:?}");
 }
+
+// ===========================================================================
+// Fix pass 3 (8 December 2026): the demo stopped at the confirm step. These
+// drive the controller as a real build does (presence fails closed).
+// ===========================================================================
+
+/// Reads the span for a click the controller already started.
+fn load_two(controller: &mut CatchUpController, settings: &CatchUpSettings, step: Step) -> Step {
+    let Step::LoadSpan { attempt } = step else {
+        panic!("a click reads the messages, got {step:?}")
+    };
+    controller.note_point(&conv(), attempt, Some(MessageId::new("10")));
+    controller.note_span_facts(
+        &conv(),
+        attempt,
+        SpanFacts {
+            newest_message: Some(12),
+            ..SpanFacts::default()
+        },
+    );
+    controller.span_loaded(settings, &conv(), attempt, Ok(span(two())))
+}
+
+/// A person who ticked "Don't ask again" and clicks Catch me up, with the
+/// window saying the panel is showing their conversation, goes straight to
+/// the summary: no confirm step, in a real build.
+#[test]
+fn fix3c_a_saved_dont_ask_click_with_the_panel_showing_sends_without_asking() {
+    let settings = settings(false, false, true);
+    let mut controller = CatchUpController::new("Claude Code");
+    controller.fail_closed_for_test();
+    controller.note_presence(Some(conv()), true);
+    let step = controller.click(&settings, &conv());
+    let step = load_two(&mut controller, &settings, step);
+    assert!(
+        matches!(step, Step::Dispatch { .. }),
+        "sent without a confirm step, got {step:?}"
+    );
+}
+
+/// A click the window never reported presence for is not a consent to skip
+/// the count: the confirm step shows (fails closed). Send on it then works
+/// once the window reports the panel showing; it never does nothing.
+#[test]
+fn fix3c_send_on_a_confirm_shown_without_presence_sends_once_presence_is_noted() {
+    let mut settings = settings(false, false, true);
+    let mut controller = CatchUpController::new("Claude Code");
+    controller.fail_closed_for_test();
+    // The click is made before the window reports anything (as the demo
+    // did); the report comes when the messages arrive.
+    let step = controller.click(&settings, &conv());
+    controller.note_presence(Some(conv()), true);
+    let step = load_two(&mut controller, &settings, step);
+    assert!(matches!(step, Step::Nothing), "{step:?}");
+    assert!(
+        matches!(controller.panel(&conv()), Panel::Confirm(_)),
+        "a click with no reported presence asks first"
+    );
+    controller.advance_clock_for_test(std::time::Duration::from_secs(1));
+    let step = controller.send(&mut settings, &conv(), false);
+    assert!(
+        matches!(step, Step::Dispatch { .. }),
+        "Send sends, got {step:?}"
+    );
+}
+
+/// The demo's scene code must report the panel showing before it clicks,
+/// as the person's own click does (the window has no test harness, so this
+/// checks the source order in the one function that sets a scene up).
+#[test]
+fn fix3c_the_demo_scene_reports_the_panel_showing_before_it_clicks() {
+    let source = include_str!("../views/app_window/catch_up.rs");
+    let start = source
+        .find("pub(super) fn show_demo_catch_up(")
+        .expect("the scene function");
+    let body = &source[start..];
+    let end = body.find("\n    }\n").expect("the end of the function");
+    let body = &body[..end];
+    let shown = body
+        .find("set_right_pane(RightPaneMode::CatchUp)")
+        .expect("the scene shows the panel");
+    let noted = body[shown..]
+        .find("self.catch_up_note_presence();")
+        .map(|at| at + shown)
+        .expect("the scene reports the panel showing");
+    let clicked = body.find(".click(&settings").expect("the scene clicks");
+    assert!(
+        shown < noted && noted < clicked,
+        "presence is reported after the panel shows and before the click"
+    );
+}
