@@ -15,7 +15,14 @@ actions!(
         ToggleThreadPane,
         ToggleMembersPane,
         ToggleDetailsPane,
+        CatchMeUp,
         OpenFilesPane,
+        // Steps of the right-hand panel's focused edge (Left, Right, and with
+        // Shift the larger steps); bound only in the edge's own key context.
+        WidenRightPane,
+        NarrowRightPane,
+        WidenRightPaneMore,
+        NarrowRightPaneMore,
         OpenSearchPane,
         OpenSearch,
         AcceptAutocomplete,

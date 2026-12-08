@@ -214,8 +214,27 @@ pub struct ConfirmedReadPosition {
     pub latest_visible: u64,
 }
 
+/// Where "since your last read" starts for a conversation the person has just
+/// arrived in: the last message they had read. `approximate` when the read
+/// position was unknown and the point was counted back from the unread count.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CatchUpPoint {
+    pub message_id: MessageId,
+    pub approximate: bool,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct BackendRuntimeState {
+    /// Every conversation's last known read message number, for Catch me up.
+    /// Memory only; kept apart from `confirmed_read_positions`, which drives
+    /// unread badges.
+    pub catch_up_read_markers: HashMap<ConversationId, u64>,
+    /// Set on arrival when the person had missed messages; cleared on leaving.
+    pub catch_up_points: HashMap<ConversationId, CatchUpPoint>,
+    /// The newest message number known when the person arrived in each
+    /// conversation; a "New messages" line above it was there on arrival.
+    /// Memory only; cleared with the points.
+    pub catch_up_arrival_newest: HashMap<ConversationId, u64>,
     pub featured_bots: crate::domain::bots::FeaturedBotCatalog,
     pub bots: HashMap<ConversationId, crate::domain::bots::ConversationBots>,
     pub conversation_badges: HashMap<BackendId, ConversationBadgeState>,

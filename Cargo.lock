@@ -9677,6 +9677,7 @@ dependencies = [
  "ffmpeg-next",
  "gpui-kit",
  "image",
+ "libc",
  "objc",
  "raw-window-handle",
  "reqwest",
@@ -9703,6 +9704,7 @@ dependencies = [
  "tree-sitter-toml-ng",
  "tree-sitter-typescript",
  "tree-sitter-yaml",
+ "unicode-properties",
  "unicode-segmentation",
  "windows 0.61.3",
 ]

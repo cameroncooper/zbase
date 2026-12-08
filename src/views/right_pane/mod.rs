@@ -53,10 +53,10 @@ use crate::{
 };
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
-    AnyElement, AppContext, Context, CursorStyle, Entity, ExternalPaths, FontWeight, ImageSource,
-    InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render, RenderImage,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage, Window, div, img,
-    px, rgb,
+    AnyElement, AppContext, Context, CursorStyle, Entity, ExternalPaths, FocusHandle, FontWeight,
+    ImageSource, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Render,
+    RenderImage, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, StyledImage,
+    Window, div, img, px, rgb,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -113,13 +113,20 @@ impl RightPaneHost {
         unseen_reply_count: usize,
         capabilities: &BackendCapabilities,
         notification_selects: &[Entity<crate::views::select::StyledSelect>; 2],
+        pane_width: f32,
+        edge_focus: &FocusHandle,
+        edge_focused: bool,
         cx: &mut Context<AppWindow>,
     ) -> AnyElement {
         let content = match navigation.right_pane {
             RightPaneMode::Hidden => div().into_any_element(),
-            RightPaneMode::Bots => bot_panel.unwrap_or_else(|| div().into_any_element()),
+            // Both panes are drawn by the window, which holds their state.
+            RightPaneMode::Bots | RightPaneMode::CatchUp => {
+                bot_panel.unwrap_or_else(|| div().into_any_element())
+            }
             RightPaneMode::Thread => ThreadPane.render(
                 thread,
+                pane_width,
                 timeline,
                 conversation_location(conversation),
                 video_render_cache,
@@ -148,7 +155,7 @@ impl RightPaneHost {
                 cx,
             ),
             RightPaneMode::Files => {
-                files::render_files_panel(timeline, conversation, thread.width_px, files_state, cx)
+                files::render_files_panel(timeline, conversation, pane_width, files_state, cx)
             }
             RightPaneMode::Search => render_search_panel(conversation, search, search_contexts, cx),
             RightPaneMode::Profile(_) => crate::views::profile::render_profile_panel(
@@ -162,7 +169,7 @@ impl RightPaneHost {
         div()
             // Use the resizable width for all right-pane modes (thread, profile, etc.)
             // so the resize handle always does something visible.
-            .w(px(thread.width_px))
+            .w(px(pane_width))
             .flex_shrink_0()
             .h_full()
             .flex()
@@ -178,6 +185,14 @@ impl RightPaneHost {
                     .border_color(rgb(border()))
                     .cursor(CursorStyle::ResizeColumn)
                     .id("thread-pane-resize-handle")
+                    // The edge takes focus on a click; then Left and Right
+                    // (Shift for larger steps) resize the panel. The arrow
+                    // keys are bound in this key context only.
+                    .key_context(crate::views::pane_width::PANE_EDGE_KEY_CONTEXT)
+                    .track_focus(edge_focus)
+                    .when(edge_focused, |edge| {
+                        edge.shadow(vec![crate::views::focus_ring()])
+                    })
                     .on_drag(RightPaneResizeDrag, |_, _, _, cx| {
                         cx.new(|_| RightPaneResizeDragPreview)
                     })
@@ -194,9 +209,9 @@ impl RightPaneHost {
                             .w(px(2.))
                             .h(px(640.))
                             .rounded_full()
-                            .opacity(0.)
+                            .opacity(if edge_focused { 1. } else { 0. })
                             .group_hover("resize-handle", |s| s.opacity(1.))
-                            .bg(rgb(border())),
+                            .bg(rgb(if edge_focused { accent() } else { border() })),
                     ),
             )
             .child(
@@ -220,6 +235,7 @@ impl ThreadPane {
     pub fn render(
         &self,
         thread: &ThreadPaneModel,
+        pane_width: f32,
         timeline: &TimelineModel,
         location: Option<String>,
         video_render_cache: &HashMap<String, Arc<RenderImage>>,
@@ -237,7 +253,7 @@ impl ThreadPane {
             .iter()
             .filter(|row| thread.root_message_id.as_ref() != Some(&row.message.id))
             .count();
-        let thread_content_width = (thread.width_px - RIGHT_PANE_RESIZE_HANDLE_WIDTH_PX).max(0.0);
+        let thread_content_width = (pane_width - RIGHT_PANE_RESIZE_HANDLE_WIDTH_PX).max(0.0);
         // Keep media within the usable message-content column in the thread pane:
         // row padding (32) + avatar/gap (44) + guard (8). Text runs to the pane's
         // 16px inset, like the reply composer below it.

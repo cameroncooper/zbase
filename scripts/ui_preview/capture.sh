@@ -7,10 +7,15 @@
 # chat-unread-only chat-grouped-unread-only chat-unread-only-empty chat-grouped-unread-only-empty
 # chat-grouped-unread-only-teams
 # identity-menu order-menu chat-states
-# thread thread-empty profile preferences
+# thread thread-empty profile preferences preferences-catch-up preferences-catch-up-not-installed
+# preferences-catch-up-not-signed-in
 # quick-switcher quick-switcher-search search search-empty dm members
 # members-filter-empty new-chat offline inactive composer-format composer-autocomplete
-# reaction-tooltip reaction-tooltip-long (default: all).
+# reaction-tooltip reaction-tooltip-long
+# catch-up-tldr catch-up-long-answer catch-up-pane-wide catch-up-pane-narrow
+# catch-up-edge-focused (Catch me up: the TL;DR box, a long answer shortened, the
+# right-hand panel dragged wide (640) and at its narrowest (280), the panel's
+# edge focused) (default: all).
 # Themes: light and dark (default: both). Output: <out>/<scene>-<theme>.png,
 # default out dir target/ui_preview/shots. Each run uses a fresh ZBASE_DATA_DIR, so
 # no remembered window size or settings leak in and the user's real settings are
@@ -26,9 +31,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 ALL_SCENES=(dm-details bots-dm featured-zoom featured-zoom-review bot-add bot-add-review bot-remove bots bot-details bot-access bot-unrestricted bot-commands team-details files-media files-documents files-empty chat chat-grouped chat-previews chat-previews-grouped chat-grouped-collapsed chat-previews-live chat-unread-only chat-grouped-unread-only chat-unread-only-empty chat-grouped-unread-only-empty chat-grouped-unread-only-teams identity-menu
-  order-menu chat-states details details-dropdown thread thread-empty profile preferences quick-switcher
+  order-menu chat-states details details-dropdown thread thread-empty profile preferences preferences-catch-up preferences-catch-up-not-installed preferences-catch-up-not-signed-in quick-switcher
   quick-switcher-search search search-empty dm members members-filter-empty new-chat offline
-  inactive composer-format composer-autocomplete reaction-tooltip reaction-tooltip-long)
+  inactive composer-format composer-autocomplete reaction-tooltip reaction-tooltip-long
+  catch-up catch-up-confirm catch-up-gathering catch-up-loading catch-up-failed catch-up-not-signed-in
+  catch-up-caught-up catch-up-spanish catch-up-window-hour catch-up-window-night catch-up-window-day
+  catch-up-window-custom catch-up-menu catch-up-picker catch-up-picker-refused catch-up-over-cap
+  catch-up-tldr catch-up-long-answer catch-up-pane-wide catch-up-pane-narrow catch-up-edge-focused)
 THEMES=(light dark)
 OUT="$ROOT/target/ui_preview/shots"
 BUILD=1
@@ -38,7 +47,7 @@ WINDOW_TIMEOUT_SECS=30
 SCENES=()
 
 usage() {
-  sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 while [[ $# -gt 0 ]]; do
@@ -131,7 +140,7 @@ for scene in "${SCENES[@]}"; do
 
     # The Settings scene is its own window; everything else is the main window.
     title_args=()
-    [[ "$scene" == preferences ]] && title_args=(Settings)
+    [[ "$scene" == preferences || "$scene" == preferences-catch-up* ]] && title_args=(Settings)
     wid=""
     deadline=$((SECONDS + WINDOW_TIMEOUT_SECS))
     while [[ $SECONDS -lt $deadline ]]; do

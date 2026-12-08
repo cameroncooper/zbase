@@ -119,6 +119,22 @@ pub enum UiAction {
     MarkConversationRead {
         conversation_id: ConversationId,
         message_id: Option<MessageId>,
+        /// True when the person arrived (opened the conversation or brought
+        /// the window back with it open); false when a message arrived while
+        /// they were watching. Only an arrival sets the catch-up point.
+        arrival: bool,
+    },
+    /// The window came back to the front with this conversation open: an
+    /// arrival for Catch me up, sent whether or not a mark-read follows.
+    CatchUpArrival {
+        conversation_id: ConversationId,
+    },
+    /// Demo only: puts a catch-up point in place directly, since the demo's
+    /// events never arrive in Keybase's order.
+    #[cfg(any(test, feature = "demo-fixtures"))]
+    DemoSeedCatchUp {
+        conversation_id: ConversationId,
+        point: Option<crate::state::state::CatchUpPoint>,
     },
     JumpToMessage {
         conversation_id: ConversationId,

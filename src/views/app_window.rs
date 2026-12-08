@@ -1,10 +1,12 @@
 use crate::views::typography;
 mod bots;
+mod catch_up;
 pub(crate) mod downloads;
 mod files;
 mod team_details;
 mod update_notes;
 mod updates;
+use super::pane_width::{PaneStep, PaneWidthChoice};
 use super::pane_window::{PaneWindowSizing, left_shift_for_width};
 use crate::domain::desktop_notification::{Attention, DesktopNotification};
 use crate::models::conversation_model::AvatarParticipant;
@@ -312,9 +314,16 @@ pub struct AppWindow {
     window_preferences: Option<WindowPreferences>,
     observed_window_bounds: Option<WindowPreferences>,
     window_preferences_writer: WindowPreferencesWriter,
+    /// The right-hand panel width the person chose, as saved with the
+    /// window's position and size. Set at the end of a drag or on a key step;
+    /// `None` until the person has chosen one.
+    pub(crate) right_pane_width_saved: Option<f32>,
     app_store: AppStore,
     backend_router: BackendRouter,
     focus_handle: FocusHandle,
+    /// The right-hand panel's edge: focused by a click on it, then Left and
+    /// Right (with Shift, larger steps) resize the panel.
+    pane_edge_focus: FocusHandle,
     quick_switcher_input: Entity<TextField>,
     new_chat_input: Entity<TextField>,
     emoji_picker_input: Entity<TextField>,
@@ -402,6 +411,10 @@ pub struct AppWindow {
     last_mark_read_attempt: HashMap<String, (String, Instant)>,
     window_is_focused: bool,
     settings_window: Option<gpui_kit::AnyWindowHandle>,
+    /// The Settings window's view, to scroll it to a section while open.
+    settings_view: Option<WeakEntity<crate::views::settings_window::SettingsWindow>>,
+    /// Settings › Catch-up summaries: the key row's actions and notice.
+    catch_up: catch_up::CatchUpUi,
     hover_clear_seq: u64,
     hover_clear_pending: bool,
     quick_switcher_query_seq: u64,
@@ -456,7 +469,14 @@ struct KeybaseInspectorState {
 
 struct ThreadResizeDrag {
     anchor_x: f32,
+    /// The width drawn when the drag began, so the pane follows the pointer
+    /// even when the remembered width did not fit.
     starting_width: f32,
+    /// The room worked out when the drag began, held while it lasts.
+    pane: crate::views::pane_width::PaneDrag,
+    /// The pointer moved while the button was down. A click on the edge with
+    /// no drag changes and saves nothing.
+    moved: bool,
 }
 
 struct SidebarResizeState {
@@ -468,6 +488,9 @@ struct ShellLayout {
     show_right_pane: bool,
     overlay_right_pane: bool,
     min_shell_width: f32,
+    /// The width the right-hand pane is drawn at: the person's chosen width
+    /// fitted to this window (the chosen width itself is never changed here).
+    pane_width: f32,
 }
 
 #[derive(Default)]
@@ -971,6 +994,7 @@ impl AppWindow {
         backend_router: BackendRouter,
         local_store: Arc<LocalStore>,
         focus_handle: FocusHandle,
+        pane_edge_focus: FocusHandle,
         quick_switcher_input: Entity<TextField>,
         new_chat_input: Entity<TextField>,
         emoji_picker_input: Entity<TextField>,
@@ -1022,9 +1046,11 @@ impl AppWindow {
             window_preferences: None,
             observed_window_bounds: None,
             window_preferences_writer: WindowPreferencesWriter::default(),
+            right_pane_width_saved: None,
             app_store,
             backend_router,
             focus_handle,
+            pane_edge_focus,
             quick_switcher_input,
             new_chat_input,
             emoji_picker_input,
@@ -1107,6 +1133,8 @@ impl AppWindow {
             last_mark_read_attempt: HashMap::new(),
             window_is_focused: false,
             settings_window: None,
+            settings_view: None,
+            catch_up: catch_up::CatchUpUi::new(),
             hover_clear_seq: 0,
             hover_clear_pending: false,
             quick_switcher_query_seq: 0,
@@ -1146,6 +1174,8 @@ impl AppWindow {
             window.activate_window();
         }
         self.window_is_focused = window.is_window_active();
+        // With Catch me up on, look for Claude Code now, off this thread.
+        self.catch_up_detect();
         if !self.bench_skip_backend {
             self.dispatch_ui_action(UiAction::StartApp);
             self.dispatch_ui_action(UiAction::Navigate(self.models.navigation.current.clone()));
@@ -1170,6 +1200,7 @@ impl AppWindow {
                 this.notification_level_selected(true, event, cx);
             }),
             cx.on_app_quit(|this, cx| { this.save_update_session_on_quit(cx); std::future::ready(()) }),
+            cx.on_app_quit(|this, _| { this.catch_up_stop_for_quit(); std::future::ready(()) }),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
             cx.on_app_quit(|this, _| {
                 let flush = this.window_preferences_writer.flush();
@@ -1178,9 +1209,23 @@ impl AppWindow {
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_is_focused = window.is_window_active();
                 if this.window_is_focused {
+                    // Back with a conversation open is an arrival, whatever the
+                    // scroll position; noted before any mark-read moves the marker.
+                    // Only with the conversation on screen, not behind
+                    // Activity or Search.
+                    let open = this.models.timeline.conversation_id.clone();
+                    if !open.0.is_empty()
+                        && this.models.navigation.current.conversation_key().is_some()
+                    {
+                        this.dispatch_ui_action(UiAction::CatchUpArrival {
+                            conversation_id: open,
+                        });
+                    }
                     this.request_mark_conversation_read_if_needed();
                     // The user may be back from System Settings.
                     notifications_service::refresh_permission();
+                    // Or back from signing in to Claude Code.
+                    this.catch_up_detect_on_activation();
                 }
                 // Selection and focus rings change with key status.
                 this.refresh(cx);
@@ -1471,6 +1516,10 @@ impl AppWindow {
             self.start_backend_poll_loop(cx);
         } else {
             tracing::warn!("bench.backend.skip enabled");
+            // Without the backend tick, Catch me up's answers and key checks
+            // still need picking up in the demo.
+            #[cfg(feature = "demo-fixtures")]
+            self.start_demo_catch_up_loop(cx);
         }
         #[cfg(any(test, feature = "demo-fixtures"))]
         if self.bench_skip_backend
@@ -1600,6 +1649,11 @@ impl AppWindow {
             };
             events.push(event);
         }
+        // Catch me up's span answers go to its panel, never to the store.
+        let before_catch_up = events.len();
+        let events = self.take_catch_up_events(events);
+        let mut needs_catch_up_refresh = events.len() != before_catch_up;
+        needs_catch_up_refresh |= self.drain_catch_up();
         let mut needs_refresh = self.drain_video_decode_results();
         needs_refresh |= self.drain_og_fetch_results();
         if self.giphy.drain() {
@@ -1608,6 +1662,8 @@ impl AppWindow {
         }
         needs_refresh |= self.drain_github_pr_results();
         needs_refresh |= self.poll_github_prs();
+        needs_refresh |= self.drain_catch_up_detection(cx);
+        needs_refresh |= needs_catch_up_refresh;
         let quick_switcher_typing = self.models.overlay.quick_switcher_open
             && !self.models.quick_switcher.query.trim().is_empty()
             && self.text_input_activity_recent();
@@ -3344,8 +3400,11 @@ impl AppWindow {
                 | DemoScene::FilesMedia
                 | DemoScene::FilesDocuments
                 | DemoScene::FilesEmpty
+                | DemoScene::CatchUpCaughtUp
         ) {
             demo::DEMO_DM_ID
+        } else if scene == DemoScene::CatchUpSpanish {
+            demo::DEMO_DESIGN_ID
         } else {
             demo::DEMO_GENERAL_ID
         };
@@ -3364,6 +3423,47 @@ impl AppWindow {
             window.activate_window();
         }
         match scene {
+            DemoScene::CatchUp
+            | DemoScene::CatchUpConfirm
+            | DemoScene::CatchUpGathering
+            | DemoScene::CatchUpLoading
+            | DemoScene::CatchUpFailed
+            | DemoScene::CatchUpNotSignedIn
+            | DemoScene::CatchUpCaughtUp
+            | DemoScene::CatchUpSpanish
+            | DemoScene::CatchUpWindowHour
+            | DemoScene::CatchUpWindowNight
+            | DemoScene::CatchUpWindowDay
+            | DemoScene::CatchUpWindowCustom
+            | DemoScene::CatchUpMenu
+            | DemoScene::CatchUpPicker
+            | DemoScene::CatchUpPickerRefused
+            | DemoScene::CatchUpOverCap
+            | DemoScene::CatchUpTldr
+            | DemoScene::CatchUpLongAnswer
+            | DemoScene::CatchUpPaneWide
+            | DemoScene::CatchUpPaneNarrow
+            | DemoScene::CatchUpEdgeFocused => {
+                // The panel's width as the scene asks, chosen the way a drag
+                // chooses it; opening the panel may grow the window.
+                if let Some(width) = scene.right_pane_width() {
+                    self.models.set_thread_width(width);
+                }
+                self.show_demo_catch_up(scene, cx);
+                if scene == DemoScene::CatchUpEdgeFocused {
+                    let edge = self.pane_edge_focus.clone();
+                    window.defer(cx, move |window, cx| edge.focus(window, cx));
+                }
+                if scene == DemoScene::CatchUpMenu {
+                    // The popup opens after the menu has its first value, as
+                    // a rebinding closes it.
+                    if let Some(menu) = self.catch_up_demo_menu(cx) {
+                        window.defer(cx, move |window, cx| {
+                            menu.update(cx, |menu, cx| menu.set_open(true, window, cx))
+                        });
+                    }
+                }
+            }
             DemoScene::FilesMedia | DemoScene::FilesDocuments | DemoScene::FilesEmpty => {
                 self.open_files_pane(cx);
                 if scene == DemoScene::FilesDocuments {
@@ -3570,6 +3670,25 @@ impl AppWindow {
             }
             DemoScene::Preferences => {
                 self.open_preferences_action(&commands::OpenPreferences, window, cx);
+            }
+            DemoScene::PreferencesCatchUp
+            | DemoScene::PreferencesCatchUpNotInstalled
+            | DemoScene::PreferencesCatchUpNotSignedIn => {
+                // Catch me up on, with Claude Code in the state the scene is
+                // about; nothing is looked for or run.
+                use crate::catch_up::service::AssistantStatus;
+                let status = match scene {
+                    DemoScene::PreferencesCatchUpNotInstalled => AssistantStatus::NotInstalled,
+                    DemoScene::PreferencesCatchUpNotSignedIn => AssistantStatus::NotSignedIn,
+                    _ => AssistantStatus::Ready,
+                };
+                self.models.settings.catch_up.set_enabled(true);
+                self.pin_demo_assistant(status);
+                self.open_settings_window_at(
+                    Some(crate::views::preferences::SettingsSection::CatchUp),
+                    window,
+                    cx,
+                );
             }
             DemoScene::QuickSwitcher => {
                 self.toggle_quick_switcher_action(&commands::ToggleQuickSwitcher, window, cx);
@@ -5624,6 +5743,7 @@ impl AppWindow {
             self.dispatch_ui_action(UiAction::MarkConversationRead {
                 conversation_id,
                 message_id: None,
+                arrival: true,
             });
         }
         self.reset_timeline_scroll_state();
@@ -6141,6 +6261,15 @@ impl AppWindow {
 
     fn remember_window_preferences(&mut self, window: &Window) {
         if window.is_fullscreen() || window.is_maximized() {
+            // The window's position and size are not its own then, so they
+            // are not written; a changed panel width still is.
+            if let Some(updated) = WindowPreferences::with_pane_width_only(
+                self.window_preferences,
+                self.right_pane_width_saved,
+            ) {
+                self.window_preferences = Some(updated);
+                self.window_preferences_writer.update(updated);
+            }
             return;
         }
         let bounds = window.bounds();
@@ -6150,6 +6279,7 @@ impl AppWindow {
             y: bounds.origin.y.into(),
             width: viewport.width.into(),
             height: viewport.height.into(),
+            right_pane_width: self.right_pane_width_saved,
         };
         let moved = self
             .observed_window_bounds
@@ -6177,6 +6307,9 @@ impl AppWindow {
             .base_width(observed.width)
             .max(crate::views::WINDOW_MIN_WIDTH_PX);
         preferred.height = observed.height.max(crate::views::WINDOW_MIN_HEIGHT_PX);
+        // The panel width the person chose; only a drag's end or a key step
+        // changes it, never the width drawn for a smaller window.
+        preferred.right_pane_width = self.right_pane_width_saved;
         if self.window_preferences == Some(preferred) {
             return;
         }
@@ -6221,6 +6354,10 @@ impl AppWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if pane == RightPaneMode::CatchUp {
+            self.catch_me_up(cx);
+            return;
+        }
         self.toggle_simple_pane(pane, cx);
     }
 
@@ -6563,7 +6700,11 @@ impl AppWindow {
         true
     }
 
+    /// Marks the open conversation read when it should be: for messages
+    /// arriving while the person watches, so never an arrival (the catch-up
+    /// point is set on navigation and on focus, before this runs).
     fn request_mark_conversation_read_if_needed(&mut self) -> bool {
+        let arrival = false;
         if !self.window_is_focused {
             return false;
         }
@@ -6624,6 +6765,7 @@ impl AppWindow {
         self.dispatch_ui_action(UiAction::MarkConversationRead {
             conversation_id: conversation_id.clone(),
             message_id: None,
+            arrival,
         });
         self.last_mark_read_attempt.insert(
             conversation_id.0.clone(),
@@ -6647,6 +6789,7 @@ impl AppWindow {
             self.dispatch_ui_action(UiAction::MarkConversationRead {
                 conversation_id,
                 message_id: None,
+                arrival: false,
             });
         }
         if count > 0 {
@@ -7354,6 +7497,25 @@ impl AppWindow {
         }
     }
 
+    /// Settings › Summarize what I missed. Turning it off forgets every
+    /// "Don't ask again" and ends a summary in progress; turning it on looks
+    /// for Claude Code.
+    pub(crate) fn set_catch_up_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.models.settings.catch_up.enabled == enabled {
+            return;
+        }
+        self.models.settings.catch_up.set_enabled(enabled);
+        if !enabled {
+            self.models.settings.catch_up.set_assistant_ready(false);
+        }
+        self.catch_up_settings_changed(cx);
+        if enabled {
+            self.catch_up_detect();
+        }
+        self.persist_settings();
+        self.refresh(cx);
+    }
+
     pub(crate) fn set_name_style(
         &mut self,
         style: crate::domain::user::NameStyle,
@@ -7774,16 +7936,70 @@ impl AppWindow {
         self.refresh(cx);
     }
 
-    pub(crate) fn increase_thread_width(&mut self, cx: &mut Context<Self>) {
-        let next = self.models.thread_pane.width_px + 32.0;
-        self.models.set_thread_width(next);
+    /// A key step on the focused edge of the right-hand panel. The window's
+    /// size is not asked to change; the width is held inside the room the
+    /// window has, and remembered.
+    fn step_right_pane(&mut self, step: PaneStep, window: &mut Window, cx: &mut Context<Self>) {
+        let mut choice = PaneWidthChoice::from_saved(Some(self.models.thread_pane.width_px));
+        let width = choice.step(
+            step,
+            f32::from(window.viewport_size().width),
+            self.models.sidebar.width_px,
+        );
+        self.pane_width_changed_by_person(width, window, cx);
+    }
+
+    /// The person made the panel this wide (a drag's end or a key step): it
+    /// is the chosen width now, the window is not resized for it, and it is
+    /// remembered with the window's position and size.
+    fn pane_width_changed_by_person(
+        &mut self,
+        width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.models.set_thread_width(width);
+        self.pane_window_sizing
+            .pane_resized_by_person(self.models.thread_pane.width_px);
+        self.right_pane_width_saved = Some(self.models.thread_pane.width_px);
+        self.remember_window_preferences(window);
         self.refresh(cx);
     }
 
-    pub(crate) fn decrease_thread_width(&mut self, cx: &mut Context<Self>) {
-        let next = self.models.thread_pane.width_px - 32.0;
-        self.models.set_thread_width(next);
-        self.refresh(cx);
+    fn widen_right_pane_action(
+        &mut self,
+        _: &commands::WidenRightPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_right_pane(PaneStep::Wider, window, cx);
+    }
+
+    fn narrow_right_pane_action(
+        &mut self,
+        _: &commands::NarrowRightPane,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_right_pane(PaneStep::Narrower, window, cx);
+    }
+
+    fn widen_right_pane_more_action(
+        &mut self,
+        _: &commands::WidenRightPaneMore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_right_pane(PaneStep::MuchWider, window, cx);
+    }
+
+    fn narrow_right_pane_more_action(
+        &mut self,
+        _: &commands::NarrowRightPaneMore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.step_right_pane(PaneStep::MuchNarrower, window, cx);
     }
 
     pub(crate) fn begin_thread_resize(
@@ -7793,9 +8009,15 @@ impl AppWindow {
         cx: &mut Context<Self>,
     ) {
         window.prevent_default();
+        // A click on the edge focuses it, so Left and Right then resize.
+        self.pane_edge_focus.focus(window, cx);
+        let viewport = f32::from(window.viewport_size().width);
+        let choice = PaneWidthChoice::from_saved(Some(self.models.thread_pane.width_px));
         self.thread_resize_drag = Some(ThreadResizeDrag {
             anchor_x: f32::from(event.position.x),
-            starting_width: self.models.thread_pane.width_px,
+            starting_width: choice.layout(viewport, self.models.sidebar.width_px).width,
+            pane: choice.begin_drag(viewport, self.models.sidebar.width_px),
+            moved: false,
         });
         self.refresh(cx);
     }
@@ -7836,19 +8058,23 @@ impl AppWindow {
     fn update_thread_resize_drag_on_drag(
         &mut self,
         event: &gpui_kit::DragMoveEvent<RightPaneResizeDrag>,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(drag) = self.thread_resize_drag.as_ref() else {
+        let Some(drag) = self.thread_resize_drag.as_mut() else {
             return;
         };
+        drag.moved = true;
 
-        let next_width = drag.starting_width + (drag.anchor_x - f32::from(event.event.position.x));
-        self.models.set_thread_width(constrained_right_pane_width(
-            next_width,
-            self.models.sidebar.width_px,
-            f32::from(window.viewport_size().width),
-        ));
+        let requested = drag.starting_width + (drag.anchor_x - f32::from(event.event.position.x));
+        let pane = drag.pane;
+        // Held to the room worked out when the drag began, so the drag never
+        // resizes the window.
+        let mut choice = PaneWidthChoice::from_saved(Some(self.models.thread_pane.width_px));
+        let width = choice.drag_to(&pane, requested);
+        self.models.set_thread_width(width);
+        self.pane_window_sizing
+            .pane_resized_by_person(self.models.thread_pane.width_px);
         self.refresh(cx);
     }
 
@@ -7912,15 +8138,20 @@ impl AppWindow {
     fn finish_thread_resize_drag(
         &mut self,
         _: &MouseUpEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let mut changed = false;
-        if self.thread_resize_drag.take().is_some() {
-            changed = true;
-        }
-        if changed {
-            self.refresh(cx);
+        // The width is remembered when the drag ends, not on every move.
+        if let Some(drag) = self.thread_resize_drag.take() {
+            if !drag.moved {
+                // A click with no drag: the edge is focused and nothing else
+                // changes, so nothing is saved.
+                self.refresh(cx);
+                return;
+            }
+            let mut choice = PaneWidthChoice::from_saved(Some(self.models.thread_pane.width_px));
+            let width = choice.end_drag(drag.pane);
+            self.pane_width_changed_by_person(width, window, cx);
         }
     }
 
@@ -9754,6 +9985,9 @@ impl AppWindow {
             "thread" => self.toggle_pane(RightPaneMode::Thread, window, cx),
             "call" => self.start_or_open_call(window, cx),
             "mark-all-read" => self.mark_all_conversations_read(window, cx),
+            // Checks the setting again: the palette may have been open when
+            // the feature was turned off.
+            "catch-up" => self.catch_me_up(cx),
             _ => self.refresh(cx),
         }
     }
@@ -9998,7 +10232,20 @@ impl AppWindow {
 
     /// Brings the Settings window forward, opening it over this window if needed.
     pub(crate) fn open_settings_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_window_at(None, window, cx);
+    }
+
+    /// As `open_settings_window`, with `section` scrolled to the top.
+    pub(crate) fn open_settings_window_at(
+        &mut self,
+        section: Option<crate::views::preferences::SettingsSection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.models.dismiss_overlays();
+        // Settings shows whether Claude Code is found and signed in; look
+        // again when it opens, and only while the feature is on.
+        self.catch_up_detect();
         if let Some(handle) = self.settings_window
             && handle
                 .update(cx, |_, settings_window, _| {
@@ -10006,6 +10253,11 @@ impl AppWindow {
                 })
                 .is_ok()
         {
+            if let Some(section) = section
+                && let Some(view) = self.settings_view.as_ref()
+            {
+                let _ = view.update(cx, |view, cx| view.show_section(section, cx));
+            }
             return;
         }
         let app = cx.entity().downgrade();
@@ -10018,9 +10270,14 @@ impl AppWindow {
                 app.clone(),
                 main_window,
                 main_bounds,
+                section,
                 cx,
             );
-            let _ = app.update(cx, |this, _| this.settings_window = handle);
+            let _ = app.update(cx, |this, _| {
+                let (window, view) = handle.unzip();
+                this.settings_window = window;
+                this.settings_view = view;
+            });
         });
     }
 
@@ -10035,6 +10292,8 @@ impl AppWindow {
             sidebar_mode: self.models.sidebar.mode,
             updates: self.update_ui.snapshot.clone(),
             notification_permission: self.notification_permission,
+            catch_up_assistant: self.catch_up.assistant,
+            catch_up_checking: self.catch_up_detecting(),
             account: app.current_user_id.as_ref().map(|user_id| {
                 crate::views::preferences::AccountSummary {
                     display_name: if app.current_user_display_name.trim().is_empty() {
@@ -10066,6 +10325,15 @@ impl AppWindow {
         cx: &mut Context<Self>,
     ) {
         self.toggle_pane(RightPaneMode::Members, window, cx);
+    }
+
+    fn catch_me_up_action(
+        &mut self,
+        _: &commands::CatchMeUp,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.catch_me_up(cx);
     }
 
     fn toggle_details_pane_action(
@@ -10517,6 +10785,7 @@ impl AppWindow {
                     | RightPaneMode::Details
                     | RightPaneMode::TeamDetails
                     | RightPaneMode::Bots
+                    | RightPaneMode::CatchUp
             );
         if !had_overlay && is_editing {
             self.cancel_edit(cx);
@@ -10615,6 +10884,7 @@ impl Render for AppWindow {
                 .focus_handle(cx)
                 .is_focused(window);
         let search_contexts = self.search_result_contexts();
+        let pane_edge_focused = window_active && self.pane_edge_focus.is_focused(window);
         let element = with_theme(resolved_theme, || {
             with_window_active(window_active, || {
                 let mut shell_layout = shell_layout(
@@ -10647,8 +10917,11 @@ impl Render for AppWindow {
 
                 let t_right = Instant::now();
                 let right_pane = shell_layout.show_right_pane.then(|| {
-                    let bot_panel = (self.models.navigation.right_pane == RightPaneMode::Bots)
-                        .then(|| self.render_bots_panel(cx));
+                    let bot_panel = match self.models.navigation.right_pane {
+                        RightPaneMode::Bots => Some(self.render_bots_panel(cx)),
+                        RightPaneMode::CatchUp => Some(self.render_catch_up_panel(window, cx)),
+                        _ => None,
+                    };
                     let (navigation, thread, conversation, profile) = match &self.closing_pane {
                         Some(pane) if closing => (
                             &pane.navigation,
@@ -10707,11 +10980,14 @@ impl Render for AppWindow {
                         self.thread_unseen_count,
                         &capabilities,
                         &self.notification_selects,
+                        shell_layout.pane_width,
+                        &self.pane_edge_focus,
+                        pane_edge_focused,
                         cx,
                     );
                     div()
                         .h_full()
-                        .w(px(self.models.thread_pane.width_px))
+                        .w(px(shell_layout.pane_width))
                         .flex_shrink_0()
                         .when(shell_layout.overlay_right_pane, |pane| {
                             pane.absolute()
@@ -10760,8 +11036,13 @@ impl Render for AppWindow {
                     .on_action(cx.listener(Self::toggle_sidebar_unread_only_action))
                     .on_action(cx.listener(Self::toggle_thread_pane_action))
                     .on_action(cx.listener(Self::toggle_members_pane_action))
+                    .on_action(cx.listener(Self::catch_me_up_action))
                     .on_action(cx.listener(Self::toggle_details_pane_action))
                     .on_action(cx.listener(Self::open_files_pane_action))
+                    .on_action(cx.listener(Self::widen_right_pane_action))
+                    .on_action(cx.listener(Self::narrow_right_pane_action))
+                    .on_action(cx.listener(Self::widen_right_pane_more_action))
+                    .on_action(cx.listener(Self::narrow_right_pane_more_action))
                     .on_action(cx.listener(Self::open_search_pane_action))
                     .on_action(cx.listener(Self::open_search_action))
                     .capture_action(cx.listener(Self::capture_composer_up))
@@ -11183,19 +11464,10 @@ fn timeline_row_index_for_message(
     })
 }
 
-fn constrained_right_pane_width(
-    requested_width_px: f32,
-    sidebar_width_px: f32,
-    viewport_width_px: f32,
-) -> f32 {
-    let available_width = viewport_width_px
-        - SHELL_HORIZONTAL_PADDING_PX
-        - sidebar_width_px
-        - MAIN_PANEL_MIN_WIDTH_PX
-        - 2.0 * SHELL_GAP_PX;
-    requested_width_px.clamp(280.0, available_width.clamp(280.0, 520.0))
-}
-
+/// How the shell is laid out for the person's chosen right-pane width. The
+/// pane is drawn inline at the chosen width fitted to the room (the one rule
+/// in `pane_width`); in a window with no room for three columns it floats
+/// over the conversation, never over the conversation list.
 fn shell_layout(
     right_pane_mode: &RightPaneMode,
     right_pane_width_px: f32,
@@ -11219,10 +11491,13 @@ fn shell_layout(
     };
 
     let show_right_pane = !matches!(right_pane_mode, RightPaneMode::Hidden);
+    let drawn = PaneWidthChoice::from_saved(Some(right_pane_width_px))
+        .layout(viewport_width_px, sidebar_width_px);
     ShellLayout {
         show_right_pane,
-        overlay_right_pane: show_right_pane && viewport_width_px < full_shell_width,
+        overlay_right_pane: show_right_pane && drawn.overlay,
         min_shell_width: full_shell_width,
+        pane_width: drawn.width,
     }
 }
 
@@ -12958,9 +13233,15 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{
-        constrained_right_pane_width, latest_timeline_snapshot_message_id, shell_layout,
+        latest_timeline_snapshot_message_id, shell_layout,
         timeline_interactions_blocked_by_overlay_state,
     };
+    /// The width a pane asking for `requested` is drawn at in a window of
+    /// `viewport` with a conversation list of `sidebar`, from the app's own
+    /// layout function (the one rule: the room left, no fixed 520 ceiling).
+    fn constrained_right_pane_width(requested: f32, sidebar: f32, viewport: f32) -> f32 {
+        shell_layout(&RightPaneMode::Thread, requested, sidebar, viewport).pane_width
+    }
     use crate::domain::{
         ids::{ConversationId, MessageId, UserId},
         message::{ChatEvent, MessageFragment, MessageRecord, MessageSendState},
@@ -12983,20 +13264,56 @@ mod tests {
                     assert_eq!(layout.min_shell_width, viewport);
                 }
 
-                // Compact panes remain visible as overlays when the inline
-                // layout runs out of space, including one pixel past the edge.
-                let narrower = shell_layout(&mode, width, 240.0, layout.min_shell_width - 1.0);
+                // Panes remain visible as overlays when the window has no room
+                // for three columns (under 280 points for the pane), including
+                // one point past that. With room for 280 or more the pane is
+                // drawn inline, fitted to the room.
+                let narrower = shell_layout(
+                    &mode,
+                    width,
+                    240.0,
+                    layout.min_shell_width - (width - 280.0) - 1.0,
+                );
                 assert!(narrower.show_right_pane);
                 assert!(narrower.overlay_right_pane);
+                let fitted = shell_layout(&mode, width, 240.0, layout.min_shell_width - 1.0);
+                assert!(!fitted.overlay_right_pane || width <= 280.0);
             }
         }
     }
 
     #[test]
+    fn the_pane_is_drawn_at_the_chosen_width_fitted_to_the_room_and_floats_only_without_room() {
+        let mode = RightPaneMode::Details;
+        // A remembered width that no longer fits is drawn fitted, inline.
+        let fitted = shell_layout(&mode, 900., 240., 1200.);
+        assert!(fitted.show_right_pane && !fitted.overlay_right_pane);
+        assert_eq!(fitted.pane_width, 400.);
+        // The window is asked for the chosen width, not the fitted one.
+        assert_eq!(fitted.min_shell_width, 240. + 560. + 900.);
+        // No room for 280 beside the list and the conversation's minimum:
+        // it floats, at most 520, and never over the list.
+        let floating = shell_layout(&mode, 900., 360., 800.);
+        assert!(floating.overlay_right_pane);
+        assert_eq!(floating.pane_width, 440.);
+        // Closed: nothing shows, the width drawn is still worked out (it is
+        // used while a closing pane slides away).
+        let closed = shell_layout(&RightPaneMode::Hidden, 900., 240., 1200.);
+        assert!(!closed.show_right_pane && !closed.overlay_right_pane);
+        assert_eq!(closed.pane_width, 400.);
+    }
+
+    #[test]
     fn right_pane_resize_preserves_width_limits() {
         assert_eq!(constrained_right_pane_width(100.0, 240.0, 1440.0), 280.0);
-        assert_eq!(constrained_right_pane_width(900.0, 240.0, 1440.0), 520.0);
-        assert_eq!(constrained_right_pane_width(520.0, 240.0, 800.0), 280.0);
+        // The old fixed 520 ceiling is gone: the room left is the limit.
+        assert_eq!(constrained_right_pane_width(900.0, 240.0, 1440.0), 640.0);
+        assert_eq!(constrained_right_pane_width(520.0, 240.0, 1440.0), 520.0);
+        // No room for three columns: the pane floats, at most 520 wide.
+        let floating = shell_layout(&RightPaneMode::Thread, 520.0, 240.0, 800.0);
+        assert!(floating.overlay_right_pane);
+        assert_eq!(constrained_right_pane_width(520.0, 240.0, 800.0), 520.0);
+        assert_eq!(constrained_right_pane_width(900.0, 240.0, 800.0), 520.0);
     }
 
     #[test]
@@ -13241,6 +13558,7 @@ mod tests {
             new_chat_open: false,
             quick_switcher_open: false,
             command_palette_open: false,
+            command_palette_catch_up: false,
             emoji_picker_open: false,
             reaction_target_message_id: None,
             fullscreen_image: None,

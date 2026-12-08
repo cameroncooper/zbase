@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 mod app;
+mod catch_up;
 mod domain;
 mod models;
 mod services;

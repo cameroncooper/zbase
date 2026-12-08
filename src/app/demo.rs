@@ -70,6 +70,11 @@ pub enum DemoScene {
     ThreadEmpty,
     Profile,
     Preferences,
+    PreferencesCatchUp,
+    /// Settings with Catch me up on and Claude Code not installed.
+    PreferencesCatchUpNotInstalled,
+    /// Settings with Catch me up on and Claude Code installed, not signed in.
+    PreferencesCatchUpNotSignedIn,
     QuickSwitcher,
     QuickSwitcherSearch,
     Search,
@@ -95,10 +100,54 @@ pub enum DemoScene {
     ComposerAutocomplete,
     ReactionTooltip,
     ReactionTooltipLong,
+    /// Catch me up: a ready summary of #general's three missed messages.
+    CatchUp,
+    /// Catch me up: the confirm step before anything is sent.
+    CatchUpConfirm,
+    /// Catch me up: the messages are being gathered.
+    CatchUpGathering,
+    /// Catch me up: the summary is being written.
+    CatchUpLoading,
+    /// Catch me up: the service could not be reached.
+    CatchUpFailed,
+    /// Catch me up: Claude Code turns out to be signed out.
+    CatchUpNotSignedIn,
+    /// Catch me up in the Alice DM after reading: nothing new, and the window menu.
+    CatchUpCaughtUp,
+    /// Catch me up on fictional Spanish lines in #design.
+    CatchUpSpanish,
+    /// Catch me up: a summary of the last hour.
+    CatchUpWindowHour,
+    /// Catch me up: a summary since last night.
+    CatchUpWindowNight,
+    /// Catch me up: a summary of the last 24 hours.
+    CatchUpWindowDay,
+    /// Catch me up: a summary of a custom range.
+    CatchUpWindowCustom,
+    /// Catch me up: the window menu open.
+    CatchUpMenu,
+    /// Catch me up: the custom range's start and end fields.
+    CatchUpPicker,
+    /// Catch me up: a custom range whose end is before its start.
+    CatchUpPickerRefused,
+    /// Catch me up: a window with more than 1,000 messages, cut to the newest
+    /// 1,000.
+    CatchUpOverCap,
+    /// Catch me up: a summary with a TL;DR in its tinted box above the bullets.
+    CatchUpTldr,
+    /// Catch me up: a long answer, shortened (TL;DR to its first sentence,
+    /// bullets to 120 words, a bullet saying nothing was addressed dropped).
+    CatchUpLongAnswer,
+    /// Catch me up: the right-hand panel dragged wide (640 points).
+    CatchUpPaneWide,
+    /// Catch me up: the right-hand panel at its narrowest (280 points).
+    CatchUpPaneNarrow,
+    /// Catch me up: the panel's edge focused, with its focus ring.
+    CatchUpEdgeFocused,
 }
 
 impl DemoScene {
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 74] = [
         Self::Chat,
         Self::ChatGrouped,
         Self::TeamDetails,
@@ -130,6 +179,9 @@ impl DemoScene {
         Self::ThreadEmpty,
         Self::Profile,
         Self::Preferences,
+        Self::PreferencesCatchUp,
+        Self::PreferencesCatchUpNotInstalled,
+        Self::PreferencesCatchUpNotSignedIn,
         Self::QuickSwitcher,
         Self::QuickSwitcherSearch,
         Self::Search,
@@ -149,6 +201,27 @@ impl DemoScene {
         Self::ComposerAutocomplete,
         Self::ReactionTooltip,
         Self::ReactionTooltipLong,
+        Self::CatchUp,
+        Self::CatchUpConfirm,
+        Self::CatchUpGathering,
+        Self::CatchUpLoading,
+        Self::CatchUpFailed,
+        Self::CatchUpNotSignedIn,
+        Self::CatchUpCaughtUp,
+        Self::CatchUpSpanish,
+        Self::CatchUpWindowHour,
+        Self::CatchUpWindowNight,
+        Self::CatchUpWindowDay,
+        Self::CatchUpWindowCustom,
+        Self::CatchUpMenu,
+        Self::CatchUpPicker,
+        Self::CatchUpPickerRefused,
+        Self::CatchUpOverCap,
+        Self::CatchUpTldr,
+        Self::CatchUpLongAnswer,
+        Self::CatchUpPaneWide,
+        Self::CatchUpPaneNarrow,
+        Self::CatchUpEdgeFocused,
     ];
 
     pub fn slug(self) -> &'static str {
@@ -184,6 +257,9 @@ impl DemoScene {
             Self::ThreadEmpty => "thread-empty",
             Self::Profile => "profile",
             Self::Preferences => "preferences",
+            Self::PreferencesCatchUp => "preferences-catch-up",
+            Self::PreferencesCatchUpNotInstalled => "preferences-catch-up-not-installed",
+            Self::PreferencesCatchUpNotSignedIn => "preferences-catch-up-not-signed-in",
             Self::QuickSwitcher => "quick-switcher",
             Self::QuickSwitcherSearch => "quick-switcher-search",
             Self::Search => "search",
@@ -203,6 +279,27 @@ impl DemoScene {
             Self::ComposerAutocomplete => "composer-autocomplete",
             Self::ReactionTooltip => "reaction-tooltip",
             Self::ReactionTooltipLong => "reaction-tooltip-long",
+            Self::CatchUp => "catch-up",
+            Self::CatchUpConfirm => "catch-up-confirm",
+            Self::CatchUpGathering => "catch-up-gathering",
+            Self::CatchUpLoading => "catch-up-loading",
+            Self::CatchUpFailed => "catch-up-failed",
+            Self::CatchUpNotSignedIn => "catch-up-not-signed-in",
+            Self::CatchUpCaughtUp => "catch-up-caught-up",
+            Self::CatchUpSpanish => "catch-up-spanish",
+            Self::CatchUpWindowHour => "catch-up-window-hour",
+            Self::CatchUpWindowNight => "catch-up-window-night",
+            Self::CatchUpWindowDay => "catch-up-window-day",
+            Self::CatchUpWindowCustom => "catch-up-window-custom",
+            Self::CatchUpMenu => "catch-up-menu",
+            Self::CatchUpPicker => "catch-up-picker",
+            Self::CatchUpPickerRefused => "catch-up-picker-refused",
+            Self::CatchUpOverCap => "catch-up-over-cap",
+            Self::CatchUpTldr => "catch-up-tldr",
+            Self::CatchUpLongAnswer => "catch-up-long-answer",
+            Self::CatchUpPaneWide => "catch-up-pane-wide",
+            Self::CatchUpPaneNarrow => "catch-up-pane-narrow",
+            Self::CatchUpEdgeFocused => "catch-up-edge-focused",
         }
     }
 
@@ -244,6 +341,30 @@ impl DemoScene {
                 | Self::ChatGroupedUnreadOnlyEmpty
                 | Self::ChatGroupedUnreadOnlyTeams
         )
+    }
+
+    /// The scene is about the TL;DR, the shortening or the panel's width: the
+    /// demo's canned answer then starts with a TL;DR line, as the real
+    /// instructions ask for. Other Catch me up scenes keep a bullets-only
+    /// answer, which is also a case that must draw (no TL;DR).
+    pub fn answer_has_tldr(self) -> bool {
+        matches!(
+            self,
+            Self::CatchUpTldr
+                | Self::CatchUpLongAnswer
+                | Self::CatchUpPaneWide
+                | Self::CatchUpPaneNarrow
+                | Self::CatchUpEdgeFocused
+        )
+    }
+
+    /// The width the scene sets the right-hand panel to, in points.
+    pub fn right_pane_width(self) -> Option<f32> {
+        match self {
+            Self::CatchUpPaneWide => Some(640.),
+            Self::CatchUpPaneNarrow => Some(280.),
+            _ => None,
+        }
     }
 
     /// The scene's conversations are all read.

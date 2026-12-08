@@ -123,7 +123,8 @@ fn clip(mut text: String) -> String {
 }
 
 /// Source text when the record kept it, otherwise rebuilt from its fragments.
-fn message_text(message: &MessageRecord) -> String {
+/// Also the text a catch-up summary is made from (`crate::catch_up`).
+pub(crate) fn message_text(message: &MessageRecord) -> String {
     if let Some(source) = message
         .source_text
         .as_deref()
