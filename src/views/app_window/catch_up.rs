@@ -2519,13 +2519,22 @@ mod tests {
             ),
             choices.len()
         );
-        // With questions off the whole conversation is not offered, unless
-        // it is the window being shown.
+        // With questions off the whole conversation is not offered.
         let without = menu_choices(false, CatchUpWindow::SinceLastRead);
         assert!(!without.contains(&CatchUpWindow::WholeConversation));
-        assert!(
-            menu_choices(false, CatchUpWindow::WholeConversation)
-                .contains(&CatchUpWindow::WholeConversation)
-        );
+    }
+
+    #[test]
+    fn fix2b_8_the_menu_falls_back_to_the_default_window_when_questions_go_off() {
+        // Whole conversation is the shown window, then questions are turned
+        // off: the list no longer holds it, and the box names the default
+        // window instead of a choice that is not in its list.
+        let choices = menu_choices(false, CatchUpWindow::WholeConversation);
+        assert!(!choices.contains(&CatchUpWindow::WholeConversation));
+        let labels = menu_labels(&choices);
+        let index = menu_index(&choices, CatchUpWindow::WholeConversation);
+        assert_eq!(index, 0);
+        assert_eq!(labels[index], CatchUpWindow::SinceLastRead.label());
+        assert!(!labels.iter().any(|label| label == "Whole conversation"));
     }
 }

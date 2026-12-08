@@ -649,7 +649,6 @@ fn fix4_a_block_that_is_not_text_thinking_or_a_websearch_tool_use_refuses_the_an
         "mcp_tool_result",
         "web_search_tool_result",
         "image",
-        "redacted_thinking",
         "document",
     ] {
         let blocks = json!([
@@ -768,7 +767,6 @@ fn fix5_a_search_mode_other_than_absent_or_standard_refuses_the_answer() {
         "basic",
         "deep",
         "",
-        "Standard",
         " standard",
     ] {
         assert!(run(Some(mode)).is_err(), "mode {mode:?} must refuse");
@@ -1590,4 +1588,401 @@ fn fix14_the_question_box_shows_under_a_summary_in_its_empty_state() {
     let view = controller.questions(&settings, &conv());
     assert!(view.box_shown);
     assert!(view.box_enabled);
+}
+
+// ===========================================================================
+// Fix pass 2 (7 December 2026), tests written before the fixes. Each is
+// prefixed `fix2b_` and names the number of the fix pass 2 plan it holds to.
+// ===========================================================================
+
+// ---- Plan 1: the sent set only in the opening the summary started in ------
+
+#[test]
+fn fix2b_1_a_summary_that_finishes_in_a_later_opening_makes_no_sent_set() {
+    for close in 0..3 {
+        let mut settings = settings(true, false, false);
+        let mut controller = CatchUpController::new("Claude Code");
+        controller.note_presence(Some(conv()), true);
+        let attempt = dispatch_window(&mut controller, &mut settings, Window::SinceLastRead, two());
+        // Closed while the summary is being written, then opened again.
+        match close {
+            0 => {
+                controller.note_presence(Some(conv()), false);
+                controller.note_presence(Some(conv()), true);
+            }
+            1 => {
+                controller.panel_closed(&conv());
+                controller.note_presence(Some(conv()), true);
+            }
+            _ => {
+                controller.note_presence(Some(other_conv()), true);
+                controller.note_presence(Some(conv()), true);
+            }
+        }
+        let step = controller.finished(
+            &settings,
+            &conv(),
+            attempt,
+            Ok(summary("TL;DR: Fictional.\n- Nina said hi.")),
+        );
+        assert!(matches!(step, Step::Nothing), "close {close}: {step:?}");
+        // The summary itself still shows.
+        let Panel::Ready(shown) = controller.panel(&conv()) else {
+            panic!("close {close}: the summary shows")
+        };
+        assert!(shown.text.contains("Nina said hi"));
+        assert!(
+            controller.sent_set(&conv()).is_none(),
+            "close {close}: no sent set for a summary from an earlier opening"
+        );
+        // A question goes through the confirm step, with its count.
+        let step = controller.ask_question(&settings, &conv(), "After the reopening?");
+        let Step::LoadSpan { attempt } = step else {
+            panic!("close {close}: a question reads and asks again, got {step:?}")
+        };
+        let step = controller.span_loaded(&settings, &conv(), attempt, Ok(span(two())));
+        assert!(matches!(step, Step::Nothing), "close {close}: {step:?}");
+        let Panel::Confirm(disclosure) = controller.panel(&conv()) else {
+            panic!("close {close}: the confirm step comes with its count")
+        };
+        assert_eq!(disclosure.count, 2);
+    }
+}
+
+#[test]
+fn fix2b_1_a_summary_that_finishes_in_the_opening_it_started_in_keeps_its_sent_set() {
+    let mut settings = settings(true, false, false);
+    let mut controller = CatchUpController::new("Claude Code");
+    controller.note_presence(Some(conv()), true);
+    let attempt = dispatch_window(&mut controller, &mut settings, Window::SinceLastRead, two());
+    // The same opening, noted again and again.
+    controller.note_presence(Some(conv()), true);
+    controller.note_presence(Some(conv()), true);
+    controller.finished(&settings, &conv(), attempt, Ok(summary("- Fictional.")));
+    assert!(controller.sent_set(&conv()).is_some());
+    let step = controller.ask_question(&settings, &conv(), "Same opening?");
+    assert!(matches!(step, Step::Ask { .. }), "{step:?}");
+}
+
+// ---- Plan 2: a search-on run with no opening event is refused -------------
+
+#[test]
+fn fix2b_2_a_search_on_run_with_no_opening_event_is_refused() {
+    let lines = vec![
+        search("toolu_1", "fictional topic"),
+        result_event("toolu_1", "[]", Some(structured(&[vec![GOOD_A]]))),
+        final_result("Answer.", &[1]),
+    ];
+    assert_eq!(
+        ask_fake(lines, true).err(),
+        Some(QuestionError::ForbiddenTool)
+    );
+    // Even a run with no search at all.
+    let lines = vec![
+        assistant(json!([{"type": "text", "text": "Fictional."}])),
+        final_result("Answer.", &[]),
+    ];
+    assert_eq!(
+        ask_fake(lines, true).err(),
+        Some(QuestionError::ForbiddenTool)
+    );
+    // The same stream with its opening event is an answer.
+    let lines = vec![
+        init_search(),
+        search("toolu_1", "fictional topic"),
+        result_event("toolu_1", "[]", Some(structured(&[vec![GOOD_A]]))),
+        final_result("Answer.", &[1]),
+    ];
+    assert!(ask_fake(lines, true).is_ok());
+}
+
+// ---- Plan 3: hosts in plain ASCII form only -------------------------------
+
+fn shown_domains(address: &str) -> Vec<String> {
+    let lines = stream(
+        vec![
+            search("toolu_1", "fictional topic"),
+            result_event(
+                "toolu_1",
+                "[]",
+                Some(structured(&[vec![("Under test", address), GOOD_A]])),
+            ),
+        ],
+        "Answer.",
+        &[],
+    );
+    answered(ask_fake(lines, true))
+        .reading
+        .iter()
+        .map(|link| link.domain.clone())
+        .collect()
+}
+
+#[test]
+fn fix2b_3_a_host_that_is_not_plain_ascii_letters_digits_hyphens_and_dots_is_dropped() {
+    let bad = [
+        // Look-alike and non-ASCII letters.
+        "https://caf\u{e9}.fictional.example/",
+        "https://\u{430}pple.fictional.example/",
+        "https://fictional.\u{435}xample/",
+        "https://\u{3b1}lpha.fictional.example/",
+        // Full-width and compatibility forms.
+        "https://\u{ff47}ood.fictional.example/",
+        "https://good.fictional.\u{ff45}xample/",
+        "https://\u{fb01}ctional.example/",
+        "https://good\u{2024}fictional.example/",
+        // Numeric and hex hosts.
+        "https://127.0.0.1/",
+        "https://127.0.0.1:8080/p",
+        "https://0x7f.1/",
+        "https://0x7f.0x0.0x0.0x1/",
+        "https://0x7f000001/",
+        "https://2130706433/",
+        "https://1.2.3/",
+        "https://example.fictional.123/",
+        "https://[::1]/",
+        // Empty labels.
+        "https://a..fictional.example/",
+        "https://fictional.example./",
+        "https://.fictional.example/",
+        "https://./",
+        // Other characters.
+        "https://my_host.fictional.example/",
+        "https://a+b.fictional.example/",
+        "https://a%41.fictional.example/",
+        "https://a*.fictional.example/",
+    ];
+    for address in bad {
+        assert_eq!(
+            shown_domains(address),
+            ["news.fictional.example"],
+            "{address:?} must be dropped"
+        );
+    }
+    // Plain hosts still show, in lower case.
+    assert_eq!(
+        shown_domains("https://Good-Host.Fictional.Example:8443/p"),
+        ["good-host.fictional.example", "news.fictional.example"]
+    );
+    assert_eq!(
+        shown_domains("http://a1.b2.fictional.example/"),
+        ["a1.b2.fictional.example", "news.fictional.example"]
+    );
+    assert_eq!(
+        shown_domains("https://localhost/"),
+        ["localhost", "news.fictional.example"]
+    );
+    // A last label with a digit and a letter is a name, not a number.
+    assert_eq!(
+        shown_domains("https://fictional.example.x1/"),
+        ["fictional.example.x1", "news.fictional.example"]
+    );
+}
+
+#[test]
+fn fix2b_3_a_bad_host_is_dropped_again_at_draw_and_at_click() {
+    let answer = answer_with_links(vec![
+        reading("Numeric", "https://127.0.0.1/p", "good.fictional.example"),
+        reading("Hex", "https://0x7f.1/p", "good.fictional.example"),
+        reading(
+            "Look-alike",
+            "https://\u{430}pple.fictional.example/p",
+            "good.fictional.example",
+        ),
+        reading(
+            "Full-width",
+            "https://\u{ff47}ood.fictional.example/p",
+            "good.fictional.example",
+        ),
+        reading("Empty label", "https://a..fictional.example/p", "a"),
+        reading("Fine", "https://real.fictional.example/p", "x"),
+    ]);
+    let view = render_answer(&answer);
+    assert_eq!(view.further_reading.len(), 1);
+    assert_eq!(view.further_reading[0].domain, "real.fictional.example");
+    let mut hand = view.clone();
+    hand.further_reading = vec![
+        reading("Numeric", "https://127.0.0.1/p", "a"),
+        reading("Hex", "https://0x7f.1/p", "a"),
+        reading("Look-alike", "https://\u{430}pple.fictional.example/p", "a"),
+        reading("Fine", "https://ok.fictional.example/p", "ok.fictional.example"),
+    ];
+    let mut opener = Opener(Vec::new());
+    for index in 0..3 {
+        assert!(!open_further_reading(&hand, index, &mut opener), "{index}");
+    }
+    assert!(opener.0.is_empty());
+    assert!(open_further_reading(&hand, 3, &mut opener));
+}
+
+// ---- Plan 4: "@" is refused only before the host --------------------------
+
+#[test]
+fn fix2b_4_an_at_sign_in_the_path_query_or_fragment_is_allowed() {
+    for (address, domain) in [
+        ("https://medium.com/@someone/post", "medium.com"),
+        ("https://www.youtube.com/@channel", "www.youtube.com"),
+        ("https://www.youtube.com:443/@channel/videos", "www.youtube.com"),
+        ("https://fictional.example/p?by=@someone", "fictional.example"),
+        ("https://fictional.example/p#@someone", "fictional.example"),
+        ("https://fictional.example?by=@someone", "fictional.example"),
+        ("http://fictional.example#@x", "fictional.example"),
+    ] {
+        assert_eq!(
+            shown_domains(address),
+            [domain, "news.fictional.example"],
+            "{address:?} must show"
+        );
+    }
+}
+
+#[test]
+fn fix2b_4_an_at_sign_before_the_host_is_still_refused() {
+    for address in [
+        "https://evil.example@good.fictional.example/",
+        "https://a:b@good.fictional.example/",
+        "https://@good.fictional.example/",
+        "https://a@good.fictional.example",
+        "https://good.fictional.example@/",
+        "https://a@b@good.fictional.example/p",
+        "https://good.fictional.example@evil.example/@someone",
+        // The other rules stay.
+        "https://medium.com/\\@someone",
+        "https://medium.com/@some one",
+        "https://medium.com/@some\tone",
+        "https://medium.com/@some\u{200b}one",
+        "https://medium.com/@some\u{7}one",
+    ] {
+        assert_eq!(
+            shown_domains(address),
+            ["news.fictional.example"],
+            "{address:?} must be dropped"
+        );
+    }
+    // At click time too.
+    let view = render_answer(&answer_with_links(vec![reading(
+        "Fine",
+        "https://medium.com/@someone/post",
+        "medium.com",
+    )]));
+    assert_eq!(view.further_reading.len(), 1);
+    let mut hand = view.clone();
+    hand.further_reading = vec![
+        reading("At", "https://a:b@good.fictional.example/", "a"),
+        reading("Path", "https://medium.com/@someone/post", "medium.com"),
+    ];
+    let mut opener = Opener(Vec::new());
+    assert!(!open_further_reading(&hand, 0, &mut opener));
+    assert!(open_further_reading(&hand, 1, &mut opener));
+    assert_eq!(opener.0, ["https://medium.com/@someone/post"]);
+}
+
+// ---- Plan 5: redacted_thinking is allowed ---------------------------------
+
+#[test]
+fn fix2b_5_a_redacted_thinking_block_is_allowed_like_thinking() {
+    let blocks = json!([
+        {"type": "redacted_thinking", "data": "fictional-opaque"},
+        {"type": "thinking", "thinking": "", "signature": "fictional"},
+        {"type": "text", "text": "Let me check that."},
+        {"type": "tool_use", "id": "toolu_1", "name": "WebSearch",
+         "input": {"query": "fictional topic", "mode": "standard"}},
+    ]);
+    let lines = stream(
+        vec![
+            assistant(blocks),
+            result_event("toolu_1", "[]", Some(structured(&[vec![GOOD_A]]))),
+        ],
+        "Answer.",
+        &[1],
+    );
+    let answer = answered(ask_fake(lines, true));
+    assert_eq!(urls(&answer), [GOOD_A.1]);
+    // Still refused beside it: any other kind.
+    let blocks = json!([
+        {"type": "redacted_thinking", "data": "fictional-opaque"},
+        {"type": "server_tool_use", "id": "srv_1", "name": "WebSearch", "input": {}},
+    ]);
+    let lines = stream(vec![assistant(blocks)], "Answer.", &[]);
+    assert_eq!(
+        ask_fake(lines, true).err(),
+        Some(QuestionError::ForbiddenTool)
+    );
+}
+
+// ---- Plan 6: the search mode ignores case ---------------------------------
+
+#[test]
+fn fix2b_6_standard_in_any_case_passes_and_extended_in_any_case_is_refused() {
+    let run = |mode: &str| {
+        let lines = stream(
+            vec![
+                assistant(search_blocks("toolu_1", "fictional topic", Some(mode))),
+                result_event("toolu_1", "[]", Some(structured(&[vec![GOOD_A]]))),
+            ],
+            "Answer.",
+            &[1],
+        );
+        ask_fake(lines, true)
+    };
+    for mode in ["standard", "Standard", "STANDARD", "StAnDaRd"] {
+        assert!(run(mode).is_ok(), "{mode:?} must pass");
+    }
+    for mode in ["extended", "Extended", "EXTENDED", "eXtEnDeD"] {
+        assert_eq!(
+            run(mode).err(),
+            Some(QuestionError::ExtendedSearch),
+            "{mode:?} must be refused"
+        );
+    }
+    // Anything else is still refused, and so is a padded name.
+    for mode in ["basic", "deep", "", " standard", "standard ", "standards"] {
+        assert!(run(mode).is_err(), "{mode:?} must refuse");
+    }
+}
+
+// ---- Plan 7: Space opens a focused link -----------------------------------
+
+#[test]
+fn fix2b_7_space_as_well_as_enter_opens_a_focused_further_reading_link() {
+    assert!(is_link_activation_key("enter"));
+    assert!(is_link_activation_key("space"));
+    for key in ["a", "escape", "tab", "backspace", "left", "Space", " ", ""] {
+        assert!(!is_link_activation_key(key), "{key:?}");
+    }
+}
+
+// ---- Plan 8: no Whole conversation while questions are off ----------------
+
+#[test]
+fn fix2b_8_the_controller_refuses_whole_conversation_while_questions_are_off() {
+    let settings_off = settings(false, false, false);
+    let mut controller = CatchUpController::new("Claude Code");
+    let step = controller.choose_window(&settings_off, &conv(), Window::WholeConversation, NOW_MS);
+    assert!(matches!(step, Step::Nothing), "{step:?}");
+    assert!(matches!(controller.panel(&conv()), Panel::Hidden));
+    assert!(controller.last_window(&conv()).is_none());
+    // The other windows still start.
+    let step = controller.choose_window(&settings_off, &conv(), Window::LastHour, NOW_MS);
+    assert!(matches!(step, Step::LoadSpan { .. }), "{step:?}");
+
+    // Chosen with questions on, then questions turned off: choosing it again
+    // is refused, whatever the menu shows.
+    let mut settings_on = settings(true, false, false);
+    let mut controller = CatchUpController::new("Claude Code");
+    summarized(
+        &mut controller,
+        &mut settings_on,
+        Window::WholeConversation,
+        two(),
+        "- Fictional.",
+    );
+    settings_on.set_questions(false);
+    controller.settings_changed(&settings_on);
+    let step = controller.choose_window(&settings_on, &conv(), Window::WholeConversation, NOW_MS);
+    assert!(matches!(step, Step::Nothing), "{step:?}");
+    // With questions back on it starts again.
+    settings_on.set_questions(true);
+    let step = controller.choose_window(&settings_on, &conv(), Window::WholeConversation, NOW_MS);
+    assert!(matches!(step, Step::LoadSpan { .. }), "{step:?}");
 }
