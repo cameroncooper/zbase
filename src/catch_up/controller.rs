@@ -476,6 +476,8 @@ enum State {
         /// What was counted for this run (the ids sent).
         counted: Counted,
         retried: bool,
+        /// The opening of the panel this summary started in.
+        opening: u64,
     },
     Ready {
         summary: Summary,
@@ -531,6 +533,9 @@ pub struct CatchUpController {
     /// The conversation whose panel was showing at the last word from the
     /// window.
     shown: Option<ConversationId>,
+    /// The number of the panel's current opening. It moves on whenever a
+    /// panel ends or starts showing a conversation.
+    opening: u64,
     /// Set when the typed question text must be emptied (once).
     typed_clear: bool,
     /// Whether the summary of an attempt was made with questions on (so it
@@ -567,6 +572,7 @@ impl CatchUpController {
             reopen: HashMap::new(),
             awaiting: HashMap::new(),
             shown: None,
+            opening: 0,
             typed_clear: false,
             suggested: HashMap::new(),
             questions_on: false,
@@ -616,6 +622,9 @@ impl CatchUpController {
         for conversation in ended {
             self.forget_panel(&conversation);
         }
+        if self.shown != showing_now {
+            self.opening += 1;
+        }
         self.shown = showing_now;
         self.presence = Some(Presence {
             open,
@@ -631,6 +640,9 @@ impl CatchUpController {
         self.sent.remove(conversation);
         self.awaiting.remove(conversation);
         self.typed_clear = true;
+        // The opening that ended is over: a summary still being written moves
+        // to no later opening's consent.
+        self.opening += 1;
     }
 
     /// True once after the typed question text must be emptied (the panel
@@ -886,6 +898,11 @@ impl CatchUpController {
         now_ms: i64,
     ) -> Step {
         if !self.gate(settings, conversation) {
+            return Step::Nothing;
+        }
+        // Whole conversation is for questions: refused while they are off,
+        // whatever the menu shows.
+        if window.is_whole_conversation() && !self.questions_on {
             return Step::Nothing;
         }
         if self.is_making(conversation) {
@@ -1251,6 +1268,13 @@ impl CatchUpController {
             self.suggested
                 .insert(conversation.clone(), (attempt, self.questions_on));
         }
+        // The opening of the panel the summary started in. An automatic resend
+        // or recut of the same summary keeps it (it never moves the summary
+        // into a later opening).
+        let opening = match self.state(conversation) {
+            State::Loading { opening, .. } if retried => *opening,
+            _ => self.opening,
+        };
         self.set(
             conversation,
             State::Loading {
@@ -1261,6 +1285,7 @@ impl CatchUpController {
                 point,
                 counted,
                 retried,
+                opening,
             },
         );
         Step::Dispatch { attempt, request }
@@ -1402,6 +1427,7 @@ impl CatchUpController {
             point,
             counted,
             retried,
+            opening,
         } = self.state(conversation).clone()
         else {
             return Step::Nothing;
@@ -1430,10 +1456,13 @@ impl CatchUpController {
                 // The summary's set is frozen now: exactly the ids that were
                 // sent (after any too-large cut). Questions never re-read. It
                 // is the consent for this panel opening, so it is kept only
-                // while the person has the panel showing; the panel's
+                // while the person has the panel showing, and only for a
+                // summary that started in this same opening: one that
+                // finishes after a close and reopen made no consent here, so
+                // a question about it asks again with its count. The panel's
                 // questions and answers go on across summaries (the ten
                 // questions are for the open panel, not for one summary).
-                if self.present(conversation) {
+                if self.present(conversation) && opening == self.opening {
                     self.sent.insert(
                         conversation.clone(),
                         SentRecord {

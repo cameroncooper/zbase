@@ -17,17 +17,20 @@ pub const QUESTION_LIMIT: usize = 10;
 const MAX_ADDRESS_CHARS: usize = 2048;
 
 /// The real host of an address that a browser would send to an http or https
-/// site, or none. An address is dropped when it holds a backslash, an at sign
-/// (a browser may read what comes before it as a user name, or turn a
-/// backslash into a slash), a space or any control, format or other
-/// invisible character, when its scheme is not http or https, or when its
-/// host or port is not one a browser would use. The host is the address's
-/// own, never its user-info part, its port or its path.
+/// site, or none. An address is dropped when it holds a backslash (a browser
+/// may turn it into a slash), a space or any control, format or other
+/// invisible character, when its scheme is not http or https, when an at sign
+/// comes before the host (a browser reads what precedes it as a user name;
+/// an at sign in the path, query or fragment is ordinary), or when its host or
+/// port is not one a browser would use. A host is shown only as plain ASCII
+/// letters, digits, hyphens and dots, with no empty label and at least one
+/// letter in its last label (so numeric and hex hosts, and look-alike or
+/// full-width letters, are dropped). The host is the address's own, never its
+/// user-info part, its port or its path.
 pub fn web_address(url: &str) -> Option<String> {
     if url.chars().count() > MAX_ADDRESS_CHARS
         || url.chars().any(|c| {
             c == '\\'
-                || c == '@'
                 || c.is_whitespace()
                 || c.is_control()
                 || matches!(
@@ -43,18 +46,12 @@ pub fn web_address(url: &str) -> Option<String> {
         return None;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let (host, port, bracketed) = if let Some(inner) = authority.strip_prefix('[') {
-        let (host, after) = inner.split_once(']')?;
-        let port = match after {
-            "" => None,
-            after => Some(after.strip_prefix(':')?),
-        };
-        (host, port, true)
-    } else {
-        match authority.rsplit_once(':') {
-            Some((host, port)) => (host, Some(port), false),
-            None => (authority, None, false),
-        }
+    if authority.contains('@') {
+        return None;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
     };
     if let Some(port) = port
         && !port.is_empty()
@@ -64,19 +61,31 @@ pub fn web_address(url: &str) -> Option<String> {
     {
         return None;
     }
-    let host_ok = if bracketed {
-        !host.is_empty()
-            && host
-                .chars()
-                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
-    } else {
-        !host.is_empty()
-            && !host.starts_with('.')
-            && host
-                .chars()
-                .all(|c| c.is_alphanumeric() || c == '-' || c == '.' || c == '_')
+    plain_host(host).then(|| host.to_ascii_lowercase())
+}
+
+/// A host of plain ASCII letters, digits, hyphens and dots, with no empty
+/// label, whose last label has a letter and is not a hex number (`0x7f`).
+fn plain_host(host: &str) -> bool {
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+    {
+        return false;
+    }
+    let mut labels = host.split('.');
+    if labels.clone().any(str::is_empty) {
+        return false;
+    }
+    let Some(last) = labels.next_back() else {
+        return false;
     };
-    host_ok.then(|| host.to_lowercase())
+    let lower = last.to_ascii_lowercase();
+    let hex_number = lower
+        .strip_prefix("0x")
+        .is_some_and(|digits| digits.chars().all(|c| c.is_ascii_hexdigit()));
+    last.chars().any(|c| c.is_ascii_alphabetic()) && !hex_number
 }
 
 /// An earlier question and its answer in this panel. It travels as data.

@@ -926,12 +926,15 @@ struct EventReader<'a> {
     results: Vec<(String, String)>,
     result: Option<Value>,
     refusal: Option<QuestionError>,
+    /// Whether the run's opening event was seen and passed.
+    opened: bool,
 }
 
 impl<'a> EventReader<'a> {
     fn new(search: bool, transcript: &'a SummaryRequest) -> Self {
         Self {
             search,
+            opened: false,
             transcript,
             search_ids: Vec::new(),
             queries: Vec::new(),
@@ -974,7 +977,7 @@ impl<'a> EventReader<'a> {
                     // appear; any other kind of block (a server tool, an MCP
                     // tool, an image, anything new) refuses the answer.
                     match block["type"].as_str() {
-                        Some("text" | "thinking") => {}
+                        Some("text" | "thinking" | "redacted_thinking") => {}
                         Some("tool_use") => {
                             if !self.tool_use(block) {
                                 return false;
@@ -1030,6 +1033,7 @@ impl<'a> EventReader<'a> {
                 Some(_) => false,
             });
         if offered_ok && empty_when_present {
+            self.opened = true;
             true
         } else {
             self.refuse(QuestionError::ForbiddenTool)
@@ -1038,12 +1042,19 @@ impl<'a> EventReader<'a> {
 
     fn tool_use(&mut self, block: &Value) -> bool {
         // Only the one search tool, and only when search is on.
-        if !self.search || block["name"].as_str() != Some("WebSearch") {
+        // A search before the opening event proved what was offered is refused
+        // at once, before it can go further.
+        if !self.search || !self.opened || block["name"].as_str() != Some("WebSearch") {
             return self.refuse(QuestionError::ForbiddenTool);
         }
         let input = &block["input"];
         // Standard search only: the mode is absent or exactly "standard".
-        if !matches!(&input["mode"], Value::Null) && input["mode"].as_str() != Some("standard") {
+        // Upper or lower case makes no difference.
+        if !matches!(&input["mode"], Value::Null)
+            && !input["mode"]
+                .as_str()
+                .is_some_and(|mode| mode.eq_ignore_ascii_case("standard"))
+        {
             return self.refuse(QuestionError::ExtendedSearch);
         }
         if self.queries.len() >= MAX_SEARCHES {
@@ -1091,6 +1102,12 @@ impl<'a> EventReader<'a> {
     fn finish(self, exit_code: Option<i32>, service: &str) -> Result<Answer, QuestionError> {
         if let Some(refusal) = self.refusal {
             return Err(refusal);
+        }
+        // With search on the opening event is the proof of what was offered:
+        // a run that never gave one is refused. (With search off there is no
+        // such event to wait for; `--tools ""` is the limit there.)
+        if self.search && !self.opened {
+            return Err(QuestionError::ForbiddenTool);
         }
         let Some(result) = self.result else {
             return Err(QuestionError::Other);

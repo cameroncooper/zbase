@@ -1805,7 +1805,11 @@ fn fix2b_3_a_bad_host_is_dropped_again_at_draw_and_at_click() {
         reading("Numeric", "https://127.0.0.1/p", "a"),
         reading("Hex", "https://0x7f.1/p", "a"),
         reading("Look-alike", "https://\u{430}pple.fictional.example/p", "a"),
-        reading("Fine", "https://ok.fictional.example/p", "ok.fictional.example"),
+        reading(
+            "Fine",
+            "https://ok.fictional.example/p",
+            "ok.fictional.example",
+        ),
     ];
     let mut opener = Opener(Vec::new());
     for index in 0..3 {
@@ -1822,8 +1826,14 @@ fn fix2b_4_an_at_sign_in_the_path_query_or_fragment_is_allowed() {
     for (address, domain) in [
         ("https://medium.com/@someone/post", "medium.com"),
         ("https://www.youtube.com/@channel", "www.youtube.com"),
-        ("https://www.youtube.com:443/@channel/videos", "www.youtube.com"),
-        ("https://fictional.example/p?by=@someone", "fictional.example"),
+        (
+            "https://www.youtube.com:443/@channel/videos",
+            "www.youtube.com",
+        ),
+        (
+            "https://fictional.example/p?by=@someone",
+            "fictional.example",
+        ),
         ("https://fictional.example/p#@someone", "fictional.example"),
         ("https://fictional.example?by=@someone", "fictional.example"),
         ("http://fictional.example#@x", "fictional.example"),

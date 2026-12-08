@@ -191,12 +191,9 @@ const FIELD_ORDER: [picker::Field; 4] = [
 
 /// The window menu's fixed choices, in order; "Custom range…" follows them.
 /// "Whole conversation" is offered only while "Ask questions about messages"
-/// is on, and stays listed while it is the window being shown (so the box
-/// never names a choice that is not in its own list).
-fn menu_choices(questions_on: bool, shown: CatchUpWindow) -> Vec<CatchUpWindow> {
-    if shown.is_whole_conversation() && !questions_on {
-        return CatchUpWindow::menu_windows(true);
-    }
+/// is on. If it is the window being shown when questions go off, the box
+/// falls back to the default window's label (`menu_index` finds no match).
+fn menu_choices(questions_on: bool, _shown: CatchUpWindow) -> Vec<CatchUpWindow> {
     CatchUpWindow::menu_windows(questions_on)
 }
 
