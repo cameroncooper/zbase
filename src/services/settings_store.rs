@@ -53,7 +53,7 @@ impl SettingsStore {
     }
 }
 
-fn parse_settings(raw: &str) -> SettingsModel {
+pub(crate) fn parse_settings(raw: &str) -> SettingsModel {
     let mut settings = SettingsModel::default();
 
     for line in raw.lines() {
@@ -170,6 +170,10 @@ fn parse_settings(raw: &str) -> SettingsModel {
             continue;
         }
 
+        if settings.catch_up.parse_line(key, value) {
+            continue;
+        }
+
         match key {
             "text_size" => {
                 settings.text_size = value
@@ -235,10 +239,11 @@ fn parse_settings(raw: &str) -> SettingsModel {
         }
     }
 
+    settings.catch_up.finish_parse();
     settings
 }
 
-fn serialize_settings(settings: &SettingsModel) -> String {
+pub(crate) fn serialize_settings(settings: &SettingsModel) -> String {
     let mut content = format!(
         "theme={}\ndensity={}\nreduced_motion={}\nshow_right_pane={}\nshow_menu_bar_icon={}\nsidebar_style={}\nname_style={}\n",
         theme_label(&settings.theme_mode),
@@ -350,6 +355,8 @@ fn serialize_settings(settings: &SettingsModel) -> String {
             last_updated_ms
         ));
     }
+
+    settings.catch_up.serialize_into(&mut content);
 
     content
 }
@@ -563,6 +570,30 @@ quick_switcher_affinity.=2.5,1710000000002
 #[cfg(test)]
 mod text_size_tests {
     use super::*;
+
+    #[test]
+    fn catch_up_round_trips_and_is_off_until_turned_on() {
+        let mut settings = SettingsModel::default();
+        assert!(!settings.catch_up.enabled);
+        assert!(!parse_settings("theme=dark\n").catch_up.enabled);
+        settings.catch_up.set_enabled(true);
+        settings.catch_up.set_assistant_ready(true);
+        settings
+            .catch_up
+            .dont_ask
+            .insert("lighthouse.general".into());
+        let serialized = serialize_settings(&settings);
+        assert!(serialized.contains("catch_up.enabled=true\n"));
+        assert!(!serialized.contains("assistant_ready"));
+        assert!(serialized.contains("catch_up.dont_ask=lighthouse.general\n"));
+        // Whether Claude Code is ready is checked afresh, never read from the file.
+        let mut expected = settings.catch_up.clone();
+        expected.assistant_ready = false;
+        assert_eq!(parse_settings(&serialized).catch_up, expected);
+        // The settings file never carries a key: a key line is dropped.
+        let tampered = format!("{serialized}catch_up.api_key=sk-fictional-0000\n");
+        assert!(!serialize_settings(&parse_settings(&tampered)).contains("fictional"));
+    }
 
     #[test]
     fn text_sizes_round_trip_and_invalid_values_use_default() {

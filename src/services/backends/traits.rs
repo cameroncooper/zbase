@@ -52,6 +52,14 @@ impl From<std::io::Error> for BackendError {
 
 #[derive(Clone, Debug)]
 pub enum RoutedBackendCommand {
+    LoadCatchUpSpan {
+        account_id: AccountId,
+        conversation: ProviderConversationRef,
+        request: u64,
+        after: Option<crate::domain::ids::MessageId>,
+        since_ms: Option<i64>,
+        limit: usize,
+    },
     Bots {
         account_id: AccountId,
         conversation: ProviderConversationRef,

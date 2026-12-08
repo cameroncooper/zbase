@@ -1,0 +1,32 @@
+//! "Catch me up": a short summary of the messages a person missed in a
+//! conversation, written by the person's own Claude Code installed on their
+//! computer. Off until turned on in Settings; nothing is run while it is off.
+//!
+//! Zbase never handles a credential: the person signs Claude Code in
+//! themselves, and Zbase only asks it whether it is signed in. It runs Claude
+//! Code as a locked-down subprocess that can read the messages it is given and
+//! write the summary, and nothing else.
+//!
+//! The pieces: the saved preferences (`settings`), the process runner and its
+//! fake (`runner`), finding Claude Code, checking it and running it
+//! (`claude_code`), the swappable summarizer (`summarizer`), `service`, the one
+//! place that names which assistant is in use, the per-conversation state
+//! machine (`controller`) and the text-only rows a summary is drawn as
+//! (`render`).
+
+pub mod claude_code;
+pub mod controller;
+#[cfg(any(test, feature = "demo-fixtures"))]
+pub mod fixture;
+pub mod render;
+pub mod runner;
+pub mod service;
+pub mod settings;
+pub mod summarizer;
+
+// What must be refused and must never happen, written before any of the
+// feature's code existed; later work may add tests here but not weaken these.
+#[cfg(test)]
+mod refusal_tests;
+#[cfg(test)]
+mod refusal_tests_m5;

@@ -47,6 +47,8 @@ pub struct OverlayModel {
     pub new_chat_open: bool,
     pub quick_switcher_open: bool,
     pub command_palette_open: bool,
+    /// The palette lists "Catch me up" (set when it opens, from the setting).
+    pub command_palette_catch_up: bool,
     pub emoji_picker_open: bool,
     pub reaction_target_message_id: Option<MessageId>,
     pub fullscreen_image: Option<FullscreenImageOverlay>,

@@ -70,6 +70,11 @@ pub enum DemoScene {
     ThreadEmpty,
     Profile,
     Preferences,
+    PreferencesCatchUp,
+    /// Settings with Catch me up on and Claude Code not installed.
+    PreferencesCatchUpNotInstalled,
+    /// Settings with Catch me up on and Claude Code installed, not signed in.
+    PreferencesCatchUpNotSignedIn,
     QuickSwitcher,
     QuickSwitcherSearch,
     Search,
@@ -95,10 +100,26 @@ pub enum DemoScene {
     ComposerAutocomplete,
     ReactionTooltip,
     ReactionTooltipLong,
+    /// Catch me up: a ready summary of #general's three missed messages.
+    CatchUp,
+    /// Catch me up: the confirm step before anything is sent.
+    CatchUpConfirm,
+    /// Catch me up: the messages are being gathered.
+    CatchUpGathering,
+    /// Catch me up: the summary is being written.
+    CatchUpLoading,
+    /// Catch me up: the service could not be reached.
+    CatchUpFailed,
+    /// Catch me up: Claude Code turns out to be signed out.
+    CatchUpNotSignedIn,
+    /// Catch me up in the Alice DM after reading: the spans are offered.
+    CatchUpCaughtUp,
+    /// Catch me up on fictional Spanish lines in #design.
+    CatchUpSpanish,
 }
 
 impl DemoScene {
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 61] = [
         Self::Chat,
         Self::ChatGrouped,
         Self::TeamDetails,
@@ -130,6 +151,9 @@ impl DemoScene {
         Self::ThreadEmpty,
         Self::Profile,
         Self::Preferences,
+        Self::PreferencesCatchUp,
+        Self::PreferencesCatchUpNotInstalled,
+        Self::PreferencesCatchUpNotSignedIn,
         Self::QuickSwitcher,
         Self::QuickSwitcherSearch,
         Self::Search,
@@ -149,6 +173,14 @@ impl DemoScene {
         Self::ComposerAutocomplete,
         Self::ReactionTooltip,
         Self::ReactionTooltipLong,
+        Self::CatchUp,
+        Self::CatchUpConfirm,
+        Self::CatchUpGathering,
+        Self::CatchUpLoading,
+        Self::CatchUpFailed,
+        Self::CatchUpNotSignedIn,
+        Self::CatchUpCaughtUp,
+        Self::CatchUpSpanish,
     ];
 
     pub fn slug(self) -> &'static str {
@@ -184,6 +216,9 @@ impl DemoScene {
             Self::ThreadEmpty => "thread-empty",
             Self::Profile => "profile",
             Self::Preferences => "preferences",
+            Self::PreferencesCatchUp => "preferences-catch-up",
+            Self::PreferencesCatchUpNotInstalled => "preferences-catch-up-not-installed",
+            Self::PreferencesCatchUpNotSignedIn => "preferences-catch-up-not-signed-in",
             Self::QuickSwitcher => "quick-switcher",
             Self::QuickSwitcherSearch => "quick-switcher-search",
             Self::Search => "search",
@@ -203,6 +238,14 @@ impl DemoScene {
             Self::ComposerAutocomplete => "composer-autocomplete",
             Self::ReactionTooltip => "reaction-tooltip",
             Self::ReactionTooltipLong => "reaction-tooltip-long",
+            Self::CatchUp => "catch-up",
+            Self::CatchUpConfirm => "catch-up-confirm",
+            Self::CatchUpGathering => "catch-up-gathering",
+            Self::CatchUpLoading => "catch-up-loading",
+            Self::CatchUpFailed => "catch-up-failed",
+            Self::CatchUpNotSignedIn => "catch-up-not-signed-in",
+            Self::CatchUpCaughtUp => "catch-up-caught-up",
+            Self::CatchUpSpanish => "catch-up-spanish",
         }
     }
 

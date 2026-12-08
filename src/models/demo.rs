@@ -1006,6 +1006,52 @@ fn design_messages() -> Vec<MessageRecord> {
     .collect()
 }
 
+/// The catch-up point the Spanish scene uses: every Spanish line is after it.
+pub(crate) const DEMO_SPANISH_POINT: &str = "3100";
+
+/// Fictional Spanish lines for the `catch-up-spanish` scene. Read only
+/// by the demo's catch-up span in that scene, never shown in the timeline.
+pub(crate) fn demo_spanish_catch_up_messages() -> Vec<MessageRecord> {
+    use Part::*;
+    vec![
+        DemoMessage::new(
+            3101,
+            "alicej",
+            (0, 9, 5),
+            vec![Text(
+                "¿Podemos revisar los textos del nuevo onboarding antes del jueves?",
+            )],
+        ),
+        DemoMessage::new(
+            3102,
+            "marco",
+            (0, 9, 12),
+            vec![Text(
+                "La reunión de diseño pasa a las 4pm, que me avisaron de la sala.",
+            )],
+        ),
+        DemoMessage::new(
+            3103,
+            "lena_f",
+            (0, 9, 20),
+            vec![Text(
+                "Falta decidir el color del botón principal para la versión 2.4.",
+            )],
+        ),
+        DemoMessage::new(
+            3104,
+            "priya",
+            (0, 9, 31),
+            vec![Text(
+                "Yo prefiero el azul de la marca, pero lo vemos en la reunión.",
+            )],
+        ),
+    ]
+    .into_iter()
+    .map(|message| message.record(DEMO_DESIGN_ID))
+    .collect()
+}
+
 fn dm_messages() -> Vec<MessageRecord> {
     use Part::*;
     vec![
@@ -1371,6 +1417,7 @@ impl AppModels {
                 new_chat_open: false,
                 quick_switcher_open: false,
                 command_palette_open: false,
+                command_palette_catch_up: false,
                 emoji_picker_open: false,
                 reaction_target_message_id: None,
                 fullscreen_image: None,

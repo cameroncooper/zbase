@@ -9,6 +9,8 @@ pub enum RightPaneMode {
     TeamDetails,
     Members,
     Bots,
+    /// The Catch me up summary panel.
+    CatchUp,
     Files,
     Search,
     Profile(UserId),

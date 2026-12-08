@@ -29,6 +29,7 @@ pub enum Density {
 
 use std::collections::{HashMap, HashSet};
 
+use crate::catch_up::settings::CatchUpSettings;
 use crate::domain::{channel_details::ConversationNotificationSettings, user::NameStyle};
 
 #[derive(Clone, Debug)]
@@ -59,6 +60,8 @@ pub struct SettingsModel {
     pub quick_switcher_affinity: HashMap<String, (f32, i64)>,
     /// Notification choices for individual conversations, keyed by conversation id.
     pub conversation_notifications: HashMap<String, ConversationNotificationSettings>,
+    /// Catch me up: off by default; the key itself is never in the settings.
+    pub catch_up: CatchUpSettings,
 }
 
 impl Default for SettingsModel {
@@ -82,6 +85,7 @@ impl Default for SettingsModel {
             dismissed_pinned_items: HashMap::new(),
             quick_switcher_affinity: HashMap::new(),
             conversation_notifications: HashMap::new(),
+            catch_up: CatchUpSettings::default(),
         }
     }
 }

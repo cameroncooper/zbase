@@ -15,6 +15,7 @@ actions!(
         ToggleThreadPane,
         ToggleMembersPane,
         ToggleDetailsPane,
+        CatchMeUp,
         OpenFilesPane,
         OpenSearchPane,
         OpenSearch,

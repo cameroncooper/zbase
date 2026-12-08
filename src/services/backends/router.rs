@@ -177,6 +177,31 @@ impl BackendRouter {
                     conversation: binding.provider_conversation_ref,
                 })
             }
+            BackendCommand::LoadCatchUpSpan {
+                conversation_id,
+                request,
+                after,
+                since_ms,
+                limit,
+            } => {
+                let binding = self
+                    .conversation_bindings
+                    .get(&conversation_id)
+                    .cloned()
+                    .ok_or_else(|| {
+                        BackendError::MissingConversationBinding(conversation_id.0.clone())
+                    })?;
+                self.backend_for_binding(&binding.backend_id)?.execute(
+                    RoutedBackendCommand::LoadCatchUpSpan {
+                        account_id: binding.account_id,
+                        conversation: binding.provider_conversation_ref,
+                        request,
+                        after,
+                        since_ms,
+                        limit,
+                    },
+                )
+            }
             BackendCommand::Bots {
                 conversation_id,
                 request,

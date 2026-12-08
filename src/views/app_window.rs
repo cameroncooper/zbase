@@ -1,5 +1,6 @@
 use crate::views::typography;
 mod bots;
+mod catch_up;
 pub(crate) mod downloads;
 mod files;
 mod team_details;
@@ -402,6 +403,10 @@ pub struct AppWindow {
     last_mark_read_attempt: HashMap<String, (String, Instant)>,
     window_is_focused: bool,
     settings_window: Option<gpui_kit::AnyWindowHandle>,
+    /// The Settings window's view, to scroll it to a section while open.
+    settings_view: Option<WeakEntity<crate::views::settings_window::SettingsWindow>>,
+    /// Settings › Catch-up summaries: the key row's actions and notice.
+    catch_up: catch_up::CatchUpUi,
     hover_clear_seq: u64,
     hover_clear_pending: bool,
     quick_switcher_query_seq: u64,
@@ -1107,6 +1112,8 @@ impl AppWindow {
             last_mark_read_attempt: HashMap::new(),
             window_is_focused: false,
             settings_window: None,
+            settings_view: None,
+            catch_up: catch_up::CatchUpUi::new(),
             hover_clear_seq: 0,
             hover_clear_pending: false,
             quick_switcher_query_seq: 0,
@@ -1146,6 +1153,8 @@ impl AppWindow {
             window.activate_window();
         }
         self.window_is_focused = window.is_window_active();
+        // With Catch me up on, look for Claude Code now, off this thread.
+        self.catch_up_detect();
         if !self.bench_skip_backend {
             self.dispatch_ui_action(UiAction::StartApp);
             self.dispatch_ui_action(UiAction::Navigate(self.models.navigation.current.clone()));
@@ -1170,6 +1179,7 @@ impl AppWindow {
                 this.notification_level_selected(true, event, cx);
             }),
             cx.on_app_quit(|this, cx| { this.save_update_session_on_quit(cx); std::future::ready(()) }),
+            cx.on_app_quit(|this, _| { this.catch_up_stop_for_quit(); std::future::ready(()) }),
             cx.observe_window_bounds(window, |_, _, cx| cx.notify()),
             cx.on_app_quit(|this, _| {
                 let flush = this.window_preferences_writer.flush();
@@ -1178,9 +1188,23 @@ impl AppWindow {
             cx.observe_window_activation(window, |this, window, cx| {
                 this.window_is_focused = window.is_window_active();
                 if this.window_is_focused {
+                    // Back with a conversation open is an arrival, whatever the
+                    // scroll position; noted before any mark-read moves the marker.
+                    // Only with the conversation on screen, not behind
+                    // Activity or Search.
+                    let open = this.models.timeline.conversation_id.clone();
+                    if !open.0.is_empty()
+                        && this.models.navigation.current.conversation_key().is_some()
+                    {
+                        this.dispatch_ui_action(UiAction::CatchUpArrival {
+                            conversation_id: open,
+                        });
+                    }
                     this.request_mark_conversation_read_if_needed();
                     // The user may be back from System Settings.
                     notifications_service::refresh_permission();
+                    // Or back from signing in to Claude Code.
+                    this.catch_up_detect_on_activation();
                 }
                 // Selection and focus rings change with key status.
                 this.refresh(cx);
@@ -1471,6 +1495,10 @@ impl AppWindow {
             self.start_backend_poll_loop(cx);
         } else {
             tracing::warn!("bench.backend.skip enabled");
+            // Without the backend tick, Catch me up's answers and key checks
+            // still need picking up in the demo.
+            #[cfg(feature = "demo-fixtures")]
+            self.start_demo_catch_up_loop(cx);
         }
         #[cfg(any(test, feature = "demo-fixtures"))]
         if self.bench_skip_backend
@@ -1600,6 +1628,11 @@ impl AppWindow {
             };
             events.push(event);
         }
+        // Catch me up's span answers go to its panel, never to the store.
+        let before_catch_up = events.len();
+        let events = self.take_catch_up_events(events);
+        let mut needs_catch_up_refresh = events.len() != before_catch_up;
+        needs_catch_up_refresh |= self.drain_catch_up();
         let mut needs_refresh = self.drain_video_decode_results();
         needs_refresh |= self.drain_og_fetch_results();
         if self.giphy.drain() {
@@ -1608,6 +1641,8 @@ impl AppWindow {
         }
         needs_refresh |= self.drain_github_pr_results();
         needs_refresh |= self.poll_github_prs();
+        needs_refresh |= self.drain_catch_up_detection(cx);
+        needs_refresh |= needs_catch_up_refresh;
         let quick_switcher_typing = self.models.overlay.quick_switcher_open
             && !self.models.quick_switcher.query.trim().is_empty()
             && self.text_input_activity_recent();
@@ -3344,8 +3379,11 @@ impl AppWindow {
                 | DemoScene::FilesMedia
                 | DemoScene::FilesDocuments
                 | DemoScene::FilesEmpty
+                | DemoScene::CatchUpCaughtUp
         ) {
             demo::DEMO_DM_ID
+        } else if scene == DemoScene::CatchUpSpanish {
+            demo::DEMO_DESIGN_ID
         } else {
             demo::DEMO_GENERAL_ID
         };
@@ -3364,6 +3402,14 @@ impl AppWindow {
             window.activate_window();
         }
         match scene {
+            DemoScene::CatchUp
+            | DemoScene::CatchUpConfirm
+            | DemoScene::CatchUpGathering
+            | DemoScene::CatchUpLoading
+            | DemoScene::CatchUpFailed
+            | DemoScene::CatchUpNotSignedIn
+            | DemoScene::CatchUpCaughtUp
+            | DemoScene::CatchUpSpanish => self.show_demo_catch_up(scene, cx),
             DemoScene::FilesMedia | DemoScene::FilesDocuments | DemoScene::FilesEmpty => {
                 self.open_files_pane(cx);
                 if scene == DemoScene::FilesDocuments {
@@ -3570,6 +3616,25 @@ impl AppWindow {
             }
             DemoScene::Preferences => {
                 self.open_preferences_action(&commands::OpenPreferences, window, cx);
+            }
+            DemoScene::PreferencesCatchUp
+            | DemoScene::PreferencesCatchUpNotInstalled
+            | DemoScene::PreferencesCatchUpNotSignedIn => {
+                // Catch me up on, with Claude Code in the state the scene is
+                // about; nothing is looked for or run.
+                use crate::catch_up::service::AssistantStatus;
+                let status = match scene {
+                    DemoScene::PreferencesCatchUpNotInstalled => AssistantStatus::NotInstalled,
+                    DemoScene::PreferencesCatchUpNotSignedIn => AssistantStatus::NotSignedIn,
+                    _ => AssistantStatus::Ready,
+                };
+                self.models.settings.catch_up.set_enabled(true);
+                self.pin_demo_assistant(status);
+                self.open_settings_window_at(
+                    Some(crate::views::preferences::SettingsSection::CatchUp),
+                    window,
+                    cx,
+                );
             }
             DemoScene::QuickSwitcher => {
                 self.toggle_quick_switcher_action(&commands::ToggleQuickSwitcher, window, cx);
@@ -5624,6 +5689,7 @@ impl AppWindow {
             self.dispatch_ui_action(UiAction::MarkConversationRead {
                 conversation_id,
                 message_id: None,
+                arrival: true,
             });
         }
         self.reset_timeline_scroll_state();
@@ -6221,6 +6287,10 @@ impl AppWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if pane == RightPaneMode::CatchUp {
+            self.catch_me_up(cx);
+            return;
+        }
         self.toggle_simple_pane(pane, cx);
     }
 
@@ -6563,7 +6633,11 @@ impl AppWindow {
         true
     }
 
+    /// Marks the open conversation read when it should be: for messages
+    /// arriving while the person watches, so never an arrival (the catch-up
+    /// point is set on navigation and on focus, before this runs).
     fn request_mark_conversation_read_if_needed(&mut self) -> bool {
+        let arrival = false;
         if !self.window_is_focused {
             return false;
         }
@@ -6624,6 +6698,7 @@ impl AppWindow {
         self.dispatch_ui_action(UiAction::MarkConversationRead {
             conversation_id: conversation_id.clone(),
             message_id: None,
+            arrival,
         });
         self.last_mark_read_attempt.insert(
             conversation_id.0.clone(),
@@ -6647,6 +6722,7 @@ impl AppWindow {
             self.dispatch_ui_action(UiAction::MarkConversationRead {
                 conversation_id,
                 message_id: None,
+                arrival: false,
             });
         }
         if count > 0 {
@@ -7352,6 +7428,25 @@ impl AppWindow {
             self.persist_settings();
             self.refresh(cx);
         }
+    }
+
+    /// Settings › Summarize what I missed. Turning it off forgets every
+    /// "Don't ask again" and ends a summary in progress; turning it on looks
+    /// for Claude Code.
+    pub(crate) fn set_catch_up_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.models.settings.catch_up.enabled == enabled {
+            return;
+        }
+        self.models.settings.catch_up.set_enabled(enabled);
+        if !enabled {
+            self.models.settings.catch_up.set_assistant_ready(false);
+        }
+        self.catch_up_settings_changed(cx);
+        if enabled {
+            self.catch_up_detect();
+        }
+        self.persist_settings();
+        self.refresh(cx);
     }
 
     pub(crate) fn set_name_style(
@@ -9754,6 +9849,9 @@ impl AppWindow {
             "thread" => self.toggle_pane(RightPaneMode::Thread, window, cx),
             "call" => self.start_or_open_call(window, cx),
             "mark-all-read" => self.mark_all_conversations_read(window, cx),
+            // Checks the setting again: the palette may have been open when
+            // the feature was turned off.
+            "catch-up" => self.catch_me_up(cx),
             _ => self.refresh(cx),
         }
     }
@@ -9998,7 +10096,20 @@ impl AppWindow {
 
     /// Brings the Settings window forward, opening it over this window if needed.
     pub(crate) fn open_settings_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_settings_window_at(None, window, cx);
+    }
+
+    /// As `open_settings_window`, with `section` scrolled to the top.
+    pub(crate) fn open_settings_window_at(
+        &mut self,
+        section: Option<crate::views::preferences::SettingsSection>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.models.dismiss_overlays();
+        // Settings shows whether Claude Code is found and signed in; look
+        // again when it opens, and only while the feature is on.
+        self.catch_up_detect();
         if let Some(handle) = self.settings_window
             && handle
                 .update(cx, |_, settings_window, _| {
@@ -10006,6 +10117,11 @@ impl AppWindow {
                 })
                 .is_ok()
         {
+            if let Some(section) = section
+                && let Some(view) = self.settings_view.as_ref()
+            {
+                let _ = view.update(cx, |view, cx| view.show_section(section, cx));
+            }
             return;
         }
         let app = cx.entity().downgrade();
@@ -10018,9 +10134,14 @@ impl AppWindow {
                 app.clone(),
                 main_window,
                 main_bounds,
+                section,
                 cx,
             );
-            let _ = app.update(cx, |this, _| this.settings_window = handle);
+            let _ = app.update(cx, |this, _| {
+                let (window, view) = handle.unzip();
+                this.settings_window = window;
+                this.settings_view = view;
+            });
         });
     }
 
@@ -10035,6 +10156,8 @@ impl AppWindow {
             sidebar_mode: self.models.sidebar.mode,
             updates: self.update_ui.snapshot.clone(),
             notification_permission: self.notification_permission,
+            catch_up_assistant: self.catch_up.assistant,
+            catch_up_checking: self.catch_up_detecting(),
             account: app.current_user_id.as_ref().map(|user_id| {
                 crate::views::preferences::AccountSummary {
                     display_name: if app.current_user_display_name.trim().is_empty() {
@@ -10066,6 +10189,15 @@ impl AppWindow {
         cx: &mut Context<Self>,
     ) {
         self.toggle_pane(RightPaneMode::Members, window, cx);
+    }
+
+    fn catch_me_up_action(
+        &mut self,
+        _: &commands::CatchMeUp,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.catch_me_up(cx);
     }
 
     fn toggle_details_pane_action(
@@ -10517,6 +10649,7 @@ impl AppWindow {
                     | RightPaneMode::Details
                     | RightPaneMode::TeamDetails
                     | RightPaneMode::Bots
+                    | RightPaneMode::CatchUp
             );
         if !had_overlay && is_editing {
             self.cancel_edit(cx);
@@ -10647,8 +10780,11 @@ impl Render for AppWindow {
 
                 let t_right = Instant::now();
                 let right_pane = shell_layout.show_right_pane.then(|| {
-                    let bot_panel = (self.models.navigation.right_pane == RightPaneMode::Bots)
-                        .then(|| self.render_bots_panel(cx));
+                    let bot_panel = match self.models.navigation.right_pane {
+                        RightPaneMode::Bots => Some(self.render_bots_panel(cx)),
+                        RightPaneMode::CatchUp => Some(self.render_catch_up_panel(cx)),
+                        _ => None,
+                    };
                     let (navigation, thread, conversation, profile) = match &self.closing_pane {
                         Some(pane) if closing => (
                             &pane.navigation,
@@ -10760,6 +10896,7 @@ impl Render for AppWindow {
                     .on_action(cx.listener(Self::toggle_sidebar_unread_only_action))
                     .on_action(cx.listener(Self::toggle_thread_pane_action))
                     .on_action(cx.listener(Self::toggle_members_pane_action))
+                    .on_action(cx.listener(Self::catch_me_up_action))
                     .on_action(cx.listener(Self::toggle_details_pane_action))
                     .on_action(cx.listener(Self::open_files_pane_action))
                     .on_action(cx.listener(Self::open_search_pane_action))
@@ -13241,6 +13378,7 @@ mod tests {
             new_chat_open: false,
             quick_switcher_open: false,
             command_palette_open: false,
+            command_palette_catch_up: false,
             emoji_picker_open: false,
             reaction_target_message_id: None,
             fullscreen_image: None,

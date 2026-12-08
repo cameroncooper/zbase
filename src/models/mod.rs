@@ -1761,6 +1761,8 @@ impl AppModels {
         let next = !self.overlay.command_palette_open;
         self.dismiss_overlays();
         self.overlay.command_palette_open = next;
+        self.overlay.command_palette_catch_up =
+            crate::catch_up::settings::catch_up_commands_available(&self.settings.catch_up);
     }
 
     pub fn toggle_emoji_picker(&mut self) {
@@ -2850,6 +2852,26 @@ mod tests {
             last_activity_ms: 0,
             last_message: None,
         }
+    }
+
+    /// S1 / E6: the palette lists "Catch me up" only while the feature is on.
+    #[test]
+    fn command_palette_lists_catch_up_only_while_on() {
+        let mut models = AppModels::empty_with_settings(SettingsModel::default());
+        models.toggle_command_palette();
+        assert!(models.overlay.command_palette_open);
+        assert!(!models.overlay.command_palette_catch_up);
+        models.toggle_command_palette();
+        models.settings.catch_up.set_enabled(true);
+        models.toggle_command_palette();
+        assert!(
+            !models.overlay.command_palette_catch_up,
+            "on, but Claude Code not found signed in"
+        );
+        models.toggle_command_palette();
+        models.settings.catch_up.set_assistant_ready(true);
+        models.toggle_command_palette();
+        assert!(models.overlay.command_palette_catch_up);
     }
 
     #[test]

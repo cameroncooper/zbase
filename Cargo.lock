@@ -9677,6 +9677,7 @@ dependencies = [
  "ffmpeg-next",
  "gpui-kit",
  "image",
+ "libc",
  "objc",
  "raw-window-handle",
  "reqwest",
