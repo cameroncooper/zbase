@@ -2067,7 +2067,8 @@ fn fix3c_send_on_a_confirm_shown_without_presence_sends_once_presence_is_noted()
 /// checks the source order in the one function that sets a scene up).
 #[test]
 fn fix3c_the_demo_scene_reports_the_panel_showing_before_it_clicks() {
-    let source = include_str!("../views/app_window/catch_up.rs");
+    // A Windows checkout may carry CRLF line endings.
+    let source = include_str!("../views/app_window/catch_up.rs").replace("\r\n", "\n");
     let start = source
         .find("pub(super) fn show_demo_catch_up(")
         .expect("the scene function");
