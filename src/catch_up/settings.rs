@@ -27,11 +27,14 @@ pub struct CatchUpSettings {
 
 impl CatchUpSettings {
     /// Turns the feature on or off. Turning it off forgets every
-    /// "Don't ask again", so the next use asks first.
+    /// "Don't ask again", so the next use asks first, and turns both question
+    /// switches off too (they come back only by being turned on again).
     pub fn set_enabled(&mut self, enabled: bool) {
         self.enabled = enabled;
         if !enabled {
             self.dont_ask.clear();
+            self.questions = false;
+            self.web_search = false;
         }
     }
 

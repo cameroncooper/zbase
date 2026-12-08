@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use super::question::{
     Answer, QuestionAsker, QuestionError, QuestionRequest, ReadingLink, SearchedFor, query_leaks,
+    web_address,
 };
 use super::runner::{
     ProcessRunner, RunError, RunFolder, RunOutput, RunRequest, acquire_run_folder, empty_run_folder,
@@ -47,6 +48,8 @@ pub const MAX_ANSWER_CHARS: usize = 1200;
 /// first results show when the answer cites none.
 const MAX_LINKS: usize = 5;
 const UNCITED_LINKS: usize = 3;
+/// The most search results kept from one run's events.
+const MAX_RESULTS_READ: usize = 200;
 /// The longest summary that is shown, in characters; longer is a failure.
 const MAX_SUMMARY_CHARS: usize = 2000;
 /// Held back from a summary run's limit, inside the same total: the runner's
@@ -956,13 +959,28 @@ impl<'a> EventReader<'a> {
 
     fn event(&mut self, event: &Value) -> bool {
         match event["type"].as_str() {
+            Some("system") => {
+                if event["subtype"].as_str() == Some("init") {
+                    return self.opening(event);
+                }
+                true
+            }
             Some("assistant") => {
                 let Some(blocks) = event["message"]["content"].as_array() else {
                     return true;
                 };
                 for block in blocks {
-                    if block["type"].as_str() == Some("tool_use") && !self.tool_use(block) {
-                        return false;
+                    // Only text, thinking and the one search tool's use may
+                    // appear; any other kind of block (a server tool, an MCP
+                    // tool, an image, anything new) refuses the answer.
+                    match block["type"].as_str() {
+                        Some("text" | "thinking") => {}
+                        Some("tool_use") => {
+                            if !self.tool_use(block) {
+                                return false;
+                            }
+                        }
+                        _ => return self.refuse(QuestionError::ForbiddenTool),
                     }
                 }
                 true
@@ -971,10 +989,17 @@ impl<'a> EventReader<'a> {
                 let Some(blocks) = event["message"]["content"].as_array() else {
                     return true;
                 };
-                for block in blocks {
-                    if block["type"].as_str() == Some("tool_result") {
-                        self.tool_result(block);
-                    }
+                // The event's own structured result belongs to a search only
+                // when one of its blocks answers a search made in this run;
+                // it is read once.
+                let answers_a_search = blocks.iter().any(|block| {
+                    block["type"].as_str() == Some("tool_result")
+                        && block["tool_use_id"]
+                            .as_str()
+                            .is_some_and(|id| self.search_ids.iter().any(|seen| seen == id))
+                });
+                if answers_a_search {
+                    self.read_structured_results(&event["tool_use_result"]);
                 }
                 true
             }
@@ -986,16 +1011,39 @@ impl<'a> EventReader<'a> {
         }
     }
 
+    /// The run's opening event: with search on it offers exactly the search
+    /// tool, with search off nothing, and it lists no MCP server, plug-in,
+    /// agent or skill. Anything else refuses the run.
+    fn opening(&mut self, event: &Value) -> bool {
+        let offered_ok = match event["tools"].as_array() {
+            Some(tools) if self.search => {
+                tools.len() == 1 && tools[0].as_str() == Some("WebSearch")
+            }
+            Some(tools) => tools.is_empty(),
+            None => false,
+        };
+        let empty_when_present = ["mcp_servers", "plugins", "agents", "skills"]
+            .iter()
+            .all(|key| match event.get(*key) {
+                None => true,
+                Some(Value::Array(list)) => list.is_empty(),
+                Some(_) => false,
+            });
+        if offered_ok && empty_when_present {
+            true
+        } else {
+            self.refuse(QuestionError::ForbiddenTool)
+        }
+    }
+
     fn tool_use(&mut self, block: &Value) -> bool {
         // Only the one search tool, and only when search is on.
         if !self.search || block["name"].as_str() != Some("WebSearch") {
             return self.refuse(QuestionError::ForbiddenTool);
         }
         let input = &block["input"];
-        if input["mode"]
-            .as_str()
-            .is_some_and(|mode| mode.eq_ignore_ascii_case("extended"))
-        {
+        // Standard search only: the mode is absent or exactly "standard".
+        if !matches!(&input["mode"], Value::Null) && input["mode"].as_str() != Some("standard") {
             return self.refuse(QuestionError::ExtendedSearch);
         }
         if self.queries.len() >= MAX_SEARCHES {
@@ -1013,32 +1061,27 @@ impl<'a> EventReader<'a> {
         true
     }
 
-    /// The `Links: [{"title", "url"}, ...]` list of a search's own result.
-    fn tool_result(&mut self, block: &Value) {
-        let id = block["tool_use_id"].as_str().unwrap_or_default();
-        if !self.search_ids.iter().any(|seen| seen == id) {
-            return;
-        }
-        let text = match &block["content"] {
-            Value::String(text) => text.clone(),
-            Value::Array(parts) => parts
-                .iter()
-                .filter_map(|part| part["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("\n"),
-            _ => return,
-        };
-        let Some(at) = text.find("Links: [") else {
+    /// The links of a search's own structured result: its `results` list holds
+    /// entries whose `content` is a list of `{title, url}`; the other entries
+    /// are prose and are skipped. Every list of every search is read, in
+    /// order. Nothing is ever read from any text (a query, a result's text,
+    /// an answer), which Claude or a web page could shape.
+    fn read_structured_results(&mut self, structured: &Value) {
+        let Some(entries) = structured["results"].as_array() else {
             return;
         };
-        let list = &text[at + "Links: ".len()..];
-        let mut values = serde_json::Deserializer::from_str(list).into_iter::<Value>();
-        let Some(Ok(Value::Array(items))) = values.next() else {
-            return;
-        };
-        for item in items {
-            if let (Some(title), Some(url)) = (item["title"].as_str(), item["url"].as_str()) {
-                self.results.push((title.to_string(), url.to_string()));
+        for entry in entries {
+            let Some(content) = entry["content"].as_array() else {
+                continue;
+            };
+            for item in content {
+                if self.results.len() >= MAX_RESULTS_READ {
+                    return;
+                }
+                if let Some(url) = item["url"].as_str() {
+                    let title = item["title"].as_str().unwrap_or_default();
+                    self.results.push((title.to_string(), url.to_string()));
+                }
             }
         }
     }
@@ -1137,7 +1180,7 @@ fn cut_answer(text: &str) -> String {
 /// cited ones (at most five), or the first three results when none is cited.
 fn reading_links(results: &[(String, String)], cites: &[u64]) -> Vec<ReadingLink> {
     let link = |(title, url): &(String, String)| {
-        let domain = host_of(url)?;
+        let domain = web_address(url)?;
         let title = if title.trim().is_empty() {
             domain.clone()
         } else {
@@ -1176,25 +1219,6 @@ fn reading_links(results: &[(String, String)], cites: &[u64]) -> Vec<ReadingLink
         }
     }
     first
-}
-
-/// The real host of an http or https address (never its user-info part, its
-/// port or its path); none for any other kind of address.
-fn host_of(url: &str) -> Option<String> {
-    let rest = ["https://", "http://"].iter().find_map(|scheme| {
-        let head = url.get(..scheme.len())?;
-        head.eq_ignore_ascii_case(scheme)
-            .then(|| &url[scheme.len()..])
-    })?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    let host_port = authority.rsplit('@').next().unwrap_or_default();
-    let host = if let Some(inner) = host_port.strip_prefix('[') {
-        inner.split(']').next().unwrap_or_default()
-    } else {
-        host_port.split(':').next().unwrap_or_default()
-    };
-    let host = host.trim().to_lowercase();
-    (!host.is_empty() && !host.chars().any(char::is_whitespace)).then_some(host)
 }
 
 /// Runs the person's Claude Code, locked down, to write the summary.

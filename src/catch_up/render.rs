@@ -22,7 +22,7 @@ use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
 
 use crate::domain::message::MessageFragment;
 
-use super::question::{Answer, ReadingLink};
+use super::question::{Answer, ReadingLink, web_address};
 use super::summarizer::Summary;
 
 /// Shown under an answer made with search on when no search was made.
@@ -35,7 +35,7 @@ const SUGGESTION_MARK: &str = "Q:";
 /// The most suggested questions shown.
 const MAX_SUGGESTIONS: usize = 3;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SummaryView {
     /// "Summary by Claude Code. It may be wrong."
     pub label: String,
@@ -47,6 +47,17 @@ pub struct SummaryView {
     /// Zbase's own words, set exactly when no letter or number is left of
     /// Claude's answer. Then `label` is Zbase's own, never the summary label.
     pub empty_state: Option<String>,
+}
+
+impl std::fmt::Debug for SummaryView {
+    /// Counts only, never Claude's words.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SummaryView")
+            .field("rows", &self.rows.len())
+            .field("has_tldr", &self.tldr.is_some())
+            .field("empty_state", &self.empty_state.is_some())
+            .finish()
+    }
 }
 
 pub fn summary_label(service_name: &str) -> String {
@@ -81,28 +92,54 @@ pub fn render_summary(summary: &Summary) -> SummaryView {
     render_summary_for(summary, false)
 }
 
-/// The summary as drawn, knowing whether suggested questions were requested
-/// for it (the questions switch was on when it was made).
-pub fn render_summary_with(summary: &Summary, _suggestions_requested: bool) -> SummaryView {
-    render_summary_for(summary, false)
+/// Whether the question box is drawn under this summary: under any completed
+/// summary, one in its empty state included (a question can still be asked
+/// about the messages).
+pub fn summary_shows_questions(_view: &SummaryView) -> bool {
+    true
 }
 
-/// Whether the question box is drawn under this summary.
-pub fn summary_shows_questions(view: &SummaryView) -> bool {
-    view.empty_state.is_none()
-}
-
-/// The one place the answer is shaped for the panel and for Copy.
+/// The one place the answer is shaped for the panel and for Copy, when
+/// suggested questions were requested for it (the questions switch was on
+/// when it was made): the "Q:" lines after the last bullet are suggestions,
+/// never summary rows.
 ///
 /// `_addressed_to_you` does not change the result: the fact travels to Claude,
 /// and Zbase does not judge Claude's wording with it.
 pub fn render_summary_for(summary: &Summary, _addressed_to_you: bool) -> SummaryView {
+    render_summary_with(summary, true)
+}
+
+/// The lines of an answer's text (already shaped by the allowed characters),
+/// and where the suggested questions start: the run of "Q:" lines after the
+/// last line that is not one. A "Q:" line with anything after it is not a
+/// suggestion.
+fn split_suggestions(text: &str) -> (Vec<&str>, usize) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let cut = lines
+        .iter()
+        .rposition(|line| {
+            let line = line.trim_start();
+            !line.is_empty() && !line.starts_with(SUGGESTION_MARK)
+        })
+        .map_or(0, |last| last + 1);
+    (lines, cut)
+}
+
+/// The summary as drawn. With `suggestions_requested`, the "Q:" lines after
+/// the last bullet are left out of the rows (they are suggested questions);
+/// without it, every line is an ordinary row under the same rules.
+pub fn render_summary_with(summary: &Summary, suggestions_requested: bool) -> SummaryView {
     let text = allowed_characters(&summary.text);
-    // "Q:" lines are suggested questions, never summary rows.
-    let mut rows: Vec<String> = text
-        .split('\n')
-        .filter(|line| !line.trim_start().starts_with(SUGGESTION_MARK))
-        .map(row_text)
+    let (lines, cut) = split_suggestions(&text);
+    let shown = if suggestions_requested {
+        &lines[..cut]
+    } else {
+        &lines[..]
+    };
+    let mut rows: Vec<String> = shown
+        .iter()
+        .map(|line| row_text(line))
         .filter(|row| !row.is_empty())
         .collect();
 
@@ -181,8 +218,10 @@ pub fn render_summary_for(summary: &Summary, _addressed_to_you: bool) -> Summary
 /// after the marker is dropped. Shaped by the same allowed characters as any
 /// answer.
 pub fn suggested_questions(summary_text: &str) -> Vec<String> {
-    allowed_characters(summary_text)
-        .split('\n')
+    let text = allowed_characters(summary_text);
+    let (lines, cut) = split_suggestions(&text);
+    lines[cut..]
+        .iter()
         .filter_map(|line| line.trim_start().strip_prefix(SUGGESTION_MARK))
         .map(|rest| rest.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|question| question.chars().any(char::is_alphanumeric))
@@ -209,7 +248,7 @@ fn cut_chars(text: &str, limit: usize) -> String {
 /// What the panel draws under a question: the answer as plain rows (shaped by
 /// the same allowed characters as a summary, no wording filter), and, with
 /// search on, what it read and what it searched for.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AnswerView {
     /// "Answer by Claude Code. It may be wrong."
     pub label: String,
@@ -217,7 +256,9 @@ pub struct AnswerView {
     /// or a mention.
     pub rows: Vec<Vec<MessageFragment>>,
     /// The links the search results returned, for "Further reading". The only
-    /// thing in an answer that opens an address, and only on a click.
+    /// thing in an answer that opens an address, and only on a click. Titles
+    /// and domains are shaped; the address is one a browser would send to an
+    /// http or https site.
     pub further_reading: Vec<ReadingLink>,
     /// Every query made, with a note when it holds words from the messages.
     pub searched_for: Vec<SearchedLine>,
@@ -225,11 +266,53 @@ pub struct AnswerView {
     pub no_search_words: Option<String>,
 }
 
+impl std::fmt::Debug for AnswerView {
+    /// Counts only, never the answer, the titles, the addresses or the
+    /// queries.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AnswerView")
+            .field("rows", &self.rows.len())
+            .field("further_reading", &self.further_reading.len())
+            .field("searched_for", &self.searched_for.len())
+            .field("no_search_words", &self.no_search_words.is_some())
+            .finish()
+    }
+}
+
 /// One query under "Searched for".
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SearchedLine {
     pub query: String,
     pub note: Option<String>,
+}
+
+impl std::fmt::Debug for SearchedLine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SearchedLine")
+            .field("query_len", &self.query.chars().count())
+            .field("note", &self.note.is_some())
+            .finish()
+    }
+}
+
+/// The longest title and the longest query shown, in characters; a longer one
+/// is cut and ends with "…".
+const TITLE_CHARS: usize = 120;
+const QUERY_CHARS: usize = 200;
+
+/// Web text (a title, a domain, a query) on one line under the same allowed
+/// characters as an answer, spaces made single, and no more than `limit`
+/// characters.
+fn shaped_line(text: &str, limit: usize) -> String {
+    let line = allowed_characters(text)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if line.chars().count() > limit {
+        cut_chars(&line, limit)
+    } else {
+        line
+    }
 }
 
 pub fn answer_label(service_name: &str) -> String {
@@ -250,7 +333,26 @@ pub fn render_answer(answer: &Answer) -> AnswerView {
         label: answer_label(&answer.service_name),
         rows,
         further_reading: if answer.search_on {
-            answer.reading.clone()
+            answer
+                .reading
+                .iter()
+                .filter_map(|link| {
+                    // The address is checked again here, and the domain shown
+                    // is its real host, whatever the link claims.
+                    let host = web_address(&link.url)?;
+                    let domain = shaped_line(&host, TITLE_CHARS);
+                    let title = shaped_line(&link.title, TITLE_CHARS);
+                    Some(ReadingLink {
+                        title: if title.is_empty() {
+                            domain.clone()
+                        } else {
+                            title
+                        },
+                        url: link.url.clone(),
+                        domain,
+                    })
+                })
+                .collect()
         } else {
             Vec::new()
         },
@@ -259,7 +361,7 @@ pub fn render_answer(answer: &Answer) -> AnswerView {
                 .queries
                 .iter()
                 .map(|searched| SearchedLine {
-                    query: searched.query.clone(),
+                    query: shaped_line(&searched.query, QUERY_CHARS),
                     note: searched.from_messages.then(|| LEAK_NOTE.to_string()),
                 })
                 .collect()
@@ -282,6 +384,11 @@ pub fn open_further_reading(view: &AnswerView, index: usize, opener: &mut dyn Li
     let Some(link) = view.further_reading.get(index) else {
         return false;
     };
+    // Checked again at the click: only an address a browser would send to an
+    // http or https site is ever opened.
+    if web_address(&link.url).is_none() {
+        return false;
+    }
     opener.open(&link.url);
     true
 }

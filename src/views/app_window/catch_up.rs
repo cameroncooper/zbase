@@ -15,10 +15,13 @@ use crate::catch_up::controller::{
 };
 use crate::catch_up::copy::{
     COPIED_SHOWN_FOR, ClipboardSink, CopyButtons, CopyTarget, is_copy_activation_key,
+    is_link_activation_key,
 };
 use crate::catch_up::picker::{self, RangeFields};
 use crate::catch_up::question::{Answer, QuestionError, QuestionRequest};
-use crate::catch_up::render::{LinkOpener, open_further_reading, render_answer, render_summary};
+use crate::catch_up::render::{
+    LinkOpener, open_further_reading, render_answer, render_summary_with, summary_shows_questions,
+};
 use crate::catch_up::service::{AssistantStatus, detect_assistant};
 use crate::catch_up::settings::catch_up_commands_available;
 use crate::catch_up::summarizer::{SummarizeError, Summarizer, Summary, SummaryRequest};
@@ -83,6 +86,9 @@ pub(super) struct CatchUpUi {
     /// The two Copy buttons' focus handles (the summary's, then the TL;DR's),
     /// made the first time the panel is drawn.
     copy_focus: Option<[FocusHandle; 2]>,
+    /// The "Further reading" links' focus handles, by answer and link, so each
+    /// link is a tab stop and opens with Enter.
+    link_focus: std::collections::HashMap<(usize, usize), FocusHandle>,
     /// The conversation open at the last tick, to notice leaving it.
     open_conversation: Option<ConversationId>,
     /// Conversations with a request still on its thread. A new request for the
@@ -148,6 +154,7 @@ impl CatchUpUi {
             copy: CopyButtons::new(),
             copy_conversation: None,
             copy_focus: None,
+            link_focus: std::collections::HashMap::new(),
             open_conversation: None,
             in_flight: HashSet::new(),
             cancel: Arc::new(AtomicBool::new(false)),
@@ -182,15 +189,20 @@ const FIELD_ORDER: [picker::Field; 4] = [
     picker::Field::EndTime,
 ];
 
-/// The window menu's choices, in order; the last opens the custom range.
-const MENU_CHOICES: [CatchUpWindow; 5] = CatchUpWindow::FIXED;
-const CUSTOM_CHOICE: usize = MENU_CHOICES.len();
+/// The window menu's fixed choices, in order; "Custom range…" follows them.
+/// "Whole conversation" is offered only while "Ask questions about messages"
+/// is on, and stays listed while it is the window being shown (so the box
+/// never names a choice that is not in its own list).
+fn menu_choices(questions_on: bool, shown: CatchUpWindow) -> Vec<CatchUpWindow> {
+    if shown.is_whole_conversation() && !questions_on {
+        return CatchUpWindow::menu_windows(true);
+    }
+    CatchUpWindow::menu_windows(questions_on)
+}
 
-fn menu_labels() -> Vec<SharedString> {
-    let mut labels: Vec<SharedString> = MENU_CHOICES
-        .iter()
-        .map(|window| window.label().into())
-        .collect();
+fn menu_labels(choices: &[CatchUpWindow]) -> Vec<SharedString> {
+    let mut labels: Vec<SharedString> =
+        choices.iter().map(|window| window.label().into()).collect();
     labels.push(
         CatchUpWindow::Custom {
             start_ms: 0,
@@ -202,10 +214,10 @@ fn menu_labels() -> Vec<SharedString> {
     labels
 }
 
-fn menu_index(window: CatchUpWindow) -> usize {
+fn menu_index(choices: &[CatchUpWindow], window: CatchUpWindow) -> usize {
     match window {
-        CatchUpWindow::Custom { .. } => CUSTOM_CHOICE,
-        fixed => MENU_CHOICES
+        CatchUpWindow::Custom { .. } => choices.len(),
+        fixed => choices
             .iter()
             .position(|choice| *choice == fixed)
             .unwrap_or(0),
@@ -259,6 +271,9 @@ impl AppWindow {
             .then(|| self.models.conversation.summary.id.clone());
         let showing = self.models.navigation.right_pane == RightPaneMode::CatchUp;
         self.catch_up.controller.note_presence(open, showing);
+        // Whatever the controller just forgot (another conversation's
+        // questions) must not keep running.
+        self.catch_up_end_stale_questions();
         // A panel that stopped showing (closed, or replaced by another side
         // panel) forgets its questions and answers and ends a question on its
         // way.
@@ -306,7 +321,12 @@ impl AppWindow {
             &conversation,
             &text,
         );
-        if matches!(step, Step::Ask { .. }) {
+        // The text leaves the box once it is on its way, or waiting for the
+        // consent that a question after a closed panel needs.
+        if matches!(step, Step::Ask { .. })
+            || self.catch_up.controller.waiting_question(&conversation)
+            || self.catch_up.controller.take_typed_clear()
+        {
             field.update(cx, |field, cx| field.set_text(String::new(), cx));
         }
         self.run_catch_up_step(conversation, step, false);
@@ -858,9 +878,18 @@ impl AppWindow {
 
     /// Every tick: finished summaries, resends whose pause is over, and
     /// leaving a conversation. Returns whether anything changed.
-    pub(super) fn drain_catch_up(&mut self) -> bool {
+    pub(super) fn drain_catch_up(&mut self, cx: &mut Context<Self>) -> bool {
         self.catch_up_note_presence();
         let mut changed = false;
+        // The typed question text goes at once when the panel closes or the
+        // conversation changes, not when the panel is next drawn.
+        if self.catch_up.controller.take_typed_clear() {
+            if let Some(field) = self.catch_up.question_field.clone() {
+                field.update(cx, |field, cx| field.set_text(String::new(), cx));
+            }
+            self.catch_up.link_focus.clear();
+            changed = true;
+        }
         let open = self.models.conversation.summary.id.clone();
         if self.catch_up.open_conversation.as_ref() != Some(&open)
             && let Some(previous) = self.catch_up.open_conversation.replace(open)
@@ -1063,7 +1092,11 @@ impl AppWindow {
         let Panel::Ready(summary) = self.catch_up.controller.panel(&conversation) else {
             return;
         };
-        let view = render_summary(&summary);
+        let requested = self
+            .catch_up
+            .controller
+            .suggestions_requested(&conversation);
+        let view = render_summary_with(&summary, requested);
         if self.catch_up.copy_conversation.as_ref() != Some(&conversation) {
             self.catch_up.copy = CopyButtons::new();
         }
@@ -1166,7 +1199,13 @@ impl AppWindow {
         if event.scope != conversation.0 || self.catch_up.controller.busy(&conversation) {
             return;
         }
-        match MENU_CHOICES.get(event.index) {
+        let shown = self
+            .catch_up
+            .controller
+            .last_window(&conversation)
+            .unwrap_or(CatchUpWindow::SinceLastRead);
+        let choices = menu_choices(self.models.settings.catch_up.questions, shown);
+        match choices.get(event.index) {
             Some(window) => self.catch_up_choose_window(*window, cx),
             None => self.catch_up_open_picker(cx),
         }
@@ -1176,7 +1215,8 @@ impl AppWindow {
     /// drawn.
     fn ensure_catch_up_controls(&mut self, cx: &mut Context<Self>) {
         if self.catch_up.menu.is_none() {
-            let menu = cx.new(|cx| StyledSelect::new("Time window", menu_labels(), cx));
+            let labels = menu_labels(&menu_choices(true, CatchUpWindow::SinceLastRead));
+            let menu = cx.new(|cx| StyledSelect::new("Time window", labels, cx));
             let subscription = cx.subscribe(&menu, |this, _, event: &SelectChanged, cx| {
                 this.catch_up_menu_chosen(event, cx);
             });
@@ -1303,7 +1343,9 @@ impl AppWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         self.ensure_catch_up_controls(cx);
-        let index = menu_index(shown);
+        let choices = menu_choices(self.models.settings.catch_up.questions, shown);
+        let labels = menu_labels(&choices);
+        let index = menu_index(&choices, shown);
         if self.catch_up.controller.busy(conversation) {
             return div()
                 .id("catch-up-window-menu-disabled")
@@ -1321,12 +1363,7 @@ impl AppWindow {
                 .opacity(0.55)
                 .text_size(typography::body())
                 .text_color(rgb(text_secondary()))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(0.))
-                        .child(menu_labels()[index].clone()),
-                )
+                .child(div().flex_1().min_w(px(0.)).child(labels[index].clone()))
                 .child(crate::views::icon_asset(
                     "assets/icons/chevron-down.svg",
                     14.,
@@ -1338,6 +1375,7 @@ impl AppWindow {
             return div().into_any_element();
         };
         menu.update(cx, |menu, cx| {
+            menu.set_options(labels);
             menu.set_value(&conversation.0, index, crate::views::current_theme(), cx)
         });
         menu.into_any_element()
@@ -1546,6 +1584,9 @@ impl AppWindow {
             });
         }
         let field = self.ensure_question_field(cx);
+        if self.catch_up.controller.take_typed_clear() {
+            field.update(cx, |field, cx| field.set_text(String::new(), cx));
+        }
         if let Some(draft) = self.catch_up.controller.take_draft(conversation) {
             field.update(cx, |field, cx| field.set_text(draft, cx));
         }
@@ -1588,7 +1629,8 @@ impl AppWindow {
                         .font_weight(gpui_kit::FontWeight::MEDIUM)
                         .whitespace_normal()
                         .child(entry.question.clone()),
-                );
+                )
+                .child(caption(entry.about.clone()));
             block = match &entry.outcome {
                 QaOutcome::Waiting => block.child(body_text(format!("Asking {service}…"))),
                 QaOutcome::Failed(error) => block.child(
@@ -1620,6 +1662,13 @@ impl AppWindow {
                     if !answer_view.further_reading.is_empty() {
                         let mut links = div().flex().flex_col().gap_1();
                         for (link_index, link) in answer_view.further_reading.iter().enumerate() {
+                            let link_focus = self
+                                .catch_up
+                                .link_focus
+                                .entry((index, link_index))
+                                .or_insert_with(|| cx.focus_handle().tab_stop(true))
+                                .clone();
+                            let link_focused = link_focus.is_focused(window);
                             links = links.child(
                                 div()
                                     .id(SharedString::from(format!(
@@ -1629,9 +1678,22 @@ impl AppWindow {
                                     .flex_wrap()
                                     .gap_2()
                                     .cursor(CursorStyle::PointingHand)
+                                    .track_focus(&link_focus)
+                                    .when(link_focused, |row| {
+                                        row.shadow(vec![crate::views::focus_ring()])
+                                    })
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.catch_up_open_link(index, link_index, cx)
                                     }))
+                                    .on_key_down(cx.listener(
+                                        move |this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                                            if is_link_activation_key(event.keystroke.key.as_str())
+                                            {
+                                                this.catch_up_open_link(index, link_index, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
                                     .child(
                                         div()
                                             .text_size(typography::label())
@@ -1898,7 +1960,11 @@ impl AppWindow {
                     )
             }
             Panel::Ready(summary) => {
-                let view = render_summary(&summary);
+                let requested = self
+                    .catch_up
+                    .controller
+                    .suggestions_requested(&conversation);
+                let view = render_summary_with(&summary, requested);
                 let copied_here = self.catch_up.copy_conversation.as_ref() == Some(&conversation);
                 let copy_focus = self
                     .catch_up
@@ -1959,6 +2025,7 @@ impl AppWindow {
                         )
                         .child(copy)
                 });
+                let shows_questions = summary_shows_questions(&view);
                 let mut rows = div().flex().flex_col().gap_2();
                 for row in view.rows {
                     let text: String = row
@@ -1994,7 +2061,7 @@ impl AppWindow {
                     .as_ref()
                     .map(|details| self.catch_up_new_since(&conversation, details))
                     .unwrap_or(0);
-                let questions = if view.empty_state.is_none() {
+                let questions = if shows_questions {
                     self.render_catch_up_questions(&conversation, &service, window, cx)
                 } else {
                     None
@@ -2164,7 +2231,7 @@ impl AppWindow {
                 loop {
                     background.timer(Duration::from_millis(200)).await;
                     let alive = this.update(&mut async_app, |this, cx| {
-                        let mut changed = this.drain_catch_up();
+                        let mut changed = this.drain_catch_up(cx);
                         changed |= this.drain_catch_up_detection(cx);
                         if changed {
                             this.refresh(cx);
@@ -2423,7 +2490,8 @@ mod tests {
     /// every window finds its own place in it.
     #[test]
     fn the_menu_lists_every_window_in_order() {
-        let labels: Vec<String> = menu_labels()
+        let choices = menu_choices(true, CatchUpWindow::SinceLastRead);
+        let labels: Vec<String> = menu_labels(&choices)
             .iter()
             .map(|label| label.to_string())
             .collect();
@@ -2438,15 +2506,26 @@ mod tests {
                 "Custom range…"
             ]
         );
-        for (index, window) in MENU_CHOICES.iter().enumerate() {
-            assert_eq!(menu_index(*window), index);
+        for (index, window) in choices.iter().enumerate() {
+            assert_eq!(menu_index(&choices, *window), index);
         }
         assert_eq!(
-            menu_index(CatchUpWindow::Custom {
-                start_ms: 1,
-                end_ms: 2
-            }),
-            CUSTOM_CHOICE
+            menu_index(
+                &choices,
+                CatchUpWindow::Custom {
+                    start_ms: 1,
+                    end_ms: 2
+                }
+            ),
+            choices.len()
+        );
+        // With questions off the whole conversation is not offered, unless
+        // it is the window being shown.
+        let without = menu_choices(false, CatchUpWindow::SinceLastRead);
+        assert!(!without.contains(&CatchUpWindow::WholeConversation));
+        assert!(
+            menu_choices(false, CatchUpWindow::WholeConversation)
+                .contains(&CatchUpWindow::WholeConversation)
         );
     }
 }

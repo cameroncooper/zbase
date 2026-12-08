@@ -42,8 +42,12 @@ impl Window {
 
     /// The fixed choices the window menu offers, in order: the whole
     /// conversation only while "Ask questions about messages" is on.
-    pub fn menu_windows(_questions_on: bool) -> Vec<Window> {
-        Window::FIXED.to_vec()
+    pub fn menu_windows(questions_on: bool) -> Vec<Window> {
+        Window::FIXED
+            .iter()
+            .copied()
+            .filter(|window| questions_on || !window.is_whole_conversation())
+            .collect()
     }
 
     /// The menu's words for this choice.

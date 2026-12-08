@@ -6,16 +6,94 @@
 //! type that holds text prints counts only in `Debug`.
 use std::{fmt, sync::atomic::AtomicBool};
 
+use unicode_properties::{GeneralCategoryGroup, UnicodeGeneralCategory};
+
 use super::summarizer::{SummarizeError, SummaryRequest};
 
 /// The most questions one open panel may carry.
 pub const QUESTION_LIMIT: usize = 10;
 
+/// The longest address that is kept.
+const MAX_ADDRESS_CHARS: usize = 2048;
+
+/// The real host of an address that a browser would send to an http or https
+/// site, or none. An address is dropped when it holds a backslash, an at sign
+/// (a browser may read what comes before it as a user name, or turn a
+/// backslash into a slash), a space or any control, format or other
+/// invisible character, when its scheme is not http or https, or when its
+/// host or port is not one a browser would use. The host is the address's
+/// own, never its user-info part, its port or its path.
+pub fn web_address(url: &str) -> Option<String> {
+    if url.chars().count() > MAX_ADDRESS_CHARS
+        || url.chars().any(|c| {
+            c == '\\'
+                || c == '@'
+                || c.is_whitespace()
+                || c.is_control()
+                || matches!(
+                    c.general_category_group(),
+                    GeneralCategoryGroup::Other | GeneralCategoryGroup::Separator
+                )
+        })
+    {
+        return None;
+    }
+    let (scheme, rest) = url.split_once("://")?;
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")) {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (host, port, bracketed) = if let Some(inner) = authority.strip_prefix('[') {
+        let (host, after) = inner.split_once(']')?;
+        let port = match after {
+            "" => None,
+            after => Some(after.strip_prefix(':')?),
+        };
+        (host, port, true)
+    } else {
+        match authority.rsplit_once(':') {
+            Some((host, port)) => (host, Some(port), false),
+            None => (authority, None, false),
+        }
+    };
+    if let Some(port) = port
+        && !port.is_empty()
+        && (port.len() > 5
+            || !port.chars().all(|c| c.is_ascii_digit())
+            || port.parse::<u32>().ok()? > 65_535)
+    {
+        return None;
+    }
+    let host_ok = if bracketed {
+        !host.is_empty()
+            && host
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() || c == ':' || c == '.')
+    } else {
+        !host.is_empty()
+            && !host.starts_with('.')
+            && host
+                .chars()
+                .all(|c| c.is_alphanumeric() || c == '-' || c == '.' || c == '_')
+    };
+    host_ok.then(|| host.to_lowercase())
+}
+
 /// An earlier question and its answer in this panel. It travels as data.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// `Debug` prints lengths, never the text.
+#[derive(Clone, PartialEq, Eq)]
 pub struct EarlierExchange {
     pub question: String,
     pub answer: String,
+}
+
+impl fmt::Debug for EarlierExchange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EarlierExchange")
+            .field("question_len", &self.question.chars().count())
+            .field("answer_len", &self.answer.chars().count())
+            .finish()
+    }
 }
 
 /// What is sent for one question: the messages (the same object as a
@@ -41,19 +119,38 @@ impl fmt::Debug for QuestionRequest {
 /// One web search Claude Code made, read from a `tool_use` event. When
 /// `from_messages` is set the query holds a participant's username or five or
 /// more words in a row from the messages.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct SearchedFor {
     pub query: String,
     pub from_messages: bool,
 }
 
+impl fmt::Debug for SearchedFor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SearchedFor")
+            .field("query_len", &self.query.chars().count())
+            .field("from_messages", &self.from_messages)
+            .finish()
+    }
+}
+
 /// One link from a search result's own event. `domain` is the address's real
-/// host.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// host. `Debug` prints lengths, never the title or the address.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ReadingLink {
     pub title: String,
     pub url: String,
     pub domain: String,
+}
+
+impl fmt::Debug for ReadingLink {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadingLink")
+            .field("title_len", &self.title.chars().count())
+            .field("url_len", &self.url.chars().count())
+            .field("domain_len", &self.domain.chars().count())
+            .finish()
+    }
 }
 
 /// A finished answer. `Debug` prints counts, never the text, queries or links.

@@ -109,7 +109,19 @@ pub fn confirm_words(details: &SummaryDetails, service_name: &str) -> String {
 /// is not read to its start once full: "Covers the latest 1,000 messages in
 /// this window; older ones were left out." Always the number actually sent.
 pub fn cap_words(details: &SummaryDetails) -> Option<String> {
-    if details.window.is_time_window() {
+    if details.window.is_whole_conversation() {
+        // The latest 1,000 messages of the conversation, whenever written:
+        // more than that, and the older ones are left out.
+        (details.older_left_out
+            || details.count > details.covered
+            || details.total_about > details.covered)
+            .then(|| {
+                format!(
+                    "Covers the latest {} messages of this conversation; older ones were left out.",
+                    thousands(details.covered)
+                )
+            })
+    } else if details.window.is_time_window() {
         (details.older_left_out || details.count > details.covered).then(|| {
             format!(
                 "Covers the latest {} messages in this window; older ones were left out.",

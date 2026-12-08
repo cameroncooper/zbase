@@ -1653,7 +1653,7 @@ impl AppWindow {
         let before_catch_up = events.len();
         let events = self.take_catch_up_events(events);
         let mut needs_catch_up_refresh = events.len() != before_catch_up;
-        needs_catch_up_refresh |= self.drain_catch_up();
+        needs_catch_up_refresh |= self.drain_catch_up(cx);
         let mut needs_refresh = self.drain_video_decode_results();
         needs_refresh |= self.drain_og_fetch_results();
         if self.giphy.drain() {

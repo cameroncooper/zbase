@@ -93,8 +93,8 @@ pub fn is_copy_activation_key(keystroke: &str) -> bool {
 }
 
 /// Which keys open a focused "Further reading" link.
-pub fn is_link_activation_key(_keystroke: &str) -> bool {
-    false
+pub fn is_link_activation_key(keystroke: &str) -> bool {
+    keystroke == "enter"
 }
 
 /// When each Copy button was last pressed, for the brief "Copied".

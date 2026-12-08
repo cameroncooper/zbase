@@ -545,8 +545,10 @@ impl SpanCollector {
             };
             let sendable = would_travel(&self.conversation, &entry);
             if sendable && self.sendable >= self.limit {
-                if self.is_time_window() {
-                    // Full: the newest are kept and the older ones left unread.
+                if self.is_time_window() || self.after.is_none() {
+                    // Full: the newest are kept and the older ones left unread
+                    // (a time window, or the whole conversation, which has no
+                    // point to count a gap from).
                     self.page.older_left_out = true;
                 } else {
                     // The cap stopped the read: say how big the gap is.
@@ -582,6 +584,10 @@ impl SpanCollector {
             if self.sendable == 0 {
                 return Err(SpanError::TooFarBack);
             }
+            self.page.older_left_out = true;
+        } else if self.sendable > 0 {
+            // The whole conversation: no point to count a gap from, so the
+            // older messages are said to be left out.
             self.page.older_left_out = true;
         }
         Ok(self.finish())

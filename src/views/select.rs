@@ -63,6 +63,17 @@ impl StyledSelect {
         }
     }
 
+    /// Replaces the list of choices (never empty) when it differs; the
+    /// selection is kept inside the new list.
+    pub fn set_options(&mut self, options: Vec<SharedString>) {
+        if options.is_empty() || self.options == options {
+            return;
+        }
+        self.selected = self.selected.min(options.len() - 1);
+        self.highlighted = self.highlighted.min(options.len() - 1);
+        self.options = options;
+    }
+
     /// Synchronize committed state; rebinding to a different record dismisses the popup.
     pub fn set_value(
         &mut self,
