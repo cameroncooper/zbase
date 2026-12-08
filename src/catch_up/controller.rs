@@ -171,6 +171,10 @@ pub enum QaOutcome {
 pub struct QaEntry {
     pub question: String,
     pub outcome: QaOutcome,
+    /// The window the question was about.
+    pub window: Window,
+    /// Words naming that window, shown with the question.
+    pub about: String,
 }
 
 /// What the panel draws for questions.
@@ -1588,6 +1592,8 @@ impl CatchUpController {
         qa.entries.push(QaEntry {
             question: question.text.clone(),
             outcome: QaOutcome::Waiting,
+            window: frozen.window,
+            about: String::new(),
         });
         qa.running = Some((attempt, search));
         qa.draft.clear();
@@ -1658,6 +1664,18 @@ impl CatchUpController {
         self.suggested
             .get(conversation)
             .is_some_and(|(made, suggest)| *made == attempt && *suggest)
+    }
+
+    /// Whether the kept summary asked for suggested questions (it was made
+    /// with the questions switch on), so its "Q:" lines are not summary rows.
+    pub fn suggestions_requested(&self, _conversation: &ConversationId) -> bool {
+        false
+    }
+
+    /// True once after the typed question text must be emptied (the panel
+    /// closed, or the conversation changed).
+    pub fn take_typed_clear(&mut self) -> bool {
+        false
     }
 
     /// The suggested questions of the kept summary, if it asked for them.

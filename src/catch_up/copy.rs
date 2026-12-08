@@ -92,6 +92,11 @@ pub fn is_copy_activation_key(keystroke: &str) -> bool {
     matches!(keystroke, "enter" | "space")
 }
 
+/// Which keys open a focused "Further reading" link.
+pub fn is_link_activation_key(_keystroke: &str) -> bool {
+    false
+}
+
 /// When each Copy button was last pressed, for the brief "Copied".
 #[derive(Clone, Debug, Default)]
 pub struct CopyButtons {

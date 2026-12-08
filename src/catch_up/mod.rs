@@ -54,5 +54,10 @@ mod refusal_tests_m7b;
 #[cfg(test)]
 #[allow(clippy::single_match)]
 mod refusal_tests_m8;
+// The M8 fix pass 1: links from structured data only, parsed addresses,
+// shaped titles, other tools refused, ten questions per open panel, consent
+// that ends with the panel, and the smaller findings of review round 1.
+#[cfg(test)]
+mod refusal_tests_m8_fix1;
 #[cfg(test)]
 mod refusal_tests_send_gate;

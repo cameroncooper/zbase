@@ -81,6 +81,17 @@ pub fn render_summary(summary: &Summary) -> SummaryView {
     render_summary_for(summary, false)
 }
 
+/// The summary as drawn, knowing whether suggested questions were requested
+/// for it (the questions switch was on when it was made).
+pub fn render_summary_with(summary: &Summary, _suggestions_requested: bool) -> SummaryView {
+    render_summary_for(summary, false)
+}
+
+/// Whether the question box is drawn under this summary.
+pub fn summary_shows_questions(view: &SummaryView) -> bool {
+    view.empty_state.is_none()
+}
+
 /// The one place the answer is shaped for the panel and for Copy.
 ///
 /// `_addressed_to_you` does not change the result: the fact travels to Claude,

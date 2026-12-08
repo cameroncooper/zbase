@@ -40,6 +40,12 @@ impl Window {
         Window::WholeConversation,
     ];
 
+    /// The fixed choices the window menu offers, in order: the whole
+    /// conversation only while "Ask questions about messages" is on.
+    pub fn menu_windows(_questions_on: bool) -> Vec<Window> {
+        Window::FIXED.to_vec()
+    }
+
     /// The menu's words for this choice.
     pub fn label(&self) -> &'static str {
         match self {

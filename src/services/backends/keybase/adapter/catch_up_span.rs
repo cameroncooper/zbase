@@ -1079,6 +1079,20 @@ mod tests {
         assert_eq!(page.total_about, None);
     }
 
+    /// The whole conversation (no point, no times) past the cap keeps the
+    /// newest and says older ones were left out.
+    #[test]
+    fn the_whole_conversation_past_the_cap_says_older_ones_were_left_out() {
+        let mut collector = collector(None, None, 3);
+        assert!(done(collector.take(page(
+            (1..=8).rev().map(|id| item(id, 0)).collect(),
+            true,
+        ))));
+        let page = collector.finish();
+        assert_eq!(ids(&page), ["6", "7", "8"]);
+        assert!(page.older_left_out);
+    }
+
     #[test]
     fn running_out_of_pages_is_said() {
         let mut from_point = collector(Some(100), None, 400);
