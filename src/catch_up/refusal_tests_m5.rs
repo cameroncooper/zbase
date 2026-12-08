@@ -333,6 +333,10 @@ fn planted_surroundings(base: &Path) -> Surroundings {
         .map(|(name, value)| (os(&name), os(&value)))
         .collect();
     env.push((os("HOME"), home.clone().into_os_string()));
+    // On Windows the person's home folder is USERPROFILE.
+    if cfg!(windows) {
+        env.push((os("USERPROFILE"), home.clone().into_os_string()));
+    }
     env.push((os("LANG"), os("en_US.UTF-8")));
     env.push((os("HTTP_PROXY"), os(PROXY_PLAIN)));
     env.push((os("PATH"), path_var.clone()));
@@ -1444,8 +1448,11 @@ fn f4_env_is_exactly_the_allowlist_plus_the_lockdown() {
             "E12: {name}={value} is set"
         );
     }
+    // Windows names the person's home folder USERPROFILE (passed through);
+    // elsewhere it is HOME.
+    let home_name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     assert_eq!(
-        env.get("HOME").map(PathBuf::from),
+        env.get(home_name).map(PathBuf::from),
         Some(surroundings.home.clone()),
         "Claude Code finds its own sign-in under the person's home folder"
     );
