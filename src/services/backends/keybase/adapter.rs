@@ -3,6 +3,7 @@ use crate::domain::message_formatting::{
 };
 mod attachment_hydration;
 mod bots;
+pub(crate) mod catch_up_span;
 mod channel_membership;
 mod outbox;
 mod team_channels;
@@ -1754,6 +1755,43 @@ impl ChatBackend for KeybaseBackend {
                     run_load_user_profile(sender, local_store, account_id, user_id)
                 });
                 Ok(Vec::new())
+            }
+            RoutedBackendCommand::LoadCatchUpSpan {
+                conversation,
+                request,
+                after,
+                at_or_before,
+                since_ms,
+                until_ms,
+                limit,
+                ..
+            } => {
+                self.ensure_listener_started();
+                let conversation_id = canonical_conversation_id_from_provider_ref(&conversation);
+                if let Some(sender) = self.inbound_sender.clone() {
+                    // On the task runtime, never the window's thread, so the
+                    // "Gathering" state is drawn while it reads.
+                    let started = task_runtime::spawn_task(TaskPriority::High, None, move || {
+                        catch_up_span::run(
+                            sender,
+                            conversation,
+                            request,
+                            after,
+                            at_or_before,
+                            since_ms,
+                            until_ms,
+                            limit,
+                        )
+                    });
+                    if started {
+                        return Ok(Vec::new());
+                    }
+                }
+                Ok(vec![BackendEvent::CatchUpSpan {
+                    conversation_id,
+                    request,
+                    result: Err(crate::catch_up::controller::SpanError::CouldNotLoad),
+                }])
             }
             RoutedBackendCommand::Bots {
                 account_id,
@@ -6855,6 +6893,8 @@ fn bootstrap_payload_from_cache(
         unread_marker: seed.unread_marker,
         account_display_name: seed.account_display_name,
         conversation_notifications: Vec::new(),
+        // Read markers are never cached; the service bootstrap brings them.
+        read_markers: Vec::new(),
     }
 }
 
@@ -11448,8 +11488,12 @@ async fn bootstrap_payload_from_service(
     let mut direct_messages = Vec::new();
     let mut conversation_bindings = Vec::new();
     let mut conversation_notifications = Vec::new();
+    let mut read_markers = Vec::new();
 
     for conversation in &conversations {
+        if let Some(read_marker) = &conversation.read_marker {
+            read_markers.push((conversation.summary.id.clone(), read_marker.clone()));
+        }
         if let Some(notifications) = conversation.notifications {
             conversation_notifications.push((conversation.summary.id.clone(), notifications));
         }
@@ -11498,6 +11542,7 @@ async fn bootstrap_payload_from_service(
         unread_marker: selected.and_then(|conversation| conversation.read_marker),
         account_display_name,
         conversation_notifications,
+        read_markers,
     })
 }
 

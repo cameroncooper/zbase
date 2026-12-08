@@ -5,15 +5,17 @@ use crate::views::typography;
 use crate::{
     app::{commands, theme::resolve_theme},
     views::{
-        app_window::AppWindow, is_dark_theme, preferences::PreferencesView, shell_border,
-        text_primary, with_theme,
+        app_window::AppWindow,
+        is_dark_theme,
+        preferences::{PreferencesView, SettingsSection},
+        shell_border, text_primary, with_theme,
     },
 };
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Context, FocusHandle, Focusable, FontWeight,
-    InteractiveElement, IntoElement, ParentElement, Pixels, Render, Styled, Subscription,
-    TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds, WindowOptions,
-    div, point, px, rgb, size,
+    InteractiveElement, IntoElement, ParentElement, Pixels, Render, ScrollHandle, Styled,
+    Subscription, TitlebarOptions, WeakEntity, Window, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions, div, point, px, rgb, size,
 };
 
 pub const SETTINGS_WINDOW_TITLE: &str = "Settings";
@@ -26,18 +28,26 @@ pub struct SettingsWindow {
     app: WeakEntity<AppWindow>,
     main_window: AnyWindowHandle,
     focus_handle: FocusHandle,
+    scroll: ScrollHandle,
+    /// A section to bring to the top on the next render.
+    bring_to_top: Option<SettingsSection>,
+    /// Whether the request was repeated once the window had laid out: on the
+    /// first frame the scrolling area's place in the window is not yet known.
+    repeated: bool,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SettingsWindow {
     /// Opens the Settings window centered over `main_bounds`, observing `app`
-    /// so the controls always show the current settings.
+    /// so the controls always show the current settings; with `section`, that
+    /// section is scrolled to the top.
     pub fn open(
         app: WeakEntity<AppWindow>,
         main_window: AnyWindowHandle,
         main_bounds: Bounds<Pixels>,
+        section: Option<SettingsSection>,
         cx: &mut App,
-    ) -> Option<AnyWindowHandle> {
+    ) -> Option<(AnyWindowHandle, WeakEntity<SettingsWindow>)> {
         let window_size = size(px(WIDTH_PX), px(HEIGHT_PX));
         let origin = point(
             main_bounds.center().x - window_size.width / 2.,
@@ -56,7 +66,7 @@ impl SettingsWindow {
             window_background: WindowBackgroundAppearance::Opaque,
             ..Default::default()
         };
-        let (handle, _) = gpui_kit::open_window(options, cx, |window, cx| {
+        let (handle, view) = gpui_kit::open_window(options, cx, |window, cx| {
             let view = cx.new(|cx| {
                 let mut subscriptions = Vec::new();
                 if let Some(app) = app.upgrade() {
@@ -73,6 +83,9 @@ impl SettingsWindow {
                     app,
                     main_window,
                     focus_handle: cx.focus_handle(),
+                    scroll: ScrollHandle::new(),
+                    bring_to_top: section,
+                    repeated: false,
                     _subscriptions: subscriptions,
                 }
             });
@@ -85,7 +98,14 @@ impl SettingsWindow {
         // was frontmost.
         cx.activate(true);
         let _ = handle.update(cx, |_, window, _| window.activate_window());
-        Some(handle)
+        Some((handle, view.downgrade()))
+    }
+
+    /// Scrolls an already open Settings window to `section`.
+    pub fn show_section(&mut self, section: SettingsSection, cx: &mut Context<Self>) {
+        self.bring_to_top = Some(section);
+        self.repeated = false;
+        cx.notify();
     }
 
     fn close(&mut self, _: &commands::CloseWindow, window: &mut Window, _: &mut Context<Self>) {
@@ -145,6 +165,16 @@ impl Render for SettingsWindow {
             })
             .unwrap_or_default();
         window.set_rem_size(px(16. * settings.text_size.scale()));
+        let bring_to_top = self.bring_to_top.take();
+        if let Some(section) = bring_to_top
+            && !self.repeated
+        {
+            self.repeated = true;
+            cx.on_next_frame(window, move |this, _, cx| {
+                this.bring_to_top = Some(section);
+                cx.notify();
+            });
+        }
         let theme = resolve_theme(&settings.theme_mode, window.appearance());
         with_theme(theme, || {
             div()
@@ -179,7 +209,13 @@ impl Render for SettingsWindow {
                         .pt(px(8.))
                         .flex()
                         .flex_col()
-                        .child(PreferencesView.render(&settings, &context, &self.app)),
+                        .child(PreferencesView.render(
+                            &settings,
+                            &context,
+                            &self.app,
+                            &self.scroll,
+                            bring_to_top,
+                        )),
                 )
         })
     }

@@ -22,11 +22,20 @@ pub fn run() {
         if !cfg!(target_os = "macos") {
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
+                    // Any Claude Code run is ended before the app goes.
+                    crate::catch_up::runner::end_all_runs_for_quit();
                     cx.quit();
                 }
             })
             .detach();
         }
+        // At application level, so it runs however the windows came and went:
+        // a Claude Code process group is its own and would outlive Zbase.
+        cx.on_app_quit(|_| {
+            crate::catch_up::runner::end_all_runs_for_quit();
+            std::future::ready(())
+        })
+        .detach();
 
         super::key_bindings::install(cx);
         // App-wide, so they work from any window, including the menu bar panel.

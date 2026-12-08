@@ -160,6 +160,7 @@ mod tests {
                 unread_marker: None,
                 account_display_name: None,
                 conversation_notifications: Vec::new(),
+                read_markers: Vec::new(),
             };
             store.persist_bootstrap_payload(&payload).unwrap();
             store.set_conversation_left(&id, true).unwrap();

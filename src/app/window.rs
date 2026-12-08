@@ -79,11 +79,16 @@ pub fn open_main_window(cx: &mut App) -> MainWindow {
         size(px(default_width), px(WINDOW_DEFAULT_HEIGHT_PX)),
         cx,
     );
-    let preferred = WindowPreferences::load().unwrap_or(WindowPreferences {
+    let loaded = WindowPreferences::load();
+    // The width the person chose for the right-hand panel, remembered between
+    // launches; the window's own position and size are restored below.
+    let saved_pane_width = loaded.and_then(|loaded| loaded.right_pane_width);
+    let preferred = loaded.unwrap_or(WindowPreferences {
         x: default.origin.x.into(),
         y: default.origin.y.into(),
         width: default_width,
         height: WINDOW_DEFAULT_HEIGHT_PX,
+        right_pane_width: None,
     });
     let mut displays = cx.displays();
     if let Some(primary) = cx.primary_display() {
@@ -98,6 +103,7 @@ pub fn open_main_window(cx: &mut App) -> MainWindow {
                 y: bounds.origin.y.into(),
                 width: bounds.size.width.into(),
                 height: bounds.size.height.into(),
+                right_pane_width: None,
             }
         })
         .collect::<Vec<_>>();
@@ -121,7 +127,7 @@ pub fn open_main_window(cx: &mut App) -> MainWindow {
     };
 
     let main = gpui_kit::open_window(options, cx, |window, cx| {
-        let models = if env_flag(ENV_BENCH_USE_DEMO) {
+        let mut models = if env_flag(ENV_BENCH_USE_DEMO) {
             #[cfg(any(test, feature = "demo-fixtures"))]
             {
                 assert!(env_flag(ENV_BENCH_SKIP_BACKEND) && std::env::var_os("ZBASE_DATA_DIR").is_some(),
@@ -133,6 +139,9 @@ pub fn open_main_window(cx: &mut App) -> MainWindow {
         } else {
             AppModels::empty_with_settings(settings)
         };
+        if let Some(width) = saved_pane_width {
+            models.set_thread_width(width);
+        }
         let app_store = build_app_store(&models);
         let local_store =
             Arc::new(LocalStore::open().unwrap_or_else(|error| {
@@ -221,6 +230,7 @@ pub fn open_main_window(cx: &mut App) -> MainWindow {
                 backend_router,
                 local_store,
                 cx.focus_handle(),
+                cx.focus_handle().tab_stop(true),
                 quick_switcher_input,
                 new_chat_input,
                 emoji_picker_input,
@@ -233,6 +243,7 @@ pub fn open_main_window(cx: &mut App) -> MainWindow {
                 members_filter_input,
                 notification_selects,
             );
+            root.right_pane_width_saved = saved_pane_width;
             root.init(window, cx);
             root
         });

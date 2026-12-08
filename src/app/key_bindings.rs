@@ -13,6 +13,7 @@ use crate::views::input::{
     MoveToBeginningOfLine, MoveToBeginningOfParagraph, MoveToEndOfLine, MoveToEndOfParagraph,
     SelectToBeginningOfLine, SelectToEndOfLine, ShowCharacterPalette,
 };
+use crate::views::pane_width::PANE_EDGE_KEY_CONTEXT;
 use gpui_kit::{App, KeyBinding};
 
 pub fn install(cx: &mut App) {
@@ -59,6 +60,31 @@ pub fn install(cx: &mut App) {
             commands::ToggleMembersPane,
             Some("Workspace"),
             cx,
+        ),
+        // Installed once at launch; the handler does nothing while Catch me
+        // up is off.
+        command_binding("cmd-shift-u", commands::CatchMeUp, Some("Workspace"), cx),
+        // The right-hand panel's focused edge: arrow keys resize the panel
+        // only here, so arrow keys everywhere else keep their own actions.
+        KeyBinding::new(
+            "left",
+            commands::WidenRightPane,
+            Some(PANE_EDGE_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "right",
+            commands::NarrowRightPane,
+            Some(PANE_EDGE_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "shift-left",
+            commands::WidenRightPaneMore,
+            Some(PANE_EDGE_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "shift-right",
+            commands::NarrowRightPaneMore,
+            Some(PANE_EDGE_KEY_CONTEXT),
         ),
         command_binding(
             "cmd-shift-d",

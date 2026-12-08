@@ -2,6 +2,8 @@
 //! macOS System Settings. Only settings that change the app are listed. Shown in
 //! its own window (see `settings_window`); every control writes back through the
 //! main window, which owns and persists the settings.
+use crate::catch_up::service::{ASSISTANT_NAME, AssistantStatus, INSTALL_URL, SERVICE_NAME};
+use crate::catch_up::settings::web_search_available;
 use crate::services::notifications_service::{self, NotificationPermission};
 use crate::views::typography;
 use crate::{
@@ -19,8 +21,8 @@ use crate::{
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::{
     AnyElement, App, BoxShadow, CursorStyle, FontWeight, InteractiveElement, IntoElement,
-    ParentElement, SharedString, StatefulInteractiveElement, Styled, WeakEntity, div, point, px,
-    rgb,
+    ParentElement, ScrollHandle, SharedString, StatefulInteractiveElement, Styled, WeakEntity, div,
+    point, px, rgb,
 };
 
 const CONTENT_MAX_WIDTH_PX: f32 = 640.;
@@ -38,6 +40,11 @@ pub struct PreferencesContext {
     pub updates: crate::services::updates::UpdateSnapshot,
     pub notification_permission: NotificationPermission,
     pub account: Option<AccountSummary>,
+    /// Catch-up summaries: what the latest look for Claude Code found
+    /// (`None` before the first one finishes).
+    pub catch_up_assistant: Option<AssistantStatus>,
+    /// A look for Claude Code is running.
+    pub catch_up_checking: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -51,11 +58,15 @@ pub struct AccountSummary {
 impl PreferencesView {
     /// The scrollable settings sections. `app` is the main window that owns the
     /// settings; controls do nothing once it is gone.
+    /// The scroll position of the sections is tracked in `scroll`; with
+    /// `bring_to_top`, that section is scrolled to the top of the window.
     pub fn render(
         &self,
         settings: &SettingsModel,
         context: &PreferencesContext,
         app: &WeakEntity<AppWindow>,
+        scroll: &ScrollHandle,
+        bring_to_top: Option<SettingsSection>,
     ) -> AnyElement {
         let theme_options = [
             (ThemeMode::System, "System"),
@@ -219,60 +230,87 @@ impl PreferencesView {
             ),
         );
 
+        let mut sections: Vec<AnyElement> = Vec::new();
+        if let Some(account) = context.account.as_ref() {
+            sections.push(section("Account", vec![account_row(account)]));
+        }
+        sections.push(section(
+            "Appearance",
+            vec![
+                theme_row.into_any_element(),
+                text_size_row(settings.text_size, app),
+                density_row,
+                names_row,
+            ],
+        ));
+        sections.push(section(
+            "Layout",
+            vec![order_row, sidebar_row, side_panel_row],
+        ));
+        if !notification_rows.is_empty() {
+            sections.push(section("Notifications", notification_rows));
+        }
+        if bring_to_top == Some(SettingsSection::CatchUp) {
+            scroll.scroll_to_top_of_item(sections.len());
+        }
+        sections.push(section(
+            "Catch-up summaries",
+            catch_up_rows(
+                settings,
+                context.catch_up_assistant,
+                context.catch_up_checking,
+                app,
+            ),
+        ));
+        sections.push(section("Accessibility", vec![motion_row]));
+        sections.push(section(
+            "Updates",
+            update_settings_rows(&context.updates, app),
+        ));
+        sections.push(
+            div()
+                .px(px(4.))
+                .text_size(typography::font_px(12.))
+                .text_color(rgb(text_secondary()))
+                .child(format!(
+                    "zBase {} · Settings are saved on this Mac.",
+                    env!("CARGO_PKG_VERSION")
+                ))
+                .into_any_element(),
+        );
+
+        // Each section is a direct child of the scrolling element, so the
+        // scroll handle knows where each one is.
         div()
             .flex_1()
             .min_h(px(0.))
             .id("preferences-scroll")
             .overflow_y_scroll()
+            .track_scroll(scroll)
             .scrollbar_width(px(8.))
-            .child(
+            .px(px(24.))
+            .pt(px(8.))
+            .pb(px(20.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(20.))
+            .children(sections.into_iter().map(|section| {
                 div()
                     .w_full()
-                    .max_w(px(CONTENT_MAX_WIDTH_PX))
-                    .mx_auto()
-                    .px(px(24.))
-                    .pt(px(8.))
-                    .pb(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(20.))
-                    .when_some(context.account.as_ref(), |content, account| {
-                        content.child(section("Account", vec![account_row(account)]))
-                    })
-                    .child(section(
-                        "Appearance",
-                        vec![
-                            theme_row.into_any_element(),
-                            text_size_row(settings.text_size, app),
-                            density_row,
-                            names_row,
-                        ],
-                    ))
-                    .child(section(
-                        "Layout",
-                        vec![order_row, sidebar_row, side_panel_row],
-                    ))
-                    .when(!notification_rows.is_empty(), |content| {
-                        content.child(section("Notifications", notification_rows))
-                    })
-                    .child(section("Accessibility", vec![motion_row]))
-                    .child(section(
-                        "Updates",
-                        update_settings_rows(&context.updates, app),
-                    ))
-                    .child(
-                        div()
-                            .px(px(4.))
-                            .text_size(typography::font_px(12.))
-                            .text_color(rgb(text_secondary()))
-                            .child(format!(
-                                "zBase {} · Settings are saved on this Mac.",
-                                env!("CARGO_PKG_VERSION")
-                            )),
-                    ),
-            )
+                    .max_w(px(CONTENT_MAX_WIDTH_PX - 48.))
+                    .flex_shrink_0()
+                    .child(section)
+            }))
             .into_any_element()
     }
+}
+
+/// A section Settings can be opened at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SettingsSection {
+    /// Catch-up summaries, from the catch-up panel's "Open Preferences".
+    CatchUp,
 }
 
 /// Whether macOS shows zBase's banners, with the way to change it. `None` when
@@ -305,6 +343,127 @@ fn notifications_row(permission: NotificationPermission) -> Option<AnyElement> {
         .on_click(move |_, _, _| act())
         .into_any_element();
     Some(setting_row("Desktop notifications", description, button))
+}
+
+/// What Settings says about Claude Code for each thing a look can find.
+pub(crate) fn assistant_status_words(status: Option<AssistantStatus>) -> String {
+    match status {
+        None => format!("Looking for {SERVICE_NAME} on this computer\u{2026}"),
+        Some(AssistantStatus::Ready) => {
+            format!("Uses {SERVICE_NAME} on this computer (signed in)")
+        }
+        Some(AssistantStatus::NotSignedIn) => format!(
+            "{SERVICE_NAME} is installed but not signed in: open Terminal, type claude, sign in, then click Look again. If you sign in with a key helper or a cloud provider, Zbase can't use that yet."
+        ),
+        Some(AssistantStatus::NotInstalled) => format!(
+            "{SERVICE_NAME} isn't installed on this computer. Get it at {INSTALL_URL}, then click Look again."
+        ),
+        Some(AssistantStatus::NeedsUpdate) => {
+            format!("{SERVICE_NAME} needs updating. Update it, then click Look again.")
+        }
+        Some(AssistantStatus::UnsupportedSignIn) => {
+            crate::catch_up::service::unsupported_sign_in_words(SERVICE_NAME)
+        }
+        Some(AssistantStatus::CouldNotCheck) => format!("Couldn't check {SERVICE_NAME}"),
+    }
+}
+
+/// Catch-up summaries: the switch, and while it is on, what was found of
+/// Claude Code with a Look again button. Zbase never asks for a key: the
+/// person signs Claude Code in themselves.
+fn catch_up_rows(
+    settings: &SettingsModel,
+    assistant: Option<AssistantStatus>,
+    checking: bool,
+    app: &WeakEntity<AppWindow>,
+) -> Vec<AnyElement> {
+    let enabled = settings.catch_up.enabled;
+    let mut rows = vec![setting_row(
+        "Summarize what I missed",
+        format!(
+            "Adds a Catch me up button to conversations. When you ask, the messages you missed are sent to {ASSISTANT_NAME}, through {SERVICE_NAME} on this computer, under your own {ASSISTANT_NAME} account, its terms and its privacy settings. If {SERVICE_NAME} is signed in with an API key, each summary is billed to that account (at most $1 a run). Off, nothing is run or sent."
+        ),
+        toggle("preferences-catch-up", enabled, app, move |this, cx| {
+            this.set_catch_up_enabled(!enabled, cx);
+        }),
+    )];
+    if !enabled {
+        return rows;
+    }
+    rows.push(setting_row(
+        SERVICE_NAME,
+        assistant_status_words(assistant),
+        secondary_button(
+            "settings-catch-up-look-again",
+            if checking {
+                "Looking\u{2026}"
+            } else {
+                "Look again"
+            },
+        )
+        .on_click(update_app(app, |this, cx| this.catch_up_look_again(cx)))
+        .into_any_element(),
+    ));
+    let questions = settings.catch_up.questions;
+    rows.push(setting_row(
+        "Ask questions about messages",
+        format!(
+            "Adds a question box to the Catch me up panel. A question, with the earlier questions of that panel and the messages its summary covered, is sent to {ASSISTANT_NAME} through {SERVICE_NAME}, as a summary is. Up to 10 questions while the panel is open; questions and answers disappear when you close it."
+        ),
+        toggle(
+            "preferences-catch-up-questions",
+            questions,
+            app,
+            move |this, cx| this.set_catch_up_questions(!questions, cx),
+        ),
+    ));
+    let web_search = settings.catch_up.web_search;
+    let available = web_search_available(&settings.catch_up);
+    rows.push(setting_row(
+        "Let Claude search the web for context",
+        format!(
+            "Lets {SERVICE_NAME} search the web to give an answer context. It is told never to put names or quotes from the messages into a search, but that can't be guaranteed: each answer lists every search made. Only the search tool is allowed; no page is opened. Needs \"Ask questions about messages\"."
+        ),
+        if available {
+            toggle(
+                "preferences-catch-up-web-search",
+                web_search,
+                app,
+                move |this, cx| this.set_catch_up_web_search(!web_search, cx),
+            )
+        } else {
+            toggle_greyed("preferences-catch-up-web-search", web_search)
+        },
+    ));
+    rows
+}
+
+/// A switch that cannot be used now: drawn dimmed, and a click does nothing.
+fn toggle_greyed(id: &'static str, on: bool) -> AnyElement {
+    div()
+        .id(id)
+        .w(px(32.))
+        .h(px(18.))
+        .p(px(2.))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .opacity(0.4)
+        .when(on, |track| track.justify_end().bg(rgb(accent_strong())))
+        .when(!on, |track| {
+            track.bg(tint(
+                text_primary(),
+                if is_dark_theme() { 0.24 } else { 0.18 },
+            ))
+        })
+        .child(
+            div()
+                .size(px(14.))
+                .rounded_full()
+                .bg(rgb(0xffffff))
+                .shadow(raised_shadow()),
+        )
+        .into_any_element()
 }
 
 /// The sample uses the same inherited scale as the rest of Settings.
@@ -441,7 +600,9 @@ fn section(title: &'static str, rows: Vec<AnyElement>) -> AnyElement {
         .into_any_element()
 }
 
-fn row_text(title: &'static str, description: &'static str) -> gpui_kit::Div {
+fn row_text(title: impl Into<SharedString>, description: impl Into<SharedString>) -> gpui_kit::Div {
+    let title = title.into();
+    let description = description.into();
     div()
         .flex_1()
         .min_w(px(0.))
@@ -466,7 +627,11 @@ fn row_text(title: &'static str, description: &'static str) -> gpui_kit::Div {
 }
 
 /// Label and description on the left, the control on the right.
-fn setting_row(title: &'static str, description: &'static str, control: AnyElement) -> AnyElement {
+fn setting_row(
+    title: impl Into<SharedString>,
+    description: impl Into<SharedString>,
+    control: AnyElement,
+) -> AnyElement {
     div()
         .min_h(px(56.))
         .px(px(16.))

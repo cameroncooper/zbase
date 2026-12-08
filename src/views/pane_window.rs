@@ -33,7 +33,7 @@ impl Transition {
 }
 
 #[derive(Default)]
-pub(super) struct PaneWindowSizing {
+pub(crate) struct PaneWindowSizing {
     base: Option<f32>,
     observed: Option<f32>,
     desired_pane: Option<f32>,
@@ -44,6 +44,16 @@ pub(super) struct PaneWindowSizing {
 }
 
 impl PaneWindowSizing {
+    /// The person made the pane this wide by a drag or a key step. The window
+    /// is not asked to change for it: the width is held inside the room the
+    /// window already has (the layout's one clamp keeps it there), so the next
+    /// `sync` for this width is not a request to open a pane.
+    pub fn pane_resized_by_person(&mut self, pane_width: f32) {
+        if self.desired_pane.is_some() {
+            self.desired_pane = Some(pane_width);
+        }
+    }
+
     pub fn sync(
         &mut self,
         width: f32,
@@ -311,6 +321,27 @@ mod tests {
         controller.submit(controller.queued_generation().unwrap());
         assert_eq!(controller.sync(780., None, 764., 1600., true), None);
         assert_eq!(controller.base_width(780.), 780.);
+    }
+
+    #[test]
+    fn a_person_resizing_with_no_pane_open_changes_nothing() {
+        let mut sizing = PaneWindowSizing::default();
+        sizing.pane_resized_by_person(500.);
+        // Opening a pane afterwards still counts as opening it.
+        assert_eq!(
+            sizing.sync(780., Some(360.), 1124., 1600., true),
+            Some(1140.)
+        );
+    }
+
+    #[test]
+    fn a_pane_opened_wider_than_the_window_grows_it_up_to_the_display() {
+        // A remembered width may grow the window on opening, as it does today.
+        let mut sizing = PaneWindowSizing::default();
+        assert_eq!(
+            sizing.sync(900., Some(700.), 1464., 1600., true),
+            Some(1600.)
+        );
     }
 
     #[test]
