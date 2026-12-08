@@ -2357,6 +2357,10 @@ impl AppWindow {
             DemoScene::CatchUpLoading | DemoScene::CatchUpFailed | DemoScene::CatchUpNotSignedIn
         );
         self.models.set_right_pane(RightPaneMode::CatchUp);
+        // As a person's own click does: the window reports the panel showing
+        // this conversation before anything is decided. Without it the gate
+        // fails closed and every scene stops at the confirm step.
+        self.catch_up_note_presence();
         let settings = self.models.settings.catch_up.clone();
         let now = current_ms();
         let hour = 60 * 60 * 1000;
