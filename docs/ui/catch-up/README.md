@@ -35,3 +35,14 @@ Taken 7 December 2026 from the demo fixtures with the stand-in summarizer (no re
 | `m6-menu-light.jpg` | `catch-up-menu`, light | The time-window menu: Since your last read, Last hour, Since last night, Last 24 hours, Custom range… |
 | `m7-tldr-light.jpg` | `catch-up-tldr`, light | The TL;DR above the bullets, each with Copy, and the "Covers …" line |
 | `m7-wide-dark.jpg` | `catch-up-pane-wide`, dark | The shared right-hand panel dragged wide, with the conversation list still visible |
+
+## Questions about the messages, with optional web search
+
+Taken 7 December 2026 from the demo fixtures with the stand-in summarizer and a stand-in answer (no request leaves the computer; the links are fictional).
+
+| File | Scene | What it shows |
+|---|---|---|
+| `m8-search-light.jpg` | `catch-up-answer-search`, light | One answered question with search on: the "About the messages …" caption, Further reading with each link's host, the "Searched for" strip, Copy, and 1/10 |
+| `m8-limit-dark.jpg` | `catch-up-question-limit`, dark | Ten questions asked in one opening: the box is gone and the panel says "10 questions reached. Close the panel to start over." |
+| `m8-questions-off-light.jpg` | `catch-up-questions-off`, light | Questions off: no question box, only the hint pointing to Settings |
+| `m8-settings-light.jpg` | `preferences-catch-up`, light | Settings › Catch-up summaries: "Ask questions about messages" and "Let Claude search the web for context", both off by default; search stays unavailable until questions are on |
