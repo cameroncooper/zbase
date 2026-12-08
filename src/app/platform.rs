@@ -29,9 +29,16 @@ pub fn open_file(path: &Path) -> bool {
     }
 }
 
+/// The desktop's own "open with the default app" command.
+#[cfg(target_os = "macos")]
+const FILE_OPENER: &str = "open";
+/// Linux and the BSDs have no `open`; freedesktop's opener is the equivalent.
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+const FILE_OPENER: &str = "xdg-open";
+
 #[cfg(not(target_os = "windows"))]
 pub fn open_file(path: &Path) -> bool {
-    std::process::Command::new("open")
+    std::process::Command::new(FILE_OPENER)
         .arg(path)
         .status()
         .is_ok_and(|status| status.success())
