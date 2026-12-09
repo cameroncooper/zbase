@@ -6,13 +6,46 @@ use super::{
 use rmpv::Value;
 use std::collections::{HashMap, VecDeque};
 
+/// What the person sees when Keybase gives up on a send after accepting it.
+pub(super) const KEYBASE_GAVE_UP: &str = "Keybase couldn't send this.";
+
 #[derive(Default)]
 pub(super) struct PendingOutboxSends {
     pub pending: HashMap<String, PendingSendMeta>,
     // Also sees sends from other clients. Bound those unmatched confirmations.
     early_confirmations: VecDeque<(String, MessageRecord)>,
+    // Failures that arrive before the post's own answer, bounded the same way.
+    early_failures: VecDeque<String>,
 }
+
+/// A settled send no longer needs its private upload copy.
+fn settle(meta: &PendingSendMeta) {
+    if let Some(copy) = &meta.upload_copy {
+        crate::util::upload_staging::remove_sending_copy(copy);
+    }
+}
+
 impl PendingOutboxSends {
+    /// Keybase marked this outbox send as failed for good. Returns the failure for a send of
+    /// this client; one not yet acknowledged is remembered for when it is.
+    pub fn fail(&mut self, id: String) -> Option<BackendEvent> {
+        if let Some(meta) = self.pending.remove(&id) {
+            settle(&meta);
+            return Some(BackendEvent::MessageSendFailed {
+                op_id: meta.op_id,
+                client_message_id: meta.client_message_id,
+                error: KEYBASE_GAVE_UP.into(),
+            });
+        }
+        if !self.early_failures.contains(&id) {
+            self.early_failures.push_back(id);
+            if self.early_failures.len() > 128 {
+                self.early_failures.pop_front();
+            }
+        }
+        None
+    }
+
     fn register(&mut self, id: String, meta: PendingSendMeta) -> Option<MessageRecord> {
         if let Some(index) = self
             .early_confirmations
@@ -30,6 +63,7 @@ impl PendingOutboxSends {
 
     pub fn confirm(&mut self, id: String, message: &MessageRecord) -> Option<PendingSendMeta> {
         if let Some(meta) = self.pending.remove(&id) {
+            settle(&meta);
             return Some(meta);
         }
         self.early_confirmations.retain(|(key, _)| key != &id);
@@ -51,6 +85,7 @@ impl PendingOutboxSends {
                     feedback: command.feedback,
                 });
             }
+            settle(&meta);
             return Some(BackendEvent::MessageSendFailed {
                 op_id: meta.op_id,
                 client_message_id: meta.client_message_id,
@@ -59,7 +94,17 @@ impl PendingOutboxSends {
                         .into(),
             });
         };
+        if let Some(index) = self.early_failures.iter().position(|key| key == &id) {
+            self.early_failures.remove(index);
+            settle(&meta);
+            return Some(BackendEvent::MessageSendFailed {
+                op_id: meta.op_id,
+                client_message_id: meta.client_message_id,
+                error: KEYBASE_GAVE_UP.into(),
+            });
+        }
         let mut message = self.register(id, meta.clone())?;
+        settle(&meta);
         if let Some(path) = &meta.local_attachment_path {
             stamp_local_attachment_path(&mut message, path);
         }
@@ -109,6 +154,7 @@ mod tests {
             op_id: OpId::new("operation"),
             client_message_id: ClientMessageId::new("client-message"),
             local_attachment_path: None,
+            upload_copy: None,
             command: None,
         }
     }
