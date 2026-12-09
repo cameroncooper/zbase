@@ -232,6 +232,44 @@ fn an_acceptance_without_an_outbox_fails_and_removes_the_copy() {
     assert!(!posted.into_inner().unwrap().exists());
 }
 
+#[test]
+fn keybase_not_answering_in_time_says_to_check_and_leaves_its_copy() {
+    let original = made_up_file("timed-out");
+    let pending = Mutex::new(PendingOutboxSends::default());
+    let posted = RefCell::new(None);
+    let events = send_with(
+        request(&original),
+        &pending,
+        upload_staging::copy_for_sending,
+        |_, copy| {
+            *posted.borrow_mut() = Some(copy.to_path_buf());
+            Err(io::ErrorKind::TimedOut.into())
+        },
+    );
+    assert!(matches!(
+        events.as_slice(),
+        [BackendEvent::MessageSendFailed { error, .. }] if error == KEYBASE_DID_NOT_ANSWER
+    ));
+    let copy = posted.into_inner().unwrap();
+    assert!(copy.exists(), "Keybase may still be reading it");
+    assert!(upload_staging::remove_sending_copy(&copy));
+}
+
+#[test]
+fn a_problem_with_the_copies_folder_does_not_blame_the_persons_file() {
+    let scratch = std::env::temp_dir().join(format!(
+        "zbase-attachment-send-test-root-{}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&scratch).unwrap();
+    let not_a_folder = scratch.join("zbase-uploads");
+    fs::write(&not_a_folder, b"x").unwrap();
+    let original = made_up_file("bad-root");
+    let error = upload_staging::copy_for_sending_into(&original, &not_a_folder).unwrap_err();
+    assert_eq!(copy_failure_words(error.kind()), COULD_NOT_PREPARE);
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
 fn queued(label: &str) -> AttachmentSendRequest {
     AttachmentSendRequest {
         op_id: OpId::new(label),

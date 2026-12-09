@@ -10900,26 +10900,11 @@ fn extract_failed_outbox_ids_from_notify(event: &KeybaseNotifyEvent) -> Vec<Stri
     };
     records
         .iter()
-        .filter(|record| !failed_while_offline(record))
         .filter_map(|record| {
             find_value_for_keys(record, &["outboxID", "outboxId", "outbox_id"], 0)
                 .and_then(outbox_id_to_string)
         })
         .collect()
-}
-
-/// Keybase's outbox error type for a send that failed because it was offline
-/// (`OutboxErrorType.OFFLINE`). Keybase resends those itself when it reconnects, so they are
-/// not failures for good: marking them "Not sent" would invite a duplicate on Retry.
-const OUTBOX_ERROR_OFFLINE: u64 = 1;
-
-/// `{state: {state: ERROR, error: {typ: OFFLINE, ..}}}`
-fn failed_while_offline(record: &Value) -> bool {
-    find_value_for_keys(record, &["state"], 0)
-        .and_then(|state| find_value_for_keys(state, &["error"], 0))
-        .and_then(|error| find_value_for_keys(error, &["typ"], 0))
-        .and_then(Value::as_u64)
-        == Some(OUTBOX_ERROR_OFFLINE)
 }
 
 fn find_value_for_keys<'a>(value: &'a Value, keys: &[&str], depth: usize) -> Option<&'a Value> {
@@ -16857,10 +16842,11 @@ mod tests {
                 ]),
             )]),
         );
-        // The offline one is left to Keybase's own resend.
+        // Keybase never resends a record it failed, offline ones included (its deliverer
+        // skips ERROR records; only a person's retry resets them), so every one is final.
         assert_eq!(
             extract_failed_outbox_ids_from_notify(&event),
-            vec!["abcd".to_string(), "01".to_string()]
+            vec!["abcd".to_string(), "02".to_string(), "01".to_string()]
         );
 
         // An incoming message names its outbox too, but is not a failure.

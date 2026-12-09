@@ -82,6 +82,12 @@ pub fn copy_for_sending(source: &Path) -> io::Result<PathBuf> {
     copy_for_sending_in(source, &staging_root())
 }
 
+/// [`copy_for_sending`] into another folder, for tests elsewhere in the app.
+#[cfg(test)]
+pub(crate) fn copy_for_sending_into(source: &Path, root: &Path) -> io::Result<PathBuf> {
+    copy_for_sending_in(source, root)
+}
+
 /// Removes a copy made by [`copy_for_sending`] and its folder. Anything that is not such a
 /// copy (the person's own file, a kept preview) is left alone and `false` is returned.
 pub fn remove_sending_copy(copy: &Path) -> bool {
@@ -156,7 +162,9 @@ fn write_private_file(
     name: &Path,
     fill: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<PathBuf> {
-    ensure_private_root(root)?;
+    // A problem with the app's own folder is not a problem with the person's file, so it is
+    // reported as neither "missing" nor "not allowed".
+    ensure_private_root(root).map_err(|error| io::Error::other(error.kind().to_string()))?;
     let folder = root.join(format!(
         "{prefix}{}-{}-{}",
         std::process::id(),

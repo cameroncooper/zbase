@@ -35,6 +35,9 @@ pub(super) const NO_DISK_SPACE: &str = "Not enough disk space to send this file.
 pub(super) const COULD_NOT_PREPARE: &str = "Couldn't prepare this file to send it.";
 /// What the person sees when the send could not be handed to Keybase.
 pub(super) const COULD_NOT_START_SEND: &str = "Couldn't send this file to Keybase.";
+/// What the person sees when Keybase took too long to accept the file; it may still send it.
+pub(super) const KEYBASE_DID_NOT_ANSWER: &str =
+    "Keybase didn't answer in time. Check the conversation before retrying.";
 /// What the person sees when the send can no longer be followed.
 const COULD_NOT_TRACK_SEND: &str =
     "Could not track the Keybase send. Check the conversation before retrying.";
@@ -157,12 +160,19 @@ pub(super) fn send_attachment_from_private_copy(
     request: AttachmentSendRequest,
     pending: &Mutex<PendingOutboxSends>,
 ) -> Vec<BackendEvent> {
-    send_with(
-        request,
-        pending,
-        upload_staging::copy_for_sending,
-        post_over_socket,
-    )
+    send_with(request, pending, file_keybase_reads, post_over_socket)
+}
+
+/// Only macOS can refuse the Keybase service a file the person can read (its per-app
+/// privacy protection), so only there is a private copy made. Elsewhere Keybase reads the
+/// person's own file as before, and no copy costs disk space or time; removing the "copy"
+/// afterwards leaves such a path alone, because only copies in the private folder are removed.
+fn file_keybase_reads(source: &Path) -> io::Result<PathBuf> {
+    if cfg!(target_os = "macos") {
+        upload_staging::copy_for_sending(source)
+    } else {
+        Ok(source.to_path_buf())
+    }
 }
 
 fn send_with(
@@ -180,6 +190,12 @@ fn send_with(
     };
     let response = match post(&request, &upload_copy) {
         Ok(response) => response,
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {
+            // Keybase may yet have taken the file: its copy stays for it (the start-up sweep
+            // removes it later), and the person is told to look before sending it again.
+            tracing::warn!("Keybase did not answer a file send in time");
+            return failure(request, KEYBASE_DID_NOT_ANSWER);
+        }
         Err(error) => {
             // Keybase's error names the file, so only its kind is logged.
             tracing::warn!(kind = ?error.kind(), "Keybase refused a file to send");
@@ -196,10 +212,8 @@ fn send_with(
     };
     match pending.lock() {
         Ok(mut pending) => pending.acknowledge(&response, meta).into_iter().collect(),
-        Err(_) => {
-            upload_staging::remove_sending_copy(&upload_copy);
-            failure(request, COULD_NOT_TRACK_SEND)
-        }
+        // Keybase took the file and may be reading the copy: it stays for the start-up sweep.
+        Err(_) => failure(request, COULD_NOT_TRACK_SEND),
     }
 }
 
