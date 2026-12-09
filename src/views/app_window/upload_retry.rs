@@ -29,18 +29,22 @@ pub(super) fn failed_attachment_retry_action(message: &MessageRecord) -> Option<
     if local_path.trim().is_empty() {
         return None;
     }
-    let caption = message
-        .fragments
-        .iter()
-        .filter_map(|fragment| match fragment {
-            MessageFragment::Text(value)
-            | MessageFragment::InlineCode(value)
-            | MessageFragment::Code { text: value, .. }
-            | MessageFragment::Quote(value) => Some(value.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    // The caption exactly as typed; mentions, links and emoji survive. Older messages without
+    // it fall back to their plain text.
+    let caption = message.source_text.clone().unwrap_or_else(|| {
+        message
+            .fragments
+            .iter()
+            .filter_map(|fragment| match fragment {
+                MessageFragment::Text(value)
+                | MessageFragment::InlineCode(value)
+                | MessageFragment::Code { text: value, .. }
+                | MessageFragment::Quote(value) => Some(value.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    });
     let key = match &message.thread_root_id {
         Some(root) => DraftKey::Thread(root.clone()),
         None => DraftKey::Conversation(message.conversation_id.clone()),
@@ -112,6 +116,17 @@ mod tests {
         assert_eq!(local_path, "/Users/someone/Downloads/made-up plan.pdf");
         assert_eq!(filename, "made-up plan.pdf");
         assert_eq!(caption, "for Monday");
+    }
+
+    #[test]
+    fn retry_keeps_the_caption_exactly_as_typed() {
+        let mut message = failed_file_message("hi");
+        message.source_text = Some("@bob see :tada: https://example.test".into());
+        assert!(matches!(
+            failed_attachment_retry_action(&message),
+            Some(UiAction::SendAttachment { caption, .. })
+                if caption == "@bob see :tada: https://example.test"
+        ));
     }
 
     #[test]

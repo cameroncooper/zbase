@@ -28,6 +28,47 @@ fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777
 }
 
+#[cfg(unix)]
+#[test]
+fn a_pipe_is_refused_at_once_instead_of_waiting_forever() {
+    let scratch = scratch_dir("pipe");
+    let root = scratch.join("staging");
+    let pipe = scratch.join("made-up.pdf");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&pipe)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let (done, finished) = std::sync::mpsc::channel();
+    let probe = pipe.clone();
+    let probe_root = root.clone();
+    std::thread::spawn(move || {
+        let _ = done.send(copy_for_sending_in(&probe, &probe_root).map(|_| ()));
+    });
+    let result = finished
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the copy returns instead of waiting on the pipe");
+    assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[test]
+fn a_folder_is_refused_as_not_a_file() {
+    let scratch = scratch_dir("folder");
+    let folder = scratch.join("Downloads");
+    fs::create_dir_all(&folder).unwrap();
+    let error = copy_for_sending_in(&folder, &scratch.join("staging")).unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    fs::remove_dir_all(&scratch).unwrap();
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+#[test]
+fn the_copies_folder_is_never_the_shared_temporary_folder() {
+    // A shared /tmp would let the first person to start the app lock everyone else out.
+    assert!(!staging_root().starts_with("/tmp"));
+}
+
 #[test]
 fn a_file_from_any_folder_is_sent_from_a_private_copy() {
     let scratch = scratch_dir("any-folder");

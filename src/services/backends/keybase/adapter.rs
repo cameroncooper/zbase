@@ -63,7 +63,7 @@ use attachment_hydration::{
     hydrate_attachment_paths_for_messages, message_needs_file_attachment_hydration,
     message_needs_image_attachment_hydration, message_needs_video_attachment_hydration,
 };
-use attachment_send::{AttachmentSendRequest, send_attachment_from_private_copy};
+use attachment_send::{AttachmentQueue, AttachmentSendRequest};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use outbox::PendingOutboxSends;
 use reqwest::{Url, header::CONTENT_TYPE};
@@ -109,6 +109,7 @@ pub struct KeybaseBackend {
     local_store: Arc<LocalStore>,
     search_index: Arc<SearchIndex>,
     pending_outbox_sends: Arc<Mutex<PendingOutboxSends>>,
+    attachment_queue: AttachmentQueue,
     inbound_events: Option<Receiver<BackendEvent>>,
     inbound_sender: Option<Sender<BackendEvent>>,
     listener_handle: Option<JoinHandle<()>>,
@@ -207,6 +208,7 @@ impl KeybaseBackend {
             local_store,
             search_index,
             pending_outbox_sends: Arc::new(Mutex::new(PendingOutboxSends::default())),
+            attachment_queue: AttachmentQueue::default(),
             inbound_events: None,
             inbound_sender: None,
             listener_handle: None,
@@ -1244,24 +1246,18 @@ impl ChatBackend for KeybaseBackend {
                     }]);
                 };
                 // Copying a large file and handing it over must not hold the window.
-                let pending_outbox_sends = Arc::clone(&self.pending_outbox_sends);
-                std::thread::spawn(move || {
-                    let request = AttachmentSendRequest {
-                        op_id,
-                        client_message_id,
-                        raw_conversation_id,
-                        local_path,
-                        filename,
-                        caption,
-                        client_prev,
-                    };
-                    for event in send_attachment_from_private_copy(request, &pending_outbox_sends) {
-                        if sender.send(event).is_err() {
-                            break;
-                        }
-                    }
-                });
-                Ok(Vec::new())
+                let request = AttachmentSendRequest {
+                    op_id,
+                    client_message_id,
+                    raw_conversation_id,
+                    local_path,
+                    filename,
+                    caption,
+                    client_prev,
+                };
+                Ok(self
+                    .attachment_queue
+                    .enqueue(request, &self.pending_outbox_sends, sender))
             }
             RoutedBackendCommand::EditMessage {
                 op_id,
@@ -10904,11 +10900,26 @@ fn extract_failed_outbox_ids_from_notify(event: &KeybaseNotifyEvent) -> Vec<Stri
     };
     records
         .iter()
+        .filter(|record| !failed_while_offline(record))
         .filter_map(|record| {
             find_value_for_keys(record, &["outboxID", "outboxId", "outbox_id"], 0)
                 .and_then(outbox_id_to_string)
         })
         .collect()
+}
+
+/// Keybase's outbox error type for a send that failed because it was offline
+/// (`OutboxErrorType.OFFLINE`). Keybase resends those itself when it reconnects, so they are
+/// not failures for good: marking them "Not sent" would invite a duplicate on Retry.
+const OUTBOX_ERROR_OFFLINE: u64 = 1;
+
+/// `{state: {state: ERROR, error: {typ: OFFLINE, ..}}}`
+fn failed_while_offline(record: &Value) -> bool {
+    find_value_for_keys(record, &["state"], 0)
+        .and_then(|state| find_value_for_keys(state, &["error"], 0))
+        .and_then(|error| find_value_for_keys(error, &["typ"], 0))
+        .and_then(Value::as_u64)
+        == Some(OUTBOX_ERROR_OFFLINE)
 }
 
 fn find_value_for_keys<'a>(value: &'a Value, keys: &[&str], depth: usize) -> Option<&'a Value> {
@@ -16806,11 +16817,24 @@ mod tests {
 
     #[test]
     fn failed_message_activity_names_each_failed_outbox_send() {
-        let record = |id: Vec<u8>| {
+        // Keybase's outbox error types: 0 MISC, 1 OFFLINE, 8 UPLOADFAILED.
+        let record = |id: Vec<u8>, typ: u64| {
             Value::Map(vec![
                 ("outboxID".into(), Value::Binary(id)),
                 ("convID".into(), Value::Binary(vec![1, 2])),
-                ("state".into(), Value::Map(vec![("state".into(), 1.into())])),
+                (
+                    "state".into(),
+                    Value::Map(vec![
+                        ("state".into(), 1.into()),
+                        (
+                            "error".into(),
+                            Value::Map(vec![
+                                ("message".into(), "made-up reason".into()),
+                                ("typ".into(), typ.into()),
+                            ]),
+                        ),
+                    ]),
+                ),
             ])
         };
         let event = KeybaseNotifyEvent::from_method(
@@ -16823,12 +16847,17 @@ mod tests {
                         "failedMessage".into(),
                         Value::Map(vec![(
                             "outboxRecords".into(),
-                            Value::Array(vec![record(vec![0xab, 0xcd]), record(vec![0x01])]),
+                            Value::Array(vec![
+                                record(vec![0xab, 0xcd], 8),
+                                record(vec![0x02], 1),
+                                record(vec![0x01], 0),
+                            ]),
                         )]),
                     ),
                 ]),
             )]),
         );
+        // The offline one is left to Keybase's own resend.
         assert_eq!(
             extract_failed_outbox_ids_from_notify(&event),
             vec!["abcd".to_string(), "01".to_string()]

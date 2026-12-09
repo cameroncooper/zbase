@@ -34,9 +34,27 @@ const KEEP_PREFIX: &str = "keep-";
 
 static NEXT_FOLDER: AtomicU64 = AtomicU64::new(0);
 
-/// The folder all copies live in, inside the person's own temporary folder.
+/// The folder all copies live in, inside a folder only this person owns: the temporary folder
+/// on macOS and Windows (per person there), and the runtime or cache folder elsewhere, where
+/// the temporary folder is shared and another person could claim the name first.
 pub fn staging_root() -> PathBuf {
-    std::env::temp_dir().join(ROOT_NAME)
+    per_person_folder().join(ROOT_NAME)
+}
+
+#[cfg(any(target_os = "macos", windows))]
+fn per_person_folder() -> PathBuf {
+    std::env::temp_dir()
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn per_person_folder() -> PathBuf {
+    directories::BaseDirs::new()
+        .map(|dirs| {
+            dirs.runtime_dir()
+                .unwrap_or_else(|| dirs.cache_dir())
+                .to_path_buf()
+        })
+        .unwrap_or_else(std::env::temp_dir)
 }
 
 /// Prepares picked, dropped or pasted paths for the send preview.
@@ -106,13 +124,21 @@ fn keep_copy_in(source: &Path, root: &Path) -> io::Result<PathBuf> {
 
 fn copy_for_sending_in(source: &Path, root: &Path) -> io::Result<PathBuf> {
     let name = file_name_of(source)?;
+    // Checked before opening: opening a pipe would wait forever for a writer.
+    if !fs::metadata(source)?.is_file() {
+        return Err(not_a_file());
+    }
     let mut input = File::open(source)?;
     if !input.metadata()?.is_file() {
-        return Err(io::Error::other("only a file can be sent"));
+        return Err(not_a_file());
     }
     write_private_file(root, SEND_PREFIX, &name, |file| {
         io::copy(&mut input, file).map(|_| ())
     })
+}
+
+fn not_a_file() -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, "only a file can be sent")
 }
 
 fn file_name_of(source: &Path) -> io::Result<PathBuf> {
@@ -143,9 +169,9 @@ fn write_private_file(
     create_private_dir(&folder)?;
     let destination = folder.join(name);
     let written = (|| {
+        // A temporary copy needs no flush to disk; closing the file is enough for Keybase.
         let mut file = create_private_file(&destination)?;
-        fill(&mut file)?;
-        file.sync_all()
+        fill(&mut file)
     })();
     match written {
         Ok(()) => Ok(destination),
