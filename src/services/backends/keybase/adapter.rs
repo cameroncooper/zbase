@@ -2253,12 +2253,13 @@ async fn run_listener_session(
         maybe_handle_new_conversation_notify(&event, sender, local_store);
         maybe_handle_team_type_notify(&event, sender, local_store);
         if let Some(progress) = parse_attachment_upload_progress(&event)
-            && let Some(client_message_id) = pending_outbox_sends.lock().ok().and_then(|pending| {
-                pending
-                    .pending
-                    .get(&progress.outbox_id)
-                    .map(|meta| meta.client_message_id.clone())
-            })
+            && let Some(client_message_id) = Some(PendingOutboxSends::lock(pending_outbox_sends))
+                .and_then(|pending| {
+                    pending
+                        .pending
+                        .get(&progress.outbox_id)
+                        .map(|meta| meta.client_message_id.clone())
+                })
             && sender
                 .send(BackendEvent::AttachmentUploadProgress {
                     client_message_id,

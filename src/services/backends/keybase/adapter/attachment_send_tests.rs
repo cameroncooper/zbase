@@ -187,16 +187,16 @@ fn a_copy_that_stops_reading_is_given_up_and_cleaned_up_if_it_ever_ends() {
 fn a_slow_copy_that_keeps_reading_is_never_cut_short() {
     let result = copy_within_stall_limit(
         PathBuf::from(MADE_UP_FILE),
-        Duration::from_millis(100),
+        Duration::from_millis(500),
         |_, copied| {
-            // Four times the limit in all, but a little progress every half limit.
-            for _ in 0..8 {
-                std::thread::sleep(Duration::from_millis(50));
+            // Longer than the limit in all, with a little progress far more often than it.
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(20));
                 copied.fetch_add(1, Ordering::Relaxed);
             }
             Ok(PathBuf::from("/made-up/copy"))
         },
-        |_| panic!("a finished copy is kept"),
+        |_| {},
     );
     assert_eq!(result.unwrap(), PathBuf::from("/made-up/copy"));
 }

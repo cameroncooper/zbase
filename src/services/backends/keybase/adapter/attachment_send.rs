@@ -47,8 +47,10 @@ pub(super) const KEYBASE_DID_NOT_ANSWER: &str =
 const KEYBASE_ACCEPT_LIMIT: Duration = Duration::from_secs(120);
 /// How long a copy may go without reading a single byte before it is given up, so one file on
 /// a stalled drive cannot hold every later send. A slow copy that keeps reading is never cut.
+/// As long as Keybase's own limit: the first read of a cloud file not yet on this Mac waits
+/// for its download.
 #[cfg(target_os = "macos")]
-const COPY_STALL_LIMIT: Duration = Duration::from_secs(30);
+const COPY_STALL_LIMIT: Duration = KEYBASE_ACCEPT_LIMIT;
 
 type Job = (AttachmentSendRequest, Sender<BackendEvent>);
 
