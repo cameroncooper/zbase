@@ -229,7 +229,11 @@ fn copy_within_stall_limit(
             Err(mpsc::RecvTimeoutError::Timeout) => {
                 let now = copied.load(Ordering::Relaxed);
                 if now == seen {
-                    return Err(io::ErrorKind::TimedOut.into());
+                    // A copy that finished just now is used rather than left behind.
+                    return match result.try_recv() {
+                        Ok(made) => made,
+                        Err(_) => Err(io::ErrorKind::TimedOut.into()),
+                    };
                 }
                 seen = now;
             }
