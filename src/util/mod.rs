@@ -8,5 +8,7 @@ pub mod fuzzy;
 pub mod interactive_qos;
 pub mod perf_harness;
 pub mod search_snippet;
+#[cfg(target_os = "macos")]
+pub mod upload_copies;
 pub mod upload_staging;
 pub mod video_decoder;

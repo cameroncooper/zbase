@@ -395,8 +395,9 @@ fn build_backend_router(models: &AppModels, local_store: Arc<LocalStore>) -> Bac
         return router;
     } else {
         router.register_backend(Box::new(KeybaseBackend::new(local_store)));
-        // Copies left by sends cut short a day or more ago; off the main thread.
-        std::thread::spawn(crate::util::upload_staging::sweep_stale_copies);
+        // Upload copies left by sends cut short a day or more ago; off the main thread.
+        #[cfg(target_os = "macos")]
+        std::thread::spawn(crate::util::upload_copies::sweep_stale_copies);
     }
     router.register_account(account_id.clone(), backend_id.clone());
 
