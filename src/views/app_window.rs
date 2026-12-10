@@ -5,6 +5,7 @@ mod files;
 mod team_details;
 mod update_notes;
 mod updates;
+mod upload_retry;
 use super::pane_window::{PaneWindowSizing, left_shift_for_width};
 use crate::domain::desktop_notification::{Attention, DesktopNotification};
 use crate::models::conversation_model::AvatarParticipant;
@@ -8764,6 +8765,25 @@ impl AppWindow {
             }
             _ => None,
         });
+        match self.failed_attachment_retry(&message_id) {
+            Some(upload_retry::AttachmentRetry::Resend(retry)) => {
+                // The resend replaces the failed copy rather than sitting beside it.
+                self.dispatch_ui_action(UiAction::DiscardFailedMessage {
+                    message_id: message_id.clone(),
+                });
+                self.dispatch_ui_action(retry);
+                self.refresh(cx);
+                return;
+            }
+            Some(upload_retry::AttachmentRetry::CannotResend) => {
+                self.models
+                    .push_toast(upload_retry::FILE_CANNOT_BE_RESENT, None);
+                self.refresh(cx);
+                return;
+            }
+            Some(upload_retry::AttachmentRetry::NotFailed) => return,
+            None => {}
+        }
         let Some(retry_text) = retry_text.filter(|text| !text.is_empty()) else {
             return;
         };

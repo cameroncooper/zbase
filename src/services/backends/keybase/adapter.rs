@@ -2,6 +2,7 @@ use crate::domain::message_formatting::{
     parse_code_span_end, push_plain_text_fragment, push_text_fragment, strip_quote_prefix,
 };
 mod attachment_hydration;
+mod attachment_send;
 mod bots;
 mod channel_membership;
 mod outbox;
@@ -62,6 +63,7 @@ use attachment_hydration::{
     hydrate_attachment_paths_for_messages, message_needs_file_attachment_hydration,
     message_needs_image_attachment_hydration, message_needs_video_attachment_hydration,
 };
+use attachment_send::{AttachmentQueue, AttachmentSendRequest};
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use outbox::PendingOutboxSends;
 use reqwest::{Url, header::CONTENT_TYPE};
@@ -107,6 +109,7 @@ pub struct KeybaseBackend {
     local_store: Arc<LocalStore>,
     search_index: Arc<SearchIndex>,
     pending_outbox_sends: Arc<Mutex<PendingOutboxSends>>,
+    attachment_queue: AttachmentQueue,
     inbound_events: Option<Receiver<BackendEvent>>,
     inbound_sender: Option<Sender<BackendEvent>>,
     listener_handle: Option<JoinHandle<()>>,
@@ -121,6 +124,8 @@ struct PendingSendMeta {
     op_id: OpId,
     client_message_id: ClientMessageId,
     local_attachment_path: Option<String>,
+    /// The private copy Keybase reads while it uploads; removed when the send settles.
+    upload_copy: Option<PathBuf>,
     /// Set when the daemon may run the post as a built-in command.
     command: Option<PendingCommand>,
 }
@@ -203,6 +208,7 @@ impl KeybaseBackend {
             local_store,
             search_index,
             pending_outbox_sends: Arc::new(Mutex::new(PendingOutboxSends::default())),
+            attachment_queue: AttachmentQueue::default(),
             inbound_events: None,
             inbound_sender: None,
             listener_handle: None,
@@ -1171,18 +1177,13 @@ impl ChatBackend for KeybaseBackend {
                                 op_id,
                                 client_message_id,
                                 local_attachment_path: None,
+                                upload_copy: None,
                                 command,
                             };
-                            match self.pending_outbox_sends.lock() {
-                                Ok(mut pending) => {
-                                    emitted.extend(pending.acknowledge(&response, meta))
-                                }
-                                Err(_) => emitted.push(BackendEvent::MessageSendFailed {
-                                    op_id: meta.op_id,
-                                    client_message_id: meta.client_message_id,
-                                    error: "Could not track the Keybase send. Check the conversation before retrying.".into(),
-                                }),
-                            }
+                            emitted.extend(
+                                PendingOutboxSends::lock(&self.pending_outbox_sends)
+                                    .acknowledge(&response, meta),
+                            );
                         }
                         Err(error) => {
                             emitted.push(BackendEvent::MessageSendFailed {
@@ -1230,71 +1231,27 @@ impl ChatBackend for KeybaseBackend {
                             .and_then(|message| message.id.0.parse::<i64>().ok())
                     })
                     .unwrap_or(0);
-                let mut emitted = Vec::new();
-                if let Some(path) = socket_path()
-                    && let Ok(runtime) = Builder::new_current_thread().enable_all().build()
-                {
-                    let raw_for_call = raw_conversation_id.clone();
-                    let local_path_for_call = local_path.clone();
-                    let filename_for_call = filename.clone();
-                    let caption_for_call = caption.clone();
-                    let send_result = runtime.block_on(async move {
-                        let transport = FramedMsgpackTransport::connect(&path).await?;
-                        let mut client = KeybaseRpcClient::new(transport);
-                        let inbox =
-                            fetch_inbox_for_conversation_id(&mut client, &raw_for_call).await?;
-                        let Some((tlf_name, _, tlf_public)) =
-                            extract_team_lookup_params_from_inbox_response(&inbox)
-                        else {
-                            return Err(io::Error::other("missing tlf metadata"));
-                        };
-                        call_post_file_attachment_nonblock(
-                            &mut client,
-                            &raw_for_call,
-                            &tlf_name,
-                            tlf_public,
-                            &local_path_for_call,
-                            &filename_for_call,
-                            &caption_for_call,
-                            client_prev,
-                        )
-                        .await
-                    });
-                    match send_result {
-                        Ok(response) => {
-                            let meta = PendingSendMeta {
-                                op_id,
-                                client_message_id,
-                                local_attachment_path: Some(local_path.clone()),
-                                command: None,
-                            };
-                            match self.pending_outbox_sends.lock() {
-                                Ok(mut pending) => {
-                                    emitted.extend(pending.acknowledge(&response, meta))
-                                }
-                                Err(_) => emitted.push(BackendEvent::MessageSendFailed {
-                                    op_id: meta.op_id,
-                                    client_message_id: meta.client_message_id,
-                                    error: "Could not track the Keybase send. Check the conversation before retrying.".into(),
-                                }),
-                            }
-                        }
-                        Err(error) => {
-                            emitted.push(BackendEvent::MessageSendFailed {
-                                op_id,
-                                client_message_id,
-                                error: error.to_string(),
-                            });
-                        }
-                    }
-                } else {
-                    emitted.push(BackendEvent::MessageSendFailed {
+                self.ensure_listener_started();
+                let Some(sender) = self.inbound_sender.clone() else {
+                    return Ok(vec![BackendEvent::MessageSendFailed {
                         op_id,
                         client_message_id,
                         error: "keybase socket unavailable".to_string(),
-                    });
-                }
-                Ok(emitted)
+                    }]);
+                };
+                // Copying a large file and handing it over must not hold the window.
+                let request = AttachmentSendRequest {
+                    op_id,
+                    client_message_id,
+                    raw_conversation_id,
+                    local_path,
+                    filename,
+                    caption,
+                    client_prev,
+                };
+                Ok(self
+                    .attachment_queue
+                    .enqueue(request, &self.pending_outbox_sends, sender))
             }
             RoutedBackendCommand::EditMessage {
                 op_id,
@@ -2296,12 +2253,13 @@ async fn run_listener_session(
         maybe_handle_new_conversation_notify(&event, sender, local_store);
         maybe_handle_team_type_notify(&event, sender, local_store);
         if let Some(progress) = parse_attachment_upload_progress(&event)
-            && let Some(client_message_id) = pending_outbox_sends.lock().ok().and_then(|pending| {
-                pending
-                    .pending
-                    .get(&progress.outbox_id)
-                    .map(|meta| meta.client_message_id.clone())
-            })
+            && let Some(client_message_id) = Some(PendingOutboxSends::lock(pending_outbox_sends))
+                .and_then(|pending| {
+                    pending
+                        .pending
+                        .get(&progress.outbox_id)
+                        .map(|meta| meta.client_message_id.clone())
+                })
             && sender
                 .send(BackendEvent::AttachmentUploadProgress {
                     client_message_id,
@@ -2309,6 +2267,17 @@ async fn run_listener_session(
                     total_bytes: progress.total_bytes,
                 })
                 .is_err()
+        {
+            break;
+        }
+        // A send Keybase gave up on after accepting it must not stay "sending".
+        let failures: Vec<BackendEvent> = extract_failed_outbox_ids_from_notify(&event)
+            .into_iter()
+            .filter_map(|outbox_id| PendingOutboxSends::lock(pending_outbox_sends).fail(outbox_id))
+            .collect();
+        if failures
+            .into_iter()
+            .any(|failure| sender.send(failure).is_err())
         {
             break;
         }
@@ -2407,10 +2376,8 @@ async fn run_listener_session(
             } else {
                 let pending_send_meta =
                     extract_outbox_id_from_notify(&event).and_then(|outbox_id| {
-                        pending_outbox_sends
-                            .lock()
-                            .ok()
-                            .and_then(|mut pending| pending.confirm(outbox_id, &live_message))
+                        PendingOutboxSends::lock(pending_outbox_sends)
+                            .confirm(outbox_id, &live_message)
                     });
                 let live_reaction_map_deltas = parse_live_reaction_map_deltas_from_notify(
                     &event,
@@ -10904,6 +10871,30 @@ fn extract_outbox_id_from_notify(event: &KeybaseNotifyEvent) -> Option<String> {
         .and_then(outbox_id_to_string)
 }
 
+/// Outbox ids of sends Keybase marked as failed for good:
+/// `NewChatActivity {activity: {failedMessage: {outboxRecords: [{outboxID, ..}]}}}`.
+fn extract_failed_outbox_ids_from_notify(event: &KeybaseNotifyEvent) -> Vec<String> {
+    if event.method_name() != "chat.1.NotifyChat.NewChatActivity" {
+        return Vec::new();
+    }
+    let raw_params = match event {
+        KeybaseNotifyEvent::Known { raw_params, .. }
+        | KeybaseNotifyEvent::Unknown { raw_params, .. } => raw_params,
+    };
+    let Some(Value::Array(records)) = find_value_for_keys(raw_params, &["failedMessage"], 0)
+        .and_then(|failed| find_value_for_keys(failed, &["outboxRecords"], 0))
+    else {
+        return Vec::new();
+    };
+    records
+        .iter()
+        .filter_map(|record| {
+            find_value_for_keys(record, &["outboxID", "outboxId", "outbox_id"], 0)
+                .and_then(outbox_id_to_string)
+        })
+        .collect()
+}
+
 fn find_value_for_keys<'a>(value: &'a Value, keys: &[&str], depth: usize) -> Option<&'a Value> {
     if depth > 8 {
         return None;
@@ -16795,6 +16786,69 @@ mod tests {
             Value::Map(vec![("outboxID".into(), Value::Binary(vec![0xab]))]),
         );
         assert!(parse_attachment_upload_progress(&other).is_none());
+    }
+
+    #[test]
+    fn failed_message_activity_names_each_failed_outbox_send() {
+        // Keybase's outbox error types: 0 MISC, 1 OFFLINE, 8 UPLOADFAILED.
+        let record = |id: Vec<u8>, typ: u64| {
+            Value::Map(vec![
+                ("outboxID".into(), Value::Binary(id)),
+                ("convID".into(), Value::Binary(vec![1, 2])),
+                (
+                    "state".into(),
+                    Value::Map(vec![
+                        ("state".into(), 1.into()),
+                        (
+                            "error".into(),
+                            Value::Map(vec![
+                                ("message".into(), "made-up reason".into()),
+                                ("typ".into(), typ.into()),
+                            ]),
+                        ),
+                    ]),
+                ),
+            ])
+        };
+        let event = KeybaseNotifyEvent::from_method(
+            "chat.1.NotifyChat.NewChatActivity",
+            Value::Map(vec![(
+                "activity".into(),
+                Value::Map(vec![
+                    ("activityType".into(), 5.into()),
+                    (
+                        "failedMessage".into(),
+                        Value::Map(vec![(
+                            "outboxRecords".into(),
+                            Value::Array(vec![
+                                record(vec![0xab, 0xcd], 8),
+                                record(vec![0x02], 1),
+                                record(vec![0x01], 0),
+                            ]),
+                        )]),
+                    ),
+                ]),
+            )]),
+        );
+        // Keybase never resends a record it failed, offline ones included (its deliverer
+        // skips ERROR records; only a person's retry resets them), so every one is final.
+        assert_eq!(
+            extract_failed_outbox_ids_from_notify(&event),
+            vec!["abcd".to_string(), "02".to_string(), "01".to_string()]
+        );
+
+        // An incoming message names its outbox too, but is not a failure.
+        let incoming = KeybaseNotifyEvent::from_method(
+            "chat.1.NotifyChat.NewChatActivity",
+            Value::Map(vec![(
+                "activity".into(),
+                Value::Map(vec![(
+                    "incomingMessage".into(),
+                    Value::Map(vec![("outboxID".into(), Value::Binary(vec![0xab]))]),
+                )]),
+            )]),
+        );
+        assert!(extract_failed_outbox_ids_from_notify(&incoming).is_empty());
     }
     use super::*;
 
